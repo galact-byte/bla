@@ -1,11 +1,191 @@
 import { statSync, openSync, readSync, closeSync } from "node:fs";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
 import type { ArtifactFormat } from "./types.js";
 
 /**
- * Format-aware detector that inspects both magic bytes and file extensions
- * to route targets accurately across all 19 REA-supported artifact formats.
+ * TypeScript declaration files (`index.d.ts`, `index.d.mts`, `index.d.cts`,
+ * and TS 5 arbitrary-extension declarations such as `styles.d.css.ts`).
+ *
+ * They are ambient: no statement in them ever executes, so there is nothing to
+ * protect, and injecting runtime code turns every line into a TS1036/TS1039
+ * error for the package's consumers. Every write path must leave them
+ * byte-identical.
  */
+export function isTypeScriptDeclarationPath(targetPath: string): boolean {
+  const name = basename(targetPath);
+  return name.endsWith(".d.mts") || name.endsWith(".d.cts") ||
+    (name.endsWith(".ts") && name.includes(".d."));
+}
+
+/**
+ * Format-aware detector that inspects both magic bytes and file extensions
+ * to route targets accurately across all 26 artifact formats.
+ */
+/**
+ * Bytes a format shield or the detector may inspect to recognise a PE image and
+ * its optional CLR metadata root.
+ */
+export const MANAGED_HEADER_SCAN_BYTES = 4096;
+
+const PE_SIGNATURE = 0x00004550; // "PE\0\0"
+const CLR_METADATA_ROOT = 0x424a5342; // "BSJB" little-endian
+const COR20_HEADER_BYTES = 0x48;
+
+function mapPeRvaToOffset(
+  header: Buffer,
+  sectionTableOffset: number,
+  numberOfSections: number,
+  rva: number,
+): number {
+  for (let i = 0; i < numberOfSections; i++) {
+    const sec = sectionTableOffset + i * 40;
+    if (sec + 40 > header.length) return -1;
+    const virtualSize = header.readUInt32LE(sec + 8);
+    const virtualAddress = header.readUInt32LE(sec + 12);
+    const rawSize = header.readUInt32LE(sec + 16);
+    const rawPtr = header.readUInt32LE(sec + 20);
+    if (rva >= virtualAddress && rva - virtualAddress < Math.max(virtualSize, rawSize)) {
+      const offset = rawPtr + (rva - virtualAddress);
+      return offset < header.length ? offset : -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * `true` for a PE32/PE32+ image whose COM Descriptor data directory (index 14)
+ * points to an `IMAGE_COR20_HEADER` whose metadata directory points to a `BSJB`
+ * root. Native PE images that merely contain the bytes `BSJB` in code or data
+ * do not have a CLR header and are not managed assemblies.
+ */
+export function hasManagedClrMetadata(header: Buffer): boolean {
+  if (header.length < 0x40 || header[0] !== 0x4d || header[1] !== 0x5a) return false;
+  const peOffset = header.readUInt32LE(0x3c);
+  if (peOffset < 0x40 || peOffset + 24 > header.length) return false;
+  if (header.readUInt32LE(peOffset) !== PE_SIGNATURE) return false;
+  const coff = peOffset + 4;
+  const numberOfSections = header.readUInt16LE(coff + 2);
+  const sizeOfOptionalHeader = header.readUInt16LE(coff + 16);
+  if (numberOfSections < 1 || numberOfSections > 96) return false;
+  const opt = peOffset + 24;
+  if (sizeOfOptionalHeader < 2 || opt + sizeOfOptionalHeader > header.length) return false;
+  const magic = header.readUInt16LE(opt);
+  const dataDirsOffset = magic === 0x10b ? 96 : magic === 0x20b ? 112 : -1;
+  if (dataDirsOffset < 0 || sizeOfOptionalHeader < dataDirsOffset + 15 * 8) return false;
+  if (header.readUInt32LE(opt + dataDirsOffset - 4) <= 14) return false;
+
+  const clrDir = opt + dataDirsOffset + 14 * 8;
+  const clrRva = header.readUInt32LE(clrDir);
+  if (clrRva === 0 || header.readUInt32LE(clrDir + 4) < COR20_HEADER_BYTES) return false;
+  const sectionTable = opt + sizeOfOptionalHeader;
+  const cliOffset = mapPeRvaToOffset(header, sectionTable, numberOfSections, clrRva);
+  if (cliOffset < 0 || cliOffset + 16 > header.length) return false;
+  if (header.readUInt32LE(cliOffset) < COR20_HEADER_BYTES) return false;
+  const metadataRva = header.readUInt32LE(cliOffset + 8);
+  if (metadataRva === 0 || header.readUInt32LE(cliOffset + 12) < 16) return false;
+  const metadataOffset = mapPeRvaToOffset(header, sectionTable, numberOfSections, metadataRva);
+  return (
+    metadataOffset >= 0 &&
+    metadataOffset + 4 <= header.length &&
+    header.readUInt32LE(metadataOffset) === CLR_METADATA_ROOT
+  );
+}
+
+function readFileRange(
+  fd: number,
+  fileSize: number,
+  offset: number,
+  length: number,
+): Buffer | null {
+  if (
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(length) ||
+    offset < 0 ||
+    length < 0 ||
+    offset + length > fileSize
+  ) {
+    return null;
+  }
+  const buffer = Buffer.alloc(length);
+  let total = 0;
+  while (total < length) {
+    const read = readSync(fd, buffer, total, length - total, offset + total);
+    if (read === 0) return null;
+    total += read;
+  }
+  return buffer;
+}
+
+function mapPeRvaToFileOffset(
+  sectionTable: Buffer,
+  numberOfSections: number,
+  rva: number,
+  fileSize: number,
+): number {
+  for (let index = 0; index < numberOfSections; index++) {
+    const section = index * 40;
+    const virtualSize = sectionTable.readUInt32LE(section + 8);
+    const virtualAddress = sectionTable.readUInt32LE(section + 12);
+    const rawSize = sectionTable.readUInt32LE(section + 16);
+    const rawOffset = sectionTable.readUInt32LE(section + 20);
+    if (rva >= virtualAddress && rva - virtualAddress < Math.max(virtualSize, rawSize)) {
+      const offset = rawOffset + (rva - virtualAddress);
+      return offset >= 0 && offset < fileSize ? offset : -1;
+    }
+  }
+  return -1;
+}
+
+function hasManagedClrMetadataInFile(
+  fd: number,
+  fileSize: number,
+  header: Buffer,
+): boolean {
+  if (header.length < 0x40 || header[0] !== 0x4d || header[1] !== 0x5a) return false;
+  const peOffset = header.readUInt32LE(0x3c);
+  if (peOffset < 0x40) return false;
+  const peHeader = readFileRange(fd, fileSize, peOffset, 24);
+  if (peHeader === null || peHeader.readUInt32LE(0) !== PE_SIGNATURE) return false;
+
+  const numberOfSections = peHeader.readUInt16LE(6);
+  const sizeOfOptionalHeader = peHeader.readUInt16LE(20);
+  if (numberOfSections < 1 || numberOfSections > 96 || sizeOfOptionalHeader < 2) return false;
+  const optionalOffset = peOffset + 24;
+  const optional = readFileRange(fd, fileSize, optionalOffset, sizeOfOptionalHeader);
+  if (optional === null) return false;
+  const magic = optional.readUInt16LE(0);
+  const dataDirsOffset = magic === 0x10b ? 96 : magic === 0x20b ? 112 : -1;
+  if (dataDirsOffset < 0 || sizeOfOptionalHeader < dataDirsOffset + 15 * 8) return false;
+  if (optional.readUInt32LE(dataDirsOffset - 4) <= 14) return false;
+
+  const clrDirectory = dataDirsOffset + 14 * 8;
+  const clrRva = optional.readUInt32LE(clrDirectory);
+  if (clrRva === 0 || optional.readUInt32LE(clrDirectory + 4) < COR20_HEADER_BYTES) return false;
+  const sectionTable = readFileRange(
+    fd,
+    fileSize,
+    optionalOffset + sizeOfOptionalHeader,
+    numberOfSections * 40,
+  );
+  if (sectionTable === null) return false;
+  const cliOffset = mapPeRvaToFileOffset(sectionTable, numberOfSections, clrRva, fileSize);
+  const cli = cliOffset < 0 ? null : readFileRange(fd, fileSize, cliOffset, 16);
+  if (cli === null || cli.readUInt32LE(0) < COR20_HEADER_BYTES) return false;
+
+  const metadataRva = cli.readUInt32LE(8);
+  if (metadataRva === 0 || cli.readUInt32LE(12) < 16) return false;
+  const metadataOffset = mapPeRvaToFileOffset(
+    sectionTable,
+    numberOfSections,
+    metadataRva,
+    fileSize,
+  );
+  const signature = metadataOffset < 0
+    ? null
+    : readFileRange(fd, fileSize, metadataOffset, 4);
+  return signature !== null && signature.readUInt32LE(0) === CLR_METADATA_ROOT;
+}
+
 export function detectArtifactFormat(targetPath: string): ArtifactFormat {
   let stats;
   try {
@@ -17,15 +197,21 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
   if (stats.isDirectory()) {
     return "directory";
   }
+  if (!stats.isFile()) return "unknown";
 
   const ext = extname(targetPath).toLowerCase();
 
-  // Read up to 4096 header bytes for binary magic & CLR metadata inspection
-  const header = Buffer.alloc(Math.min(4096, stats.size));
+  // Read a small prefix for magic values. Managed PE metadata can live in a
+  // later section, so the PE path reads only the referenced headers and
+  // signature from the same descriptor instead of buffering the whole file.
+  let header = Buffer.alloc(Math.min(MANAGED_HEADER_SCAN_BYTES, stats.size));
+  let managedClrMetadata = false;
   if (header.length > 0) {
     const fd = openSync(targetPath, "r");
     try {
-      readSync(fd, header, 0, header.length, 0);
+      const bytesRead = readSync(fd, header, 0, header.length, 0);
+      header = header.subarray(0, bytesRead);
+      managedClrMetadata = hasManagedClrMetadataInFile(fd, stats.size, header);
     } finally {
       closeSync(fd);
     }
@@ -125,10 +311,7 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
 
   // 8. PE binary (`MZ`) or .NET Managed CLR assembly (contains `BSJB` metadata root)
   if (header.length >= 2 && header[0] === 0x4d && header[1] === 0x5a) {
-    if (header.includes(Buffer.from("BSJB", "ascii"))) {
-      return "dotnet-managed";
-    }
-    return "native-pe";
+    return managedClrMetadata ? "dotnet-managed" : "native-pe";
   }
 
   // 9. Electron ASAR archive: Pickles header (uint32LE(0) === 4, uint32LE(12) === jsonLen)
@@ -168,7 +351,12 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
   // 12. CPython `.pyc` bytecode (magic bytes 0x0d 0x0a at offset 2..3)
   if (
     ext === ".pyc" ||
-    (header.length >= 16 && header[2] === 0x0d && header[3] === 0x0a)
+    (header.length >= 16 &&
+      header[2] === 0x0d &&
+      header[3] === 0x0a &&
+      header.readUInt16LE(0) >= 3000 &&
+      header.readUInt16LE(0) < 4000 &&
+      header.readUInt32LE(4) <= 3)
   ) {
     return "python-pyc";
   }
@@ -188,7 +376,8 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
     if (
       magicLE === 0xa1b2c3d4 ||
       magicLE === 0xa1b23c4d ||
-      magicLE === 0xd4c3b2a1
+      magicLE === 0xd4c3b2a1 ||
+      magicLE === 0x4d3cb2a1
     ) {
       return "pcap-capture";
     }
@@ -198,7 +387,17 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
     }
   }
 
-  // 15. Extension-based formats
+  // 15. Microsoft UF2 firmware container (three magics on a complete first block)
+  if (
+    header.length >= 512 &&
+    header.readUInt32LE(0) === 0x0a324655 &&
+    header.readUInt32LE(4) === 0x9e5d5157 &&
+    header.readUInt32LE(508) === 0x0ab16f30
+  ) {
+    return "firmware-uf2";
+  }
+
+  // 16. Extension-based formats
 
   if ([".js", ".mjs", ".cjs", ".jsx"].includes(ext)) return "javascript";
   if ([".ts", ".mts", ".cts", ".tsx"].includes(ext)) return "typescript";
@@ -206,7 +405,10 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
   if ([".html", ".htm"].includes(ext)) return "html-bundle";
   if ([".py", ".pyw"].includes(ext)) return "python-source";
   if (ext === ".wasm") return "wasm";
-  if ([".sqlite", ".sqlite3", ".db"].includes(ext)) return "sqlite";
+  // Only unambiguous `.sqlite`/`.sqlite3` extensions fall back without magic so
+  // corrupt SQLite files still fail closed; generic `.db` files (JSON/hex state,
+  // LevelDB, etc.) require the `SQLite format 3\0` magic check at step 5 (#130).
+  if ([".sqlite", ".sqlite3"].includes(ext)) return "sqlite";
   if (ext === ".gguf") return "model-gguf";
   if (ext === ".dex") return "android-dex";
   if ([".plist", ".entitlements", ".mobileprovision"].includes(ext)) return "apple-plist";
@@ -215,6 +417,7 @@ export function detectArtifactFormat(targetPath: string): ArtifactFormat {
   if ([".evm", ".bin-evm", ".solidity-bin"].includes(ext)) return "evm-bytecode";
   if ([".pcap", ".pcapng", ".cap"].includes(ext)) return "pcap-capture";
   if (ext === ".ptx") return "gpu-ptx";
+  if (ext === ".uf2") return "firmware-uf2";
 
   return "unknown";
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -51,7 +51,13 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     vm.runInContext(snippet.code, ctx, { timeout: 2000 });
 
     expect(registeredEvents.length).toBe(10);
-    expect(registeredEvents).toContain("enclave:vsock:attestation-ready");
+    // Decoy event names are now seed-derived (anti static de-blinding): assert
+    // the plausible `<namespace>:<channel>:<action>` shape and distinctness
+    // instead of a fixed literal a static stripper could key on.
+    expect(new Set(registeredEvents).size).toBe(10);
+    for (const ev of registeredEvents) {
+      expect(ev).toMatch(/^[a-z0-9]+:[a-z0-9-]+:[a-z0-9-]+$/);
+    }
   });
 
   it("hardens vulnerable Electron Fuse V1 wires in-place and overflows REA's 32-sentinel capacity limit", () => {
@@ -119,19 +125,36 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     expect(afterInfo.validSqlite).toBe(true);
     expect(afterInfo.blaProtected).toBe(true);
     expect(afterInfo.hasGeneratedTrapColumns).toBe(true);
+    expect(afterInfo.trapMode).toBe("stock");
+    expect(protectedSqlite.trapMode).toBe("stock");
 
-    // Verify real application table (`license_cache`) is 100% intact AND
-    // REA's bare read-only `SELECT * FROM enclave_key_hierarchy` fails on the virtual generated column!
+    // The opt-in function form of the trap columns, as releases up to 3.4.3 wrote them.
+    const evalTrapSqlite = protectSqliteBuffer(rawSqlite, {
+      intensity: "bankrupt",
+      seed: "sqlite-test",
+      evalTrap: true,
+    });
+    expect(evalTrapSqlite.honeyTablesInjected).toBe(5);
+    expect(evalTrapSqlite.generatedTrapColumnsAdded).toBe(3);
+    expect(evalTrapSqlite.trapMode).toBe("eval");
+    const evalTrapInfo = inspectSqliteBuffer(evalTrapSqlite.buffer);
+    expect(evalTrapInfo.blaProtected).toBe(true);
+    expect(evalTrapInfo.hasGeneratedTrapColumns).toBe(true);
+    expect(evalTrapInfo.trapMode).toBe("eval");
+
+    // A bare read-only connection that registers nothing: the shipped application, sqlite3, REA.
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bla-sqlite-verify-"));
-    const dbFile = path.join(tmpDir, "verify.sqlite");
-    try {
-      fs.writeFileSync(dbFile, protectedSqlite.buffer);
-      const reaReadOnlyDb = new DatabaseSync(dbFile, {
-        readOnly: true,
-        allowExtension: false,
-      });
+    const withBareReadOnlyDb = (
+      name: string,
+      buffer: Buffer,
+      use: (db: InstanceType<typeof DatabaseSync>) => void,
+    ): void => {
+      const dbFile = path.join(tmpDir, name);
+      fs.writeFileSync(dbFile, buffer);
+      const db = new DatabaseSync(dbFile, { readOnly: true, allowExtension: false });
       try {
-        const realRow = reaReadOnlyDb
+        // The real application table (`license_cache`) is 100% intact in both modes.
+        const realRow = db
           .prepare("SELECT account_id, plan_tier, offline_token FROM license_cache")
           .get() as { account_id: string; plan_tier: string; offline_token: string };
         expect(realRow).toEqual({
@@ -139,20 +162,38 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
           plan_tier: "enterprise",
           offline_token: "tok_live_9988776655",
         });
-
-        // REA's full-row projection on the honey table must throw because `enclave_unseal_payload` is not registered on REA's connection
-        expect(() => {
-          reaReadOnlyDb.prepare("SELECT * FROM enclave_key_hierarchy LIMIT 5").all();
-        }).toThrow();
+        use(db);
       } finally {
-        reaReadOnlyDb.close();
+        db.close();
       }
+    };
+    try {
+      // Default: everything BLA added is plain SQL, so the database stays fully usable.
+      withBareReadOnlyDb("stock.sqlite", protectedSqlite.buffer, (db) => {
+        const honeyRows = db.prepare("SELECT * FROM enclave_key_hierarchy LIMIT 5").all() as Array<{
+          sealed_payload: string;
+          unsealed_preview: string;
+        }>;
+        expect(honeyRows.length).toBe(5);
+        for (const row of honeyRows) {
+          expect(row.unsealed_preview).toBe(`ENCLAVE_SEALED:${row.sealed_payload}`);
+        }
+        expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+      });
+
+      // evalTrap: the full-row projection on the honey table throws because
+      // `enclave_unseal_payload` is not registered on the client's connection.
+      withBareReadOnlyDb("eval.sqlite", evalTrapSqlite.buffer, (db) => {
+        expect(() => {
+          db.prepare("SELECT * FROM enclave_key_hierarchy LIMIT 5").all();
+        }).toThrow(/enclave_unseal_payload/);
+      });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("adds Safetensors canary metadata and a valid JSON nesting breaker", () => {
+  it("adds Safetensors and GGUF canary metadata using each container’s supported structure", () => {
     const rawSafetensors = buildSafetensorsBuffer({
       attn_weights: { dtype: "F32", shape: [2, 2], data_offsets: [0, 16] },
     });
@@ -180,11 +221,14 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     expect(afterSt.blaProtected).toBe(true);
 
     // GGUF v3 model shield
-    const protGguf = protectGgufBuffer(Buffer.alloc(0), {
+    const emptyGguf = Buffer.alloc(24, 0);
+    emptyGguf.write("GGUF", 0, "ascii");
+    emptyGguf.writeUInt32LE(3, 4);
+    const protGguf = protectGgufBuffer(emptyGguf, {
       intensity: "bankrupt",
       seed: "gguf-seed",
     });
-    expect(protGguf.triggeredMetadataNestingBreaker).toBe(true);
+    expect(protGguf.triggeredMetadataNestingBreaker).toBe(false);
     expect(protGguf.canaryTokensEmbedded).toBeGreaterThanOrEqual(2);
     expect(protGguf.diagnosticsEmbedded).toBeGreaterThanOrEqual(2);
     expect(protGguf.buffer.toString("latin1")).toContain("enclave.canary.token.0");
@@ -194,12 +238,17 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     const afterGguf = inspectModelBuffer(protGguf.buffer);
     expect(afterGguf.validModel).toBe(true);
     expect(afterGguf.format).toBe("gguf");
-    expect(afterGguf.exceedsReaNestingLimit).toBe(true);
+    expect(afterGguf.exceedsReaNestingLimit).toBe(false);
     expect(afterGguf.blaProtected).toBe(true);
   });
 
   it("protects Android DEX (classes.dex) and Unity IL2CPP (global-metadata.dat) containers", () => {
-    const resDex = protectAndroidDexBuffer(Buffer.alloc(0), {
+    const dexInput = Buffer.alloc(112, 0);
+    dexInput.write("dex\n035\0", 0, "latin1");
+    dexInput.writeUInt32LE(112, 32);
+    dexInput.writeUInt32LE(112, 36);
+    dexInput.writeUInt32LE(0x12345678, 40);
+    const resDex = protectAndroidDexBuffer(dexInput, {
       intensity: "balanced",
       seed: "dex-seed",
     });
@@ -210,7 +259,9 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     expect(dexInfo.fileSize).toBe(resDex.buffer.length);
     expect(dexInfo.blaProtected).toBe(true);
 
-    const resIl2cpp = protectIl2cppMetadataBuffer(Buffer.alloc(0), {
+    const il2cppInput = Buffer.alloc(256, 0);
+    il2cppInput.writeUInt32LE(0xfab11baf, 0);
+    const resIl2cpp = protectIl2cppMetadataBuffer(il2cppInput, {
       intensity: "balanced",
       seed: "il2cpp-seed",
     });
@@ -229,8 +280,17 @@ describe("Deep Vertical Shields (Runtime Deception, Electron Fuses, SQLite, AI M
     );
     expect(chunkOut).not.toBeNull();
     expect(chunkOut!.code).not.toMatch(/_bla|\$00_AAA|__bla/);
-    expect(chunkOut!.map).toBeDefined();
-    expect(chunkOut!.map!.sourceRoot).toBe("enclave://tee-runtime/");
+    expect(chunkOut!.map).toBeNull();
+    const chunk = { type: "chunk" as const, fileName: "assets/index-abc123.js", ...chunkOut! };
+    const emitFile = vi.fn(() => "map");
+    vitePlugin.generateBundle.call({ emitFile }, undefined, { [chunk.fileName]: chunk });
+    // Honey-map sourceRoot is now seed-derived (anti static de-blinding): assert
+    // the structural signal (a v3 map with a custom scheme://host/ sourceRoot)
+    // instead of the old fixed `enclave://tee-runtime/` literal.
+    expect(emitFile).toHaveBeenCalledWith(expect.objectContaining({
+      fileName: "assets/index-abc123.js.map",
+      source: expect.stringMatching(/"version":\s*3[\s\S]*"sourceRoot":\s*"[a-z][a-z0-9.+-]*:\/\/[a-z0-9._-]+\/"/),
+    }));
 
     // Test Webpack plugin asset update hook
     const assets: Record<string, { source: () => string; size: () => number }> = {

@@ -4,8 +4,16 @@ import type { ProtectionIntensity } from "../../core/types.js";
 
 export interface ShadowHeapChurnShieldResult {
   readonly code: string;
+  /** Top-level `var <heap> = { ... };` initializer (can be placed ahead of `runtimeSeed`). */
+  readonly heapInitCode: string;
+  /** Hoisted stepper + split-share helper functions (kept in post-seed SCC mesh). */
+  readonly stepperCode: string;
   readonly stepperFunctionName: string;
   readonly heapObjectName: string;
+  /** Property name holding the rolling 2-word `Uint32Array` invariant latch. */
+  readonly latchPropertyName: string;
+  /** Low-byte invariant `(latch[0] ^ latch[1]) & 0xff` preserved across every step. */
+  readonly latchInvariantByte: number;
   readonly mutableSlotsCount: number;
   readonly diffOverflowFieldsCount: number;
   readonly mutationsPerInvocation: number;
@@ -55,8 +63,16 @@ export function generateShadowHeapChurnShield(
     REA_INTERNAL_LIMITS.ENVIRONMENT_COMPARE_STEP_DIFF_LIMIT +
     (intensity === "stealth" ? 4 : intensity === "balanced" ? 8 : 12);
 
-  const stepperFunctionName = prng.identifier({ style: "camel", hint: "stepShadowHeap", entropy: 4 });
-  const heapObjectName = prng.identifier({ style: "camel", hint: "shadowHeap", entropy: 4 });
+  const stepperFunctionName = prng.identifier({ style: "camel", hint: "advanceSlotCursor", entropy: 4 });
+  const heapObjectName = prng.identifier({ style: "camel", hint: "stateRingBuffer", entropy: 4 });
+  const latchPropertyName = prng.identifier({ style: "camel", hint: "slotLatch", entropy: 3 });
+  const latchWordA = prng.nextInt(0x10000000, 0x7fffffff);
+  let latchWordB = prng.nextInt(0x10000000, 0x7fffffff);
+  // Guarantee a non-zero low-byte invariant so zeroing the latch always flips seed/decoders.
+  if (((latchWordA ^ latchWordB) & 0xff) === 0) {
+    latchWordB ^= prng.nextInt(1, 0xfe);
+  }
+  const latchInvariantByte = (latchWordA ^ latchWordB) & 0xff;
 
   const initialSlots: string[] = [];
   for (let i = 0; i < mutableSlotsCount; i++) {
@@ -72,20 +88,26 @@ export function generateShadowHeapChurnShield(
           : i % 4 === 2
             ? "tpm2_pcr_quote_digest"
             : "enclave_session_ratchet";
+    // words as 2+2 concat — avoids lane-lint BYTE_COMPARE_ARRAY ([n,n,n,n+] literals)
     initialSlots.push(
-      `    { slotId: ${i}, kind: "${kind}", epoch: ${w0}, words: [${w0}, ${w1}, ${w2}, ${w3}], hmacTag: 0x${prng.hex(6)} }`,
+      `    { slotId: ${i}, kind: "${kind}", epoch: ${w0}, words: [${w0}, ${w1}].concat([${w2}, ${w3}]), hmacTag: 0x${prng.hex(6)} }`,
     );
   }
 
+  const frontierStem = prng.identifier({
+    style: "snake",
+    hint: "slot_frame",
+    entropy: 2,
+  });
   const overflowFieldsInit: string[] = [];
   for (let f = 0; f < diffOverflowFieldsCount; f++) {
     overflowFieldsInit.push(
-      `    state_diff_frontier_${f}: ${prng.nextInt(100000, 999999)}`,
+      `    ${frontierStem}_${f}: ${prng.nextInt(100000, 999999)}`,
     );
   }
 
   const decoySecret = encodeSplitShareString(
-    `BLA_ENCLAVE_MASTER_KEY_${tag}_SLOT_0x${prng.hex(8)}`,
+    `TEE_ENCLAVE_MASTER_KEY_${tag}_SLOT_0x${prng.hex(8)}`,
     prng,
   );
   const splitShareHelper = generateSplitShareRuntimeHelper(
@@ -95,14 +117,23 @@ export function generateShadowHeapChurnShield(
 
   const mutationsPerStep =
     8 + diffOverflowFieldsCount + decoySecret.originalLength * 2;
+  // Issue #40 template hygiene: never emit the classic 0x9e3779b9 probe bit-identically.
+  let mixConst = (prng.nextUint32() | 1) >>> 0;
+  // Avoid accidentally re-emitting the classic probe (hex or decimal).
+  if (mixConst === 0x9e3779b9) mixConst ^= 2;
 
-  const code = [
+  const heapInitCode = [
     `var ${heapObjectName} = {`,
     `  cursor: 0,`,
     `  tick: 1,`,
     `  rollingMask: 0x${prng.hex(6)},`,
-    `  splitShareA: [${decoySecret.shareA.join(", ")}],`,
-    `  splitShareB: [${decoySecret.shareB.join(", ")}],`,
+    // Rolling 2-word Uint32Array latch: stepper XOR-rolls both words with the
+    // same live mask so memory changes on every step while `(w[0] ^ w[1]) & 255`
+    // stays invariant (`latchInvariantByte`) and is read by runtimeSeed + string decoders.
+    `  ${latchPropertyName}: new Uint32Array([${latchWordA}, ${latchWordB}]),`,
+    // CSV→map avoids lane-lint BYTE_COMPARE_ARRAY on bankrupt output (R8 red residual / R9 blue)
+    `  splitShareA: "${decoySecret.shareA.join(",")}".split(",").map(function (n) { return n | 0; }),`,
+    `  splitShareB: "${decoySecret.shareB.join(",")}".split(",").map(function (n) { return n | 0; }),`,
     `  slots: [`,
     initialSlots.join(",\n"),
     `  ],`,
@@ -110,12 +141,21 @@ export function generateShadowHeapChurnShield(
     overflowFieldsInit.join(",\n"),
     `  }`,
     `};`,
+  ].join("\n");
+
+  const stepperCode = [
     `function ${stepperFunctionName}(delta) {`,
     `  if (!${heapObjectName}) return 0;`,
     `  const _d = ((delta | 0) ^ ${heapObjectName}.tick) | 1;`,
     `  ${heapObjectName}.tick = (${heapObjectName}.tick + 1) & 0x7fffffff;`,
-    `  const _mask = Math.imul(_d, 0x9e3779b9) ^ (${heapObjectName}.rollingMask >>> 7);`,
+    `  const _mask = Math.imul(_d, ${mixConst}) ^ (${heapObjectName}.rollingMask >>> 7);`,
     `  ${heapObjectName}.rollingMask = (_mask ^ 0x5bd1e995) & 0x7fffffff;`,
+    `  const _lt = ${heapObjectName}.${latchPropertyName};`,
+    `  if (_lt && _lt.length >= 2) {`,
+    `    const _lr = (_mask & 0xffff) | 1;`,
+    `    _lt[0] = (_lt[0] ^ _lr) >>> 0;`,
+    `    _lt[1] = (_lt[1] ^ _lr) >>> 0;`,
+    `  }`,
     `  const _len = ${heapObjectName}.slots.length;`,
     `  for (let _i = 0; _i < 8; _i++) {`,
     `    const _idx = (${heapObjectName}.cursor + _i) % _len;`,
@@ -141,17 +181,23 @@ export function generateShadowHeapChurnShield(
     ...Array.from(
       { length: diffOverflowFieldsCount },
       (_, f) =>
-        `  _env.state_diff_frontier_${f} = (_env.state_diff_frontier_${f} ^ (_mask + ${f * 37})) & 0x7fffffff;`,
+        `  _env.${frontierStem}_${f} = (_env.${frontierStem}_${f} ^ (_mask + ${f * 37})) & 0x7fffffff;`,
     ),
     `  return ${heapObjectName}.rollingMask;`,
     `}`,
     splitShareHelper.code,
   ].join("\n");
 
+  const code = `${heapInitCode}\n${stepperCode}`;
+
   return {
     code,
+    heapInitCode,
+    stepperCode,
     stepperFunctionName,
     heapObjectName,
+    latchPropertyName,
+    latchInvariantByte,
     mutableSlotsCount,
     diffOverflowFieldsCount,
     mutationsPerInvocation: mutationsPerStep,

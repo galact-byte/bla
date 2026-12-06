@@ -30,7 +30,27 @@ import {
   FIRMWARE_HARDENING_SKIP_REASON,
   GPU_OBJECT_HARDENING_SKIP_REASON,
 } from "../src/shields/formats/gpu-ptx.js";
+
+/** A classic 24-byte libpcap global header with no packets. */
+function pcapGlobalHeader(): Buffer {
+  const hdr = Buffer.alloc(24);
+  hdr.writeUInt32LE(0xa1b2c3d4, 0);
+  hdr.writeUInt16LE(2, 4);
+  hdr.writeUInt16LE(4, 6);
+  hdr.writeUInt32LE(65535, 16);
+  hdr.writeUInt32LE(1, 20);
+  return hdr;
+}
+import {
+  inspectUf2Firmware,
+  protectUf2FirmwareBuffer,
+  UF2_BLOCK_BYTES,
+  UF2_SHIELD_MARKER,
+} from "../src/shields/formats/firmware-uf2.js";
 import { detectArtifactFormat } from "../src/core/detector.js";
+import { auditTarget } from "../src/engine/auditor.js";
+import { protectTarget } from "../src/engine/protector.js";
+import { verifyTarget } from "../src/engine/verifier.js";
 import { SeededPrng } from "../src/core/prng.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -226,7 +246,7 @@ describe("REA domain shields — Go / Flutter / BEAM / EVM / PCAP / PTX", () => 
   });
 
   it("protects PCAP captures: magic preserved, decoy packets + canaries present", () => {
-    const res = protectPcapCaptureBuffer(Buffer.alloc(0), {
+    const res = protectPcapCaptureBuffer(pcapGlobalHeader(), {
       intensity: "balanced",
       seed: "pcap-test",
     });
@@ -267,7 +287,55 @@ describe("REA domain shields — Go / Flutter / BEAM / EVM / PCAP / PTX", () => 
     fs.unlinkSync(tmp);
   });
 
-  it("plants Go buildinfo into mapped .go.buildinfo and Flutter pool into isolate region", () => {
+
+  it("protects UF2 firmware: original blocks byte-exact, only not-main/file-container decoys", () => {
+    // Minimal real main-flash block (RP2040 family) — must survive untouched.
+    const real = Buffer.alloc(UF2_BLOCK_BYTES, 0);
+    real.writeUInt32LE(0x0a324655, 0);
+    real.writeUInt32LE(0x9e5d5157, 4);
+    real.writeUInt32LE(0x00002000, 8); // familyId flag only (MAIN flash)
+    real.writeUInt32LE(0x10000000, 12);
+    real.writeUInt32LE(256, 16);
+    real.writeUInt32LE(0, 20);
+    real.writeUInt32LE(1, 24);
+    real.writeUInt32LE(0xe48bff56, 28); // RP2040
+    real.write("REAL_FLASH_PAYLOAD", 32, "utf8");
+    real.writeUInt32LE(0x0ab16f30, UF2_BLOCK_BYTES - 4);
+
+    const res = protectUf2FirmwareBuffer(real, {
+      intensity: "balanced",
+      seed: "uf2-test",
+    });
+    expect(res.originalBlocksPreserved).toBe(1);
+    expect(res.blocksInjected).toBeGreaterThanOrEqual(8);
+    expect(res.notMainFlashBlocks).toBeGreaterThan(0);
+    expect(res.fileContainerBlocks).toBe(0);
+    expect(res.canaryTokensEmbedded).toBeGreaterThan(0);
+    // Prefix byte-exact
+    expect(res.buffer.subarray(0, UF2_BLOCK_BYTES).equals(real)).toBe(true);
+    expect(res.buffer.includes(Buffer.from(UF2_SHIELD_MARKER, "utf8"))).toBe(true);
+    expect(res.buffer.includes(Buffer.from("REAL_FLASH_PAYLOAD", "utf8"))).toBe(true);
+
+    // Every injected block is a not-main-flash comment.
+    for (let off = UF2_BLOCK_BYTES; off + UF2_BLOCK_BYTES <= res.buffer.length; off += UF2_BLOCK_BYTES) {
+      expect(res.buffer.readUInt32LE(off)).toBe(0x0a324655);
+      expect(res.buffer.readUInt32LE(off + 4)).toBe(0x9e5d5157);
+      expect(res.buffer.readUInt32LE(off + UF2_BLOCK_BYTES - 4)).toBe(0x0ab16f30);
+      expect(res.buffer.readUInt32LE(off + 8)).toBe(1);
+    }
+
+    const after = inspectUf2Firmware(res.buffer);
+    expect(after.validMagic).toBe(true);
+    expect(after.blaProtected).toBe(true);
+    expect(after.blockCount).toBe(1 + res.blocksInjected);
+
+    const tmp = path.join(os.tmpdir(), `bla-uf2-${Date.now()}.uf2`);
+    fs.writeFileSync(tmp, res.buffer);
+    expect(detectArtifactFormat(tmp)).toBe("firmware-uf2");
+    fs.unlinkSync(tmp);
+  });
+
+  it("keeps mapped Go and Flutter metadata intact and appends decoys separately", () => {
     const fixture = buildMappedGoFlutterElfFixture();
     const layoutBefore = validateElf64Layout(fixture);
     const namesBefore = resolveElf64SectionNames(fixture, layoutBefore);
@@ -280,8 +348,8 @@ describe("REA domain shields — Go / Flutter / BEAM / EVM / PCAP / PTX", () => 
       intensity: "bankrupt",
       seed: "mapped-go-flutter",
     });
-    expect(res.mappedGoBuildInfoPlanted).toBe(true);
-    expect(res.mappedFlutterPoolPlanted).toBe(true);
+    expect(res.mappedGoBuildInfoPlanted).toBe(false);
+    expect(res.mappedFlutterPoolPlanted).toBe(false);
     expect(res.goBuildInfoExceedsLimit).toBe(true);
 
     // Section headers / PT_LOAD unchanged (red line)
@@ -297,20 +365,13 @@ describe("REA domain shields — Go / Flutter / BEAM / EVM / PCAP / PTX", () => 
       );
     }
 
-    // Magic sits inside the mapped .go.buildinfo file range
-    const goSlice = res.buffer.subarray(goSec.offset, goSec.offset + goSec.size);
-    expect(goSlice.includes(Buffer.from("ff20476f206275696c64696e663a", "hex"))).toBe(
-      true,
-    );
-    expect(goSlice.toString("latin1")).toContain("[BLA-GO-MAPPED]");
-
-    // Pool strings sit inside the isolate region (after preserved snapshot header)
-    const isoSlice = res.buffer.subarray(isoSec.offset, isoSec.offset + isoSec.size);
-    expect(isoSlice[0]).toBe(0xf5);
-    expect(isoSlice.toString("utf8")).toContain("package:m0/b.dart");
-    expect(isoSlice.toString("utf8")).toContain("dart:d0");
-    expect(isoSlice.toString("utf8")).toContain("Node_0_X");
-    expect(isoSlice.toString("utf8")).toContain("[BLA-FLUTTER-MAPPED]");
+    for (const sec of [goSec, isoSec]) {
+      const end = sec.offset + sec.size;
+      expect(res.buffer.subarray(sec.offset, end)).toEqual(fixture.subarray(sec.offset, end));
+    }
+    const trailer = res.buffer.subarray(fixture.length);
+    expect(trailer.includes(Buffer.from("ff20476f206275696c64696e663a", "hex"))).toBe(true);
+    expect(trailer.toString("latin1")).toContain("package:");
   });
 
   it("expands OTP28+ compact AtU8 atom tables while keeping compact encoding", () => {
@@ -397,22 +458,123 @@ describe("REA domain shields — Go / Flutter / BEAM / EVM / PCAP / PTX", () => 
     expect(after.blaProtected).toBe(true);
   });
 
-  it("bankrupt PCAP decoys estimate past TSHARK_JSON_MAX_BYTES while staying valid libpcap", () => {
-    const res = protectPcapCaptureBuffer(Buffer.alloc(0), {
+  it("bankrupt PCAP plants the answer flood past REA's fixed tshark allowance, staying valid libpcap", () => {
+    const input = pcapGlobalHeader();
+    const res = protectPcapCaptureBuffer(input, {
       intensity: "bankrupt",
       seed: "pcap-bankrupt",
     });
-    expect(res.packetsInjected).toBeGreaterThanOrEqual(48);
+    expect(res.answerFloodPackets).toBe(10);
+    expect(res.packetsInjected).toBe(170);
+    // A lower bound of REA's field pass; measured with tshark 4.4.1 against
+    // REA 05be423 it is 13.3 MB (npm run redteam:rea).
     expect(res.estimatedTsharkJsonBytes).toBeGreaterThan(
       REA_INTERNAL_LIMITS.PCAP_TSHARK_JSON_MAX_BYTES,
     );
     expect(res.exceedsTsharkJsonBudget).toBe(true);
+    expect(res.buffer.subarray(0, input.length).equals(input)).toBe(true);
     const after = inspectPcapCapture(res.buffer);
     expect(after.validMagic).toBe(true);
+    expect(after.exactFraming).toBe(true);
     expect(after.packetCount).toBe(res.packetsInjected);
     expect(after.blaProtected).toBe(true);
     // Nested HTTP headers present
     expect(res.buffer.includes(Buffer.from("X-BLA-Nested-0:", "utf8"))).toBe(true);
+  });
+
+  it("each flood packet is one DNS response whose answers all point at its question", () => {
+    const res = protectPcapCaptureBuffer(pcapGlobalHeader(), {
+      intensity: "bankrupt",
+      seed: "pcap-flood-shape",
+    });
+    const records: Buffer[] = [];
+    for (let at = 24; at + 16 <= res.buffer.length; ) {
+      const length = res.buffer.readUInt32LE(at + 8);
+      records.push(res.buffer.subarray(at + 16, at + 16 + length));
+      at += 16 + length;
+    }
+    const flood = records.slice(-res.answerFloodPackets);
+    expect(flood).toHaveLength(10);
+    for (const frame of flood) {
+      expect(frame.length).toBeLessThanOrEqual(65_535); // fits a 65,535-byte snaplen
+      expect(frame.readUInt16BE(34)).toBe(53); // UDP source port: a resolver's answer
+      const dns = frame.subarray(42);
+      expect(dns.readUInt16BE(2)).toBe(0x8180); // standard response, no error
+      expect(dns.readUInt16BE(4)).toBe(1);
+      const answers = dns.readUInt16BE(6);
+      expect(answers).toBeGreaterThan(4_000);
+      // header 12 + name 253 + type/class 4, then 16 bytes per answer, nothing after
+      expect(dns.length).toBe(12 + 253 + 4 + answers * 16);
+      for (const i of [0, answers - 1]) {
+        const record = 12 + 253 + 4 + i * 16;
+        expect(dns.readUInt16BE(record)).toBe(0xc00c); // owner: pointer to the question
+        expect(dns.readUInt16BE(record + 2)).toBe(1); // A
+        expect(dns.readUInt16BE(record + 10)).toBe(4);
+      }
+    }
+  });
+
+  it("maximum PCAP decoys get no flood and do not claim REA's tshark allowance", () => {
+    const res = protectPcapCaptureBuffer(pcapGlobalHeader(), {
+      intensity: "maximum",
+      seed: "pcap-maximum",
+    });
+    expect(res.answerFloodPackets).toBe(0);
+    // REA's field pass printed 27 KiB for these packets (an upper bound here).
+    expect(res.estimatedTsharkJsonBytes).toBeLessThan(
+      REA_INTERNAL_LIMITS.PCAP_TSHARK_JSON_MAX_BYTES,
+    );
+    expect(res.exceedsTsharkJsonBudget).toBe(false);
+  });
+
+  it("appends records in the capture's own byte order", () => {
+    const header = Buffer.alloc(24);
+    header.writeUInt32BE(0xa1b2c3d4, 0);
+    header.writeUInt16BE(2, 4);
+    header.writeUInt16BE(4, 6);
+    header.writeUInt32BE(65535, 16);
+    header.writeUInt32BE(1, 20);
+    const res = protectPcapCaptureBuffer(header, { intensity: "bankrupt", seed: "pcap-be" });
+    // Through 3.4.3 the records were written little-endian here and tshark
+    // called the file corrupt.
+    const after = inspectPcapCapture(res.buffer);
+    expect(after.exactFraming).toBe(true);
+    expect(after.packetCount).toBe(res.packetsInjected);
+    expect(res.answerFloodPackets).toBe(10);
+  });
+
+  it("inspection finds the flood; the audit says which capture has it and still verifies both", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bla-pcap-audit-"));
+    try {
+      const input = path.join(dir, "in.pcap");
+      fs.writeFileSync(input, pcapGlobalHeader());
+      const reasons: Record<string, string | undefined> = {};
+      for (const intensity of ["maximum", "bankrupt"] as const) {
+        const output = path.join(dir, `${intensity}.pcap`);
+        const res = protectTarget({ inputPath: input, outputPath: output, intensity, seed: "pcap-audit" });
+        expect(res.detectedFormat).toBe("pcap-capture");
+        const bytes = fs.readFileSync(output);
+        expect(inspectPcapCapture(bytes).answerFloodPackets).toBe(intensity === "bankrupt" ? 10 : 0);
+        const report = auditTarget(output);
+        expect(report.protectionStatus).toBe("BLA_PROTECTED");
+        // A capture hardened below bankrupt keeps verifying as protected.
+        expect(verifyTarget(output, input).overallPassed).toBe(true);
+        reasons[intensity] = report.exposedItems[0]?.reason;
+      }
+      expect(reasons.bankrupt).toContain("answer flood past REA's fixed TSHARK_JSON_MAX_BYTES");
+      expect(reasons.maximum).toContain("REA's tshark field pass reads them");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("claims nothing for a capture whose link type is not Ethernet", () => {
+    const header = pcapGlobalHeader();
+    header.writeUInt32LE(101, 20); // LINKTYPE_RAW: the decoys' Ethernet frames would not be read as DNS
+    const res = protectPcapCaptureBuffer(header, { intensity: "bankrupt", seed: "pcap-raw" });
+    expect(res.answerFloodPackets).toBe(0);
+    expect(res.exceedsTsharkJsonBudget).toBe(false);
+    expect(inspectPcapCapture(res.buffer).exactFraming).toBe(true);
   });
 
   it("documents SPIR-V / CUDA fatbinary / AMD GPU object skip alongside firmware", () => {

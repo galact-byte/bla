@@ -8,7 +8,7 @@ import {
   readSync,
   realpathSync,
 } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export interface ReleaseExposureFinding {
   file: string;
@@ -45,15 +45,41 @@ function isSameRealPath(path: string): boolean {
     const darwinNormalized = path.replace(/^\/(var|tmp|etc)(\/|$)/, "/private/$1$2");
     return real === darwinNormalized;
   }
+  if (process.platform === "win32") {
+    let cur = path;
+    while (true) {
+      if (lstatSync(cur).isSymbolicLink()) return false;
+      const parent = dirname(cur);
+      if (parent === cur) return true;
+      cur = parent;
+    }
+  }
   return false;
 }
 
 /** Read-only bounded inspection of a stable local release tree. */
-export function inspectReleaseExposure(target: string): ReleaseExposureReport {
+export function inspectReleaseExposure(
+  target: string,
+  options: { readonly maxFiles?: number; readonly maxTotalBytes?: number } = {},
+): ReleaseExposureReport {
   const root = resolve(target);
   if (!isSameRealPath(root) || lstatSync(root).isSymbolicLink()) {
     throw new Error("Release inspection requires a non-symlink target path and ancestors.");
   }
+  // Caller-supplied caps (MCP max_files / max_total_bytes) may only tighten the
+  // built-in limits — they never widen them.
+  const maxFiles =
+    typeof options.maxFiles === "number" &&
+    Number.isFinite(options.maxFiles) &&
+    options.maxFiles > 0
+      ? Math.floor(options.maxFiles)
+      : Number.POSITIVE_INFINITY;
+  const maxTotalBytes =
+    typeof options.maxTotalBytes === "number" &&
+    Number.isFinite(options.maxTotalBytes) &&
+    options.maxTotalBytes > 0
+      ? Math.min(Math.floor(options.maxTotalBytes), MAX_TOTAL_BYTES)
+      : MAX_TOTAL_BYTES;
   const report: ReleaseExposureReport = {
     evidenceBasis: "static-file-observation",
     status: "complete",
@@ -65,7 +91,8 @@ export function inspectReleaseExposure(target: string): ReleaseExposureReport {
     networkAccessed: false,
     targetModified: false,
   };
-  const label = (path: string) => relative(root, path) || basename(root);
+  const label = (path: string) =>
+    (relative(root, path) || basename(root)).split(sep).join("/");
   const limit = (path: string, reason: string) => {
     report.status = "partial";
     report.limitations.push({ file: label(path), reason });
@@ -86,37 +113,79 @@ export function inspectReleaseExposure(target: string): ReleaseExposureReport {
       limit(file, "invalid-source-map-json");
       return;
     }
-    if (!map || typeof map !== "object" || !("version" in map) || map.version !== 3) {
-      limit(file, "unsupported-source-map");
-      return;
+    let embeddedSourceCount = 0;
+    let embeddedSourceBytes = 0;
+    let sectionsInspected = 0;
+    function observe(value: unknown, depth: number): void {
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          !("version" in value) || value.version !== 3) {
+        limit(file, "unsupported-source-map");
+        return;
+      }
+      if (depth > 8) {
+        limit(file, "indexed-map-depth-limit");
+        return;
+      }
+      if ("sections" in value) {
+        if (!Array.isArray(value.sections)) {
+          limit(file, "invalid-indexed-map-sections");
+          return;
+        }
+        let previousLine = -1;
+        let previousColumn = -1;
+        for (const section of value.sections) {
+          if (++sectionsInspected > 1024) {
+            limit(file, "indexed-map-section-limit");
+            return;
+          }
+          if (!section || typeof section !== "object" || Array.isArray(section)) {
+            limit(file, "invalid-indexed-map-section");
+            continue;
+          }
+          const offset = section.offset;
+          if (!offset || typeof offset !== "object" ||
+              !Number.isSafeInteger(offset.line) || offset.line < 0 ||
+              !Number.isSafeInteger(offset.column) || offset.column < 0 ||
+              offset.line < previousLine || (offset.line === previousLine && offset.column < previousColumn)) {
+            limit(file, "invalid-indexed-map-offset");
+            continue;
+          }
+          previousLine = offset.line;
+          previousColumn = offset.column;
+          if ("url" in section) {
+            limit(file, "external-indexed-map-not-inspected");
+            continue;
+          }
+          observe(section.map, depth + 1);
+        }
+        return;
+      }
+      if (!("sourcesContent" in value) || value.sourcesContent == null) return;
+      if (!Array.isArray(value.sourcesContent) ||
+          value.sourcesContent.some((item) => item !== null && typeof item !== "string")) {
+        limit(file, "invalid-sources-content");
+        return;
+      }
+      for (const source of value.sourcesContent) {
+        if (typeof source === "string" && source.length > 0) {
+          embeddedSourceCount++;
+          embeddedSourceBytes += Buffer.byteLength(source);
+        }
+      }
     }
-    if ("sections" in map) {
-      limit(file, "indexed-source-map-not-inspected");
-      return;
-    }
-    if (!("sourcesContent" in map) || map.sourcesContent == null) return;
-    if (
-      !Array.isArray(map.sourcesContent) ||
-      map.sourcesContent.some((v) => v !== null && typeof v !== "string")
-    ) {
-      limit(file, "invalid-sources-content");
-      return;
-    }
-    const embedded = map.sourcesContent.filter(
-      (v): v is string => typeof v === "string" && v.length > 0,
-    );
-    if (embedded.length && report.findings.length >= 4096) {
+    observe(map, 0);
+    if (embeddedSourceCount && report.findings.length >= 4096) {
       limit(file, "observation-count-limit");
       return;
     }
-    if (embedded.length) {
+    if (embeddedSourceCount) {
       report.findings.push({
         file: label(file),
         kind: "embedded-source-text",
         evidenceBasis: "static-file-observation",
         representation,
-        embeddedSourceCount: embedded.length,
-        embeddedSourceBytes: embedded.reduce((sum, v) => sum + Buffer.byteLength(v), 0),
+        embeddedSourceCount,
+        embeddedSourceBytes,
       });
     }
   }
@@ -137,11 +206,15 @@ export function inspectReleaseExposure(target: string): ReleaseExposureReport {
         limit(path, "non-regular-file");
         return;
       }
-      if (stat.size > MAX_FILE_BYTES || report.bytesRead + stat.size + 1 > MAX_TOTAL_BYTES) {
+      if (report.filesInspected >= maxFiles) {
+        limit(path, "file-count-limit");
+        return;
+      }
+      if (stat.size > MAX_FILE_BYTES || report.bytesRead + stat.size > maxTotalBytes) {
         limit(path, "read-size-limit");
         return;
       }
-      const buffer = Buffer.alloc(stat.size + 1);
+      const buffer = Buffer.alloc(Math.min(stat.size + 1, maxTotalBytes - report.bytesRead));
       let length = 0;
       while (length < buffer.length) {
         const count = readSync(fd, buffer, length, buffer.length - length, null);
@@ -149,7 +222,9 @@ export function inspectReleaseExposure(target: string): ReleaseExposureReport {
         length += count;
       }
       report.bytesRead += length;
-      if (length !== stat.size) {
+      const after = fstatSync(fd);
+      if (length !== stat.size || after.size !== stat.size ||
+          after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) {
         limit(path, "file-changed-during-read");
         return;
       }

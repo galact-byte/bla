@@ -1,3 +1,5 @@
+import type { DefenseCoverageContract } from "./coverage-contract.js";
+
 export type ArtifactFormat =
   | "javascript"
   | "typescript"
@@ -24,6 +26,7 @@ export type ArtifactFormat =
   | "evm-bytecode"
   | "pcap-capture"
   | "gpu-ptx"
+  | "firmware-uf2"
   | "directory"
   | "unknown";
 
@@ -52,10 +55,19 @@ export type ReaAttackVectorId =
   | "android-dex-il2cpp-inspection"
   | "archive-inventory"
   | "asar-header-admission"
+  | "asar-sidecar-entangle"
+  | "wasm-sidecar-entangle"
+  | "pyc-sidecar-entangle"
+  | "gguf-sidecar-entangle"
+  | "safetensors-sidecar-entangle"
+  | "dex-sidecar-entangle"
+  | "sqlite-sidecar-entangle"
   | "erlang-beam-inspection"
   | "evm-bytecode-inspection"
   | "pcap-capture-inspection"
-  | "gpu-ptx-inspection";
+  | "gpu-ptx-inspection"
+  | "uf2-firmware-inspection"
+  | "bun-standalone-module-graph";
 
 export interface ExposedSymbolOrModule {
   readonly id: string;
@@ -85,7 +97,7 @@ export interface ExposedSymbolOrModule {
 }
 
 export interface ReaSemanticSimulationResult {
-  readonly parseStatus: "complete" | "recovered" | "failed";
+  readonly parseStatus: "complete" | "recovered" | "partial" | "failed";
   readonly examinationStatus: "complete" | "limited";
   readonly triggeredResourceLimits: readonly string[];
   readonly semanticUncertainties: readonly string[];
@@ -121,6 +133,12 @@ export interface AgentCostEstimate {
 export interface AuditReport {
   readonly targetPath: string;
   readonly detectedFormat: ArtifactFormat;
+  /**
+   * Distinct artifact formats discovered while walking a directory target.
+   * Present only when `detectedFormat === "directory"`; consumers that cap a
+   * directory's score use every member format, not the directory sentinel.
+   */
+  readonly detectedFormats?: readonly ArtifactFormat[];
   readonly sha256: string;
   readonly byteSize: number;
   readonly timestamp: string;
@@ -132,6 +150,19 @@ export interface AuditReport {
   readonly agentEstimates: readonly AgentCostEstimate[];
   readonly headlineWarning: string;
   readonly recommendedCommand: string;
+  /** Entries skipped while walking a directory tree (depth/entry/file-size bounds). */
+  readonly walkSkipped?: { directories: number; files: number; bytes: number };
+  /**
+   * Nested artifacts discovered inside a directory audit whose bytes could not
+   * be audited (malformed or unreadable). Present only when the report is
+   * therefore not complete; `reaSimulation.parseStatus` is `"partial"`.
+   */
+  readonly unreadableFiles?: readonly string[];
+  /**
+   * Machine-readable statement of what this audit does and does not guarantee
+   * (client-artifact scope only; no confidentiality or access-control claim).
+   */
+  readonly coverageContract?: DefenseCoverageContract;
 }
 
 export interface ProtectionOptions {
@@ -148,6 +179,102 @@ export interface ProtectionOptions {
   readonly injectRouteMirage?: boolean;
   readonly honeySourceMaps?: boolean;
   readonly runtimeDeception?: boolean;
+  /**
+   * When true, embed opt-in risky LLM directive layers (fake COPPA/medical notices,
+   * dual-use imitation vocabulary, in-band AI chat markers). Default false.
+   */
+  readonly llmDirectives?: boolean;
+  /**
+   * When true, activate weave-decoy entanglement: JS AST weave (always) plus
+   * structural Python customer-def weave (shared-slot + opaque-false decoy xref).
+   * When false, Python stays warm-init-only. Default false.
+   */
+  readonly weaveDecoys?: boolean;
+  /**
+   * Opt-in self-seal / sibling-module integrity binding for JS/Node targets (issue #40.5).
+   * When true, harden/protect inject a self-integrity preamble and entangle the opaque seed.
+   */
+  readonly selfSeal?: boolean;
+  /**
+   * Development-only self-seal variant: keep sibling and self-digest checks but
+   * drop the inspector / NODE_OPTIONS / Function#toString fingerprint so a
+   * debugger can attach. Requires `selfSeal`.
+   */
+  readonly selfSealAllowInspector?: boolean;
+  /**
+   * WASM public ABI export names to keep when rename runs (issue #40.3).
+   * At maximum/bankrupt every non-listed export is renamed by default —
+   * preserving a stable ABI requires an explicit list.
+   */
+  readonly wasmPreserveExports?: readonly string[];
+  /**
+   * When true, allow protecting JS/TS that looks lane-independent (issue #40.1).
+   * Default false: protect/defend/harden refuse such gates (red-blue round-1).
+   */
+  readonly allowLaneIndependentGates?: boolean;
+  /**
+   * When true, allow bankrupt harden/protect despite plaintext/reversible seal
+   * sidecars (red-blue round-2). Default false — refuse.
+   */
+  readonly allowPlaintextSeal?: boolean;
+  /**
+   * When true, allow bankrupt harden/protect despite clear WASM param/cipher
+   * ASCII carriers (R3PARM/R3CIPH/R2SEAL-class; red-blue round-3). Default false — refuse.
+   */
+  readonly allowWasmClearParamCarriers?: boolean;
+  /**
+   * When true, keep stable `__vaultPanelDerive_*` ABI (skip rewrite/refuse).
+   * Default false — maximum/bankrupt rewrite to seed-stable `_blaPd_*` (red-blue round-3).
+   */
+  readonly allowStablePanelDeriveAbi?: boolean;
+  /**
+   * When true, allow bankrupt harden/protect despite JS AES wrap-key +
+   * create*iv + fixed sealed-hdr unwrap footguns (red-blue round-4). Default false — refuse.
+   * This is a gate only — not white-box AES.
+   */
+  readonly allowJsAesUnwrap?: boolean;
+  /**
+   * When true, allow bankrupt harden/protect despite panel deriveLocal +
+   * plaintext panelTokenSha256 offline-oracle packaging (red-blue round-4). Default false — refuse.
+   */
+  readonly allowPanelOfflineOracle?: boolean;
+  /**
+   * When true, allow bankrupt harden/protect despite JS←WASM hydrate memory
+   * dumps of salt/rounds/cipher (red-blue round-5). Default false — refuse.
+   */
+  readonly allowJsWasmHydrateDump?: boolean;
+  /** Red/blue round-6: allow WASM XOR-mask-beside-blob entitlement packs under bankrupt/maximum. */
+  readonly allowWasmXorMaskSidecar?: boolean;
+  readonly allowWasmSealXorKnownPlaintext?: boolean;
+  /** Lab-only: allow leaked SOLUTION/dotenv/private-key/debug-symbol files in release tree. */
+  readonly allowReleaseHygieneLeak?: boolean;
+  /**
+   * Optional sibling paths for self-seal when `selfSeal` is true (multi-artifact harden).
+   * Relative paths are resolved from the protected module's directory at runtime.
+   */
+  readonly selfSealSiblingPaths?: readonly string[];
+  /**
+   * Opt-in sidecar/entry entanglement (issue #40 / Direction-3). When true and
+   * `sidecarEntanglePaths` is non-empty, JS/Python protect inserts a strip⇒fail
+   * preamble and WASM protect plants a `bla.sidecar.v1` custom-section note
+   * that re-measures sibling sidecar bytes. OFF by default.
+   */
+  readonly sidecarEntangle?: boolean;
+  /**
+   * Sibling sidecar paths (relative to the protected module dir, or absolute)
+   * measured by the strip⇒fail preamble when `sidecarEntangle` is true.
+   */
+  readonly sidecarEntanglePaths?: readonly string[];
+  /** Soft-fold mismatch into opaque seed instead of hard throw. Default false. */
+  readonly sidecarEntangleSoftFold?: boolean;
+  /**
+   * SQLite only, opt-in. The honey tables' generated columns call a function
+   * no stock connection has, so a row read of those tables fails for an
+   * inspector — and so do `PRAGMA integrity_check`, `VACUUM` and a
+   * dump/restore for the application itself. Default false: decoy columns
+   * every SQLite build can evaluate.
+   */
+  readonly sqliteEvalTrap?: boolean;
 }
 
 export interface ProtectionMetrics {
@@ -161,6 +288,8 @@ export interface ProtectionMetrics {
   readonly decoyRoutesInjected: number;
   readonly chaffPayloadsEmbedded: number;
   readonly honeySourceMapsGenerated: number;
+  /** Inline `<script>` bodies the AST shield threw on and shipped unchanged — surfaced so partial HTML protection is never silent. */
+  readonly inlineScriptsFailed: number;
   readonly binarySectionsPatched: number;
 }
 
@@ -169,9 +298,52 @@ export interface ProtectionResult {
   readonly outputPath: string;
   readonly detectedFormat: ArtifactFormat;
   readonly intensity: ProtectionIntensity;
+  /** Present when protect was called with weaveDecoys:true (Python customer-def weave active). */
+  readonly weaveDecoys?: boolean;
+  /** Set when weaveDecoys was requested but the artifact's version has no bytecode weaver. */
+  readonly weaveSkipReason?: string;
+  /** Present when protect was called with selfSeal:true (JS self-integrity binding active). */
+  readonly selfSeal?: boolean;
+  /** Present when protect applied sidecar entry entanglement (strip⇒fail preamble). */
+  readonly sidecarEntangle?: boolean;
+  /**
+   * Requested `sidecarEntanglePaths` entries that could not be bound (missing,
+   * not a regular file, or unreadable). Their bytes were NOT folded into the
+   * strip⇒fail digest, so the applied entanglement covers fewer siblings than
+   * were requested. Absent when every requested path was bound.
+   */
+  readonly sidecarEntangleSkipped?: readonly string[];
+  /** Present when a same-directory Node CJS or ESM WASM loader was auto-wired with the load-time hook. */
+  readonly wasmSidecarLoaderHookApplied?: boolean;
+  /** Present when a same-directory Python loader was auto-wired with the `.pyc` import-time hook. */
+  readonly pycSidecarLoaderHookApplied?: boolean;
+  /** Present when a same-directory Python loader was auto-wired with the GGUF load-time hook. */
+  readonly ggufSidecarLoaderHookApplied?: boolean;
+  /** Present when a same-directory Python loader was auto-wired with the Safetensors load-time hook. */
+  readonly safetensorsSidecarLoaderHookApplied?: boolean;
+  /** Present when a same-directory Python loader was auto-wired with the SQLite load-time hook. */
+  readonly sqliteSidecarLoaderHookApplied?: boolean;
+  /** Present when WASM export rename actually rewrote at least one non-preserved export (#40.3). */
+  readonly wasmExportRenameApplied?: boolean;
+  /**
+   * The rename map behind `wasmExportRenameApplied` (`from` → `to`). Code that
+   * calls a renamed export by its old name no longer works: update the call
+   * sites from this map, or keep the names with `wasmPreserveExports`.
+   */
+  readonly wasmExportRenames?: readonly {
+    readonly from: string;
+    readonly to: string;
+    readonly kind: string;
+  }[];
+  /** Present when WASM export-section order was seed-shuffled (red-blue round-11). */
+  readonly wasmExportOrderShuffled?: boolean;
+  /** Count of long-name decoy export aliases injected (red-blue round-10/12 hygiene). */
+  readonly wasmExportDecoysInjected?: number;
   readonly seed: string;
   readonly originalSha256: string;
   readonly protectedSha256: string;
+  /** Set when the format shield recognised the container but planted nothing (e.g. a plist whose root is not a dictionary). */
+  readonly protectionSkipped?: string;
   readonly metrics: ProtectionMetrics;
   readonly counteredReaVectors: readonly ReaAttackVectorId[];
   readonly beforeAudit: AuditReport;
@@ -185,19 +357,59 @@ export interface VerificationCheck {
   readonly targetReaComponent: string;
   readonly passed: boolean;
   readonly details: string;
+  /** Where a before/after metric's baseline came from; absent when not applicable. */
+  readonly baselineSource?: "measured" | "assumed";
+}
+
+/** Soft-cap annotation when known product gaps still apply (issue #40.6). */
+export interface DefenseScoreGapAnnotation {
+  readonly id: string;
+  readonly summary: string;
+  readonly scoreCap: number;
+}
+
+export interface VerificationAgentAction {
+  readonly id: string;
+  readonly priority: "high" | "medium";
+  readonly reason: string;
+  readonly instruction: string;
+  readonly recommendedMcpTool: string;
+  readonly recommendedArgs?: Readonly<Record<string, unknown>>;
 }
 
 export interface VerificationReport {
   readonly targetPath: string;
   readonly originalPath?: string;
   readonly detectedFormat: ArtifactFormat;
+  /** Structural Counter-REA checks only; not an executable runtime-parity verdict. */
   readonly overallPassed: boolean;
-  readonly defenseScore: number; // 0 to 100
+  readonly verificationScope?: "counter-rea-structural";
+  /** Static inspection does not execute original and protected programmes. */
+  readonly runtimeEquivalence?: {
+    readonly status: "not-tested";
+    readonly reason: string;
+  };
+  /** Soft-capped Counter-REA gate score (0–100). Not a preimage-hardness claim. */
+  readonly defenseScore: number;
+  /** Raw gate score before honesty soft-caps (issue #40.6). */
+  readonly defenseScoreRaw?: number;
+  /** Known gaps that annotated / capped the score. */
+  readonly defenseScoreGaps?: readonly DefenseScoreGapAnnotation[];
+  /** Fixed disclaimer: score ≠ preimage hardness. */
+  readonly defenseScoreDisclaimer?: string;
+  /** Actionable follow-up steps for host coding agents to raise defenseScore or fix failed checks. */
+  readonly agentActions?: readonly VerificationAgentAction[];
   readonly checks: readonly VerificationCheck[];
   readonly tokenAmplificationFactor: number;
   readonly costAmplificationFactor: number;
   readonly obligationGraphExpansionFactor: number;
+  /** True only with actual executable before/after parity evidence; static verify returns false. */
   readonly functionalIntegrityVerified: boolean;
+  /**
+   * Machine-readable statement of what this verification does and does not
+   * guarantee (client-artifact scope only; server authorization is external).
+   */
+  readonly coverageContract?: DefenseCoverageContract;
 }
 
 export interface ShowcaseCaseResult {

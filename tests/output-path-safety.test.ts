@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { protectTarget } from "../src/engine/protector.js";
+import { hardenProject } from "../src/engine/harden.js";
 
 const tempDirs: string[] = [];
 
@@ -51,6 +53,23 @@ describe("protectTarget output path safety", () => {
     expect(readFileSync(join(existingDir, "keep.txt"), "utf8")).toBe("keep\n");
   });
 
+  it.skipIf(process.platform !== "darwin")("allows the macOS /var system alias across input and output roots", () => {
+    const root = makeTempDir();
+    const input = join(root, "bundle.js");
+    const output = join(root, "out", "bundle.js");
+    writeFileSync(input, "export const answer = 42;\n", "utf8");
+
+    expect(() =>
+      protectTarget({
+        inputPath: realpathSync(input),
+        outputPath: output,
+        intensity: "stealth",
+        seed: "macos-var-alias",
+      }),
+    ).not.toThrow();
+    expect(readFileSync(output, "utf8")).toContain("answer");
+  });
+
   it("rejects symlinked directory outputs that resolve inside the input directory", () => {
     const root = makeTempDir();
     const inputDir = join(root, "app");
@@ -58,14 +77,19 @@ describe("protectTarget output path safety", () => {
     const aliasParent = join(root, "alias");
     mkdirSync(insideDir, { recursive: true });
     writeFileSync(join(inputDir, "index.js"), "export const answer = 42;\n");
-    symlinkSync(insideDir, aliasParent, "dir");
+    try {
+      symlinkSync(insideDir, aliasParent, process.platform === "win32" ? "junction" : "dir");
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") return;
+      throw err;
+    }
 
     expect(() =>
       protectTarget({
         inputPath: inputDir,
         outputPath: join(aliasParent, "out"),
       }),
-    ).toThrow(/outside the input directory/);
+    ).toThrow(/symlink/);
   });
 
   it("rejects overwriting the input file through direct, symlink, or hardlink aliases unless inPlace is true", () => {
@@ -75,10 +99,22 @@ describe("protectTarget output path safety", () => {
     const hardlinkFile = join(root, "bundle.hardlink.js");
     const original = "export function calc(x) { return x + 1; }\n";
     writeFileSync(inputFile, original);
-    symlinkSync(inputFile, symlinkFile);
     linkSync(inputFile, hardlinkFile);
+    let hasFileSymlink = true;
+    try {
+      symlinkSync(inputFile, symlinkFile);
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+        hasFileSymlink = false;
+      } else {
+        throw err;
+      }
+    }
 
-    for (const outputPath of [inputFile, symlinkFile, hardlinkFile]) {
+    const candidates = hasFileSymlink
+      ? [inputFile, symlinkFile, hardlinkFile]
+      : [inputFile, hardlinkFile];
+    for (const outputPath of candidates) {
       expect(() => protectTarget({ inputPath: inputFile, outputPath })).toThrow(
         /explicitly enable inPlace/,
       );
@@ -87,9 +123,68 @@ describe("protectTarget output path safety", () => {
 
     protectTarget({
       inputPath: inputFile,
-      outputPath: symlinkFile,
+      outputPath: hasFileSymlink ? symlinkFile : hardlinkFile,
       inPlace: true,
     });
     expect(readFileSync(inputFile, "utf8")).not.toBe(original);
+  });
+
+  it("refuses to write through a symlinked output that points at an unrelated file", () => {
+    const root = makeTempDir();
+    const inputFile = join(root, "bundle.js");
+    const victimFile = join(root, "victim.conf");
+    const outputLink = join(root, "bundle.shielded.js");
+    writeFileSync(inputFile, "export const answer = 42;\n", "utf8");
+    writeFileSync(victimFile, "do not touch\n", "utf8");
+    try {
+      symlinkSync(victimFile, outputLink);
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+        return; // symlink creation needs Developer Mode / admin on Windows
+      }
+      throw err;
+    }
+
+    expect(() =>
+      protectTarget({ inputPath: inputFile, outputPath: outputLink }),
+    ).toThrow(/symlink or hardlinked output/);
+    expect(readFileSync(victimFile, "utf8")).toBe("do not touch\n");
+  });
+
+  it("refuses to write through a hardlinked output that points at an unrelated file", () => {
+    const root = makeTempDir();
+    const inputFile = join(root, "bundle.js");
+    const victimFile = join(root, "victim.conf");
+    const outputLink = join(root, "bundle.shielded.js");
+    writeFileSync(inputFile, "export const answer = 42;\n", "utf8");
+    writeFileSync(victimFile, "do not touch\n", "utf8");
+    linkSync(victimFile, outputLink);
+
+    expect(() =>
+      protectTarget({ inputPath: inputFile, outputPath: outputLink }),
+    ).toThrow(/symlink or hardlinked output/);
+    expect(readFileSync(victimFile, "utf8")).toBe("do not touch\n");
+  });
+
+  it("excludes custom outputDirectory from hardenProject discovery and rejects project root or .git/.node_modules outputDirectory", () => {
+    const root = makeTempDir();
+    mkdirSync(join(root, "dist"), { recursive: true });
+    writeFileSync(join(root, "dist", "app.js"), "export const x = 1;\n", "utf8");
+
+    expect(() =>
+      hardenProject({ directory: root, outputDirectory: root }),
+    ).toThrow(/Output directory must not be the input directory/);
+
+    expect(() =>
+      hardenProject({ directory: root, outputDirectory: join(root, ".git", "out") }),
+    ).toThrow(/Refusing to use protected directory as output/);
+
+    const customOut = join(root, "custom-hardened");
+    const first = hardenProject({ directory: root, outputDirectory: customOut });
+    expect(first.hardenedCount).toBe(1);
+
+    // Re-running with the same custom outputDirectory must not re-discover custom-hardened/*
+    const second = hardenProject({ directory: root, outputDirectory: customOut });
+    expect(second.hardenedCount).toBe(1);
   });
 });

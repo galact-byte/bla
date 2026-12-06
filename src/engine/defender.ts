@@ -1,5 +1,5 @@
-import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { leadingAgentEstimate } from "../core/token-estimator.js";
 import { BLA_IDENTITY } from "../identity.js";
 import {
   inspectReleaseExposure,
@@ -13,8 +13,13 @@ import type {
 } from "../core/types.js";
 import { REA_BUDGET_BREAKER_MATRIX } from "../shields/exhaustion/index.js";
 import { auditTarget } from "./auditor.js";
-import { protectTarget } from "./protector.js";
+import { lstatUnlinkedPath, protectTarget, writeFileAtomicSync } from "./protector.js";
 import { verifyTarget } from "./verifier.js";
+import {
+  signManifestPayload,
+  readManifestSigningKeyOrThrow,
+} from "../core/manifest-signing.js";
+import { verifyWeaveTarget } from "../shields/weave/weave-decoy.js";
 
 export interface OneClickDefenseOptions {
   readonly inputPath: string;
@@ -23,6 +28,54 @@ export interface OneClickDefenseOptions {
   readonly intensity?: ProtectionIntensity;
   readonly seed?: string | number;
   readonly emitManifest?: boolean;
+  /** Opt-in ed25519 signing of the stage-5 manifest. Requires emitManifest. */
+  readonly signManifest?: boolean;
+  /** Path to an ed25519 private key PEM used when signManifest is true. */
+  readonly manifestSigningKeyPath?: string;
+  readonly llmDirectives?: boolean;
+  readonly weaveDecoys?: boolean;
+  /** Emit honey source maps (CLI `--no-honey-maps` / `.blarc` `honeySourceMaps`). Default true. */
+  readonly honeySourceMaps?: boolean;
+  /**
+   * Enforce Agent-First Closed Loop: refuse mechanical defense when source
+   * files have not yet passed Host-Agent structural weave verification
+   * (`bla_verify_weave`).
+   */
+  readonly requireAgentWeave?: boolean;
+  /** Opt-in self-seal / sibling-module integrity binding for JS/Node (issue #40.5). */
+  readonly selfSeal?: boolean;
+  /** Development-only self-seal variant that lets a debugger attach. */
+  readonly selfSealAllowInspector?: boolean;
+  /** Opt-in sidecar/entry entanglement strip⇒fail for JS (issue #40). */
+  readonly sidecarEntangle?: boolean;
+  /** Sibling sidecar paths measured when sidecarEntangle is true. */
+  readonly sidecarEntanglePaths?: readonly string[];
+  readonly sidecarEntangleSoftFold?: boolean;
+  /** WASM public ABI export names to preserve when rename runs (issue #40.3). */
+  readonly wasmPreserveExports?: readonly string[];
+  /** Allow lane-independent JS gates (issue #40.1). Default false. */
+  readonly allowLaneIndependentGates?: boolean;
+  /** Allow bankrupt despite plaintext/reversible seal sidecars (red-blue round-2). Default false. */
+  readonly allowPlaintextSeal?: boolean;
+  /** Allow bankrupt despite clear WASM param/cipher carriers (red-blue round-3). Default false. */
+  readonly allowWasmClearParamCarriers?: boolean;
+  /** Keep stable __vaultPanelDerive_* ABI (red-blue round-3). Default false — rewrite. */
+  readonly allowStablePanelDeriveAbi?: boolean;
+  /** Allow bankrupt despite JS AES wrap-key unwrap footguns (red-blue round-4). Default false. */
+  readonly allowJsAesUnwrap?: boolean;
+  /** Allow bankrupt despite panel offline-oracle packaging (red-blue round-4). Default false. */
+  readonly allowPanelOfflineOracle?: boolean;
+  /** Allow bankrupt despite JS←WASM hydrate param-dump (red-blue round-5). Default false. */
+  readonly allowJsWasmHydrateDump?: boolean;
+  readonly allowWasmXorMaskSidecar?: boolean;
+  /** Allow bankrupt despite seal.revision XOR known-plaintext packs (red-blue round-7). Default false. */
+  readonly allowWasmSealXorKnownPlaintext?: boolean;
+  /** Lab-only: allow leaked SOLUTION/dotenv/private-key/debug-symbol files in release tree. Default false. */
+  readonly allowReleaseHygieneLeak?: boolean;
+  /** Sibling paths forwarded into self-seal when enabled (multi-artifact harden). */
+  readonly selfSealSiblingPaths?: readonly string[];
+  /** SQLite only, opt-in: evaluation-trap columns (see `ProtectionOptions.sqliteEvalTrap`). */
+  readonly sqliteEvalTrap?: boolean;
 }
 
 export interface OneClickDefenseStageSummary {
@@ -41,7 +94,19 @@ export interface OneClickDefenseReport {
   readonly inputPath: string;
   readonly outputPath: string;
   readonly intensity: ProtectionIntensity;
+  /** True when caller opted into weave-decoy labeling/hooks. */
+  readonly weaveDecoys: boolean;
+  /** True when caller opted into self-seal integrity binding. */
+  readonly selfSeal: boolean;
+  /** True when caller opted into sidecar entry entanglement. */
+  readonly sidecarEntangle: boolean;
+  /** True when stage 5 emitted an ed25519-signed manifest. */
+  readonly manifestSigned?: boolean;
+  /** Success of the hardening pipeline and structural Counter-REA checks only. */
   readonly overallSuccess: boolean;
+  readonly overallSuccessScope: "hardening-and-structural-checks";
+  /** Customers must independently test executable runtime equivalence. */
+  readonly runtimeEquivalence?: VerificationReport["runtimeEquivalence"];
   readonly stages: readonly OneClickDefenseStageSummary[];
   readonly releaseExposure: ReleaseExposureReport | null;
   readonly beforeAudit: AuditReport;
@@ -71,21 +136,52 @@ export interface OneClickDefenseReport {
  * Designed so that once an AI Coding Agent attaches BLA via `npx bla-agents@latest setup`,
  * a single command or MCP tool invocation runs the entire 5-stage Counter-REA defense loop:
  *   1. Read-only source-map & symbol exposure check (`inspectReleaseExposure`)
- *   2. Pre-flight 16-vector REA vulnerability & token-cost audit (`auditTarget`)
+ *   2. Pre-flight multi-vector REA vulnerability & token-cost audit (`auditTarget`)
  *   3. Maximum/Bankrupt Resource-Exhaustion + Model-Misjudgment shield injection (`protectTarget`)
  *   4. Counter-REA mathematical & structural invariant verification (`verifyTarget`)
  *   5. Defense attestation manifest generation
  */
-export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseReport {
+export function defendTarget(
+  options: OneClickDefenseOptions,
+  onOutput?: (path: string) => void,
+): OneClickDefenseReport {
   const absInput = resolve(options.inputPath);
+  lstatUnlinkedPath(absInput, options.inPlace === true);
   const intensity: ProtectionIntensity = options.intensity ?? "bankrupt";
+
+  // Fail closed before any pipeline work when signing is requested.
+  let manifestSigningKeyPem: string | undefined;
+  if (options.signManifest === true) {
+    if (options.emitManifest !== true) {
+      throw new Error(
+        "signManifest requires emitManifest — a manifest must be emitted before it can be signed.",
+      );
+    }
+    manifestSigningKeyPem = readManifestSigningKeyOrThrow(options.manifestSigningKeyPath ?? "");
+  }
+
+  // Enforce Agent-First Closed Loop when requireAgentWeave is set
+  if (options.requireAgentWeave === true) {
+    const weaveVerify = verifyWeaveTarget(absInput);
+    if (weaveVerify.files.length > 0 && !weaveVerify.overallPassed) {
+      const actionDetails = weaveVerify.agentActions
+        .slice(0, 5)
+        .map((a) => `[${a.checkId}] ${a.instruction}`)
+        .join("; ");
+      throw new Error(
+        `refused by require_agent_weave (weaveScore=${weaveVerify.weaveScore}/100): Host Agent must perform Stage 2 source surgery before bla_defend (${actionDetails || weaveVerify.summary})`,
+      );
+    }
+  }
 
   // Stage 1: Release Exposure Scan (best-effort for local files/directories)
   let releaseExposure: ReleaseExposureReport | null = null;
+  let releaseExposureError: string | undefined;
   try {
     releaseExposure = inspectReleaseExposure(absInput);
-  } catch {
+  } catch (err) {
     releaseExposure = null;
+    releaseExposureError = err instanceof Error ? err.message : String(err);
   }
 
   // Stage 2: Pre-flight REA Audit
@@ -98,13 +194,75 @@ export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseRe
     ...(options.inPlace !== undefined ? { inPlace: options.inPlace } : {}),
     intensity,
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
-    honeySourceMaps: true,
-  });
+    ...(options.llmDirectives !== undefined
+      ? { llmDirectives: options.llmDirectives }
+      : {}),
+    ...(options.weaveDecoys !== undefined
+      ? { weaveDecoys: options.weaveDecoys }
+      : {}),
+    ...(options.selfSeal !== undefined
+      ? { selfSeal: options.selfSeal }
+      : {}),
+    ...(options.selfSealAllowInspector === true
+      ? { selfSealAllowInspector: true }
+      : {}),
+    ...(options.wasmPreserveExports !== undefined && options.wasmPreserveExports.length > 0
+      ? { wasmPreserveExports: options.wasmPreserveExports }
+      : {}),
+    ...(options.allowLaneIndependentGates === true
+      ? { allowLaneIndependentGates: true }
+      : {}),
+    ...(options.allowPlaintextSeal === true ? { allowPlaintextSeal: true } : {}),
+    ...(options.allowWasmClearParamCarriers === true
+      ? { allowWasmClearParamCarriers: true }
+      : {}),
+    ...(options.allowStablePanelDeriveAbi === true
+      ? { allowStablePanelDeriveAbi: true }
+      : {}),
+    ...(options.allowJsAesUnwrap === true ? { allowJsAesUnwrap: true } : {}),
+    ...(options.allowPanelOfflineOracle === true
+      ? { allowPanelOfflineOracle: true }
+      : {}),
+    ...(options.allowJsWasmHydrateDump === true
+      ? { allowJsWasmHydrateDump: true }
+      : {}),
+    ...(options.allowWasmXorMaskSidecar === true
+      ? { allowWasmXorMaskSidecar: true }
+      : {}),
+    ...(options.allowWasmSealXorKnownPlaintext === true
+      ? { allowWasmSealXorKnownPlaintext: true }
+      : {}),
+    ...(options.allowReleaseHygieneLeak === true
+      ? { allowReleaseHygieneLeak: true }
+      : {}),
+    ...(options.selfSealSiblingPaths !== undefined &&
+    options.selfSealSiblingPaths.length > 0
+      ? { selfSealSiblingPaths: options.selfSealSiblingPaths }
+      : {}),
+    ...(options.sqliteEvalTrap === true ? { sqliteEvalTrap: true } : {}),
+    ...(options.sidecarEntangle !== undefined
+      ? { sidecarEntangle: options.sidecarEntangle }
+      : {}),
+    ...(options.sidecarEntanglePaths !== undefined &&
+    options.sidecarEntanglePaths.length > 0
+      ? { sidecarEntanglePaths: options.sidecarEntanglePaths }
+      : {}),
+    ...(options.sidecarEntangleSoftFold === true
+      ? { sidecarEntangleSoftFold: true }
+      : {}),
+    honeySourceMaps: options.honeySourceMaps !== false,
+  }, onOutput);
 
   // Stage 4: Verify Counter-REA Invariants
-  const verification = verifyTarget(protection.outputPath, absInput);
+  const verification = verifyTarget(protection.outputPath, absInput, {
+    // For a directory the result describes bindings on protected members,
+    // while verifyTarget operates on the directory as a single artifact.
+    selfSealEnabled: protection.detectedFormat !== "directory" && protection.selfSeal === true,
+    sidecarEntangleEnabled: protection.sidecarEntangle === true,
+    wasmExportRenameApplied: protection.wasmExportRenameApplied === true,
+  });
 
-  const afterEst = protection.afterAudit.agentEstimates[0]!;
+  const afterEst = leadingAgentEstimate(protection.afterAudit.agentEstimates);
   const exhaustionSummary = {
     reaBudgetsTripped: protection.afterAudit.reaSimulation.triggeredResourceLimits,
     obligationLedgerNodesBefore:
@@ -125,18 +283,32 @@ export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseRe
     decoyRoutesAndGrpcMethods: protection.metrics.decoyRoutesInjected,
   };
 
+  const baselineSkipped =
+    (beforeAudit.walkSkipped?.directories ?? 0) + (beforeAudit.walkSkipped?.files ?? 0);
+  const baselineIncomplete =
+    beforeAudit.reaSimulation.parseStatus !== "complete" || baselineSkipped > 0;
+  const baselineGap =
+    baselineSkipped > 0
+      ? `${baselineSkipped} entry(ies) outside the audit bounds`
+      : `parse status ${beforeAudit.reaSimulation.parseStatus}`;
+
   const stages: OneClickDefenseStageSummary[] = [
     {
       stage: "1-release-exposure-scan",
-      status: "passed",
-      headline: releaseExposure
-        ? `Inspected ${releaseExposure.filesInspected} file(s); ${releaseExposure.findings.length} raw source-map exposure finding(s) neutralized`
-        : "Binary/container target validated for direct shield injection",
+      status: releaseExposureError === undefined ? "passed" : "warn",
+      headline:
+        releaseExposureError !== undefined
+          ? `Release exposure scan could not run (${releaseExposureError}); the shield pipeline continues without an exposure report`
+          : releaseExposure
+            ? `Inspected ${releaseExposure.filesInspected} file(s); ${releaseExposure.findings.length} raw source-map exposure finding(s) recorded (this stage does not modify the target)`
+            : "Binary/container target validated for direct shield injection",
     },
     {
       stage: "2-preflight-rea-audit",
-      status: "passed",
-      headline: `Baseline REA exposure ${beforeAudit.exposureScore}/100 (${beforeAudit.protectionStatus}) audited across ${beforeAudit.exposedItems.length} surface items`,
+      status: baselineIncomplete ? "warn" : "passed",
+      headline: baselineIncomplete
+        ? `Partial baseline REA exposure ${beforeAudit.exposureScore}/100 (${beforeAudit.protectionStatus}) audited across ${beforeAudit.exposedItems.length} surface items — ${baselineGap}`
+        : `Baseline REA exposure ${beforeAudit.exposureScore}/100 (${beforeAudit.protectionStatus}) audited across ${beforeAudit.exposedItems.length} surface items`,
     },
     {
       stage: "3-exhaustion-and-deception-shield",
@@ -146,17 +318,23 @@ export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseRe
     {
       stage: "4-counter-rea-invariant-verification",
       status: verification.overallPassed ? "passed" : "warn",
-      headline: `Defense score ${verification.defenseScore}/100 | Token amplification: ${verification.tokenAmplificationFactor}x | Attacker API bill: ~$${afterEst.estimatedCostUsd.toFixed(2)}`,
+      headline: `Defense score ${verification.defenseScore}/100 | Token amplification: ${verification.tokenAmplificationFactor}x | Attacker API bill: ~$${afterEst.estimatedCostUsd.toFixed(2)} | Runtime equivalence NOT VERIFIED`,
     },
   ];
 
   let manifestPath: string | undefined;
+  let manifestSigned = false;
   if (options.emitManifest) {
     manifestPath = `${protection.outputPath}.bla-manifest.json`;
+    const attestationKind =
+      options.signManifest === true ? ("ed25519" as const) : ("unsigned" as const);
     const manifestPayload = {
       schema: "https://bla.tools/schemas/defense-manifest-v1.json",
       blaVersion: BLA_IDENTITY.version,
       protectedAt: new Date().toISOString(),
+      // Honesty: this JSON is an attestation record, not a cryptographic signature.
+      // Set attestationKind to "ed25519" only when a real signature is attached.
+      attestationKind,
       inputSha256: protection.originalSha256,
       protectedSha256: protection.protectedSha256,
       detectedFormat: protection.detectedFormat,
@@ -167,11 +345,27 @@ export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseRe
       exhaustionSummary,
       deceptionSummary,
     };
-    writeFileSync(manifestPath, JSON.stringify(manifestPayload, null, 2) + "\n", "utf8");
+    let payloadToWrite: Record<string, unknown> = manifestPayload;
+    if (attestationKind === "ed25519") {
+      // manifestSigningKeyPem is guaranteed non-undefined by the fail-closed
+      // validation at function entry whenever signManifest is true.
+      payloadToWrite = signManifestPayload(manifestPayload, manifestSigningKeyPem!);
+      manifestSigned = true;
+    }
+    writeFileAtomicSync(
+      manifestPath,
+      JSON.stringify(payloadToWrite, null, 2) + "\n",
+      "utf8",
+    );
+    onOutput?.(manifestPath);
     stages.push({
       stage: "5-defense-attestation-manifest",
       status: "passed",
-      headline: `Emitted signed Counter-REA attestation manifest to ${manifestPath}`,
+      headline: `Emitted ${
+        manifestSigned ? "ed25519-signed" : "unsigned"
+      } Counter-REA attestation manifest${
+        manifestSigned ? "" : " (not ed25519-signed)"
+      } to ${manifestPath}`,
     });
   }
 
@@ -180,13 +374,19 @@ export function defendTarget(options: OneClickDefenseOptions): OneClickDefenseRe
     inputPath: absInput,
     outputPath: protection.outputPath,
     intensity,
+    weaveDecoys: options.weaveDecoys === true,
+    selfSeal: protection.selfSeal === true,
+    sidecarEntangle: protection.sidecarEntangle === true,
     overallSuccess: verification.overallPassed,
+    overallSuccessScope: "hardening-and-structural-checks",
+    runtimeEquivalence: verification.runtimeEquivalence,
     stages,
     releaseExposure,
     beforeAudit,
     protection,
     verification,
     ...(manifestPath !== undefined ? { manifestPath } : {}),
+    ...(manifestSigned ? { manifestSigned } : {}),
     exhaustionSummary,
     deceptionSummary,
   };

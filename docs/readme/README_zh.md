@@ -2,293 +2,350 @@
 
 [English](../../README.md) · **简体中文** · [繁體中文](README_zh-TW.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Türkçe](README_tr.md) · [Русский](README_ru.md) · [Tiếng Việt](README_vi.md) · [ไทย](README_th.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Français](README_fr.md) · [Українська](README_uk.md) · [Polski](README_pl.md) · [Português (Brasil)](README_pt-BR.md) · [العربية](README_ar.md) · [فارسی](README_fa.md) · [Bahasa Indonesia](README_id.md) · [Italiano](README_it.md) · [Ελληνικά](README_el.md) · [മലയാളം](README_ml.md) · [Roman Urdu](README_ur-Latn.md) · [Română](README_ro.md)
 
-# <img src="../assets/logo.png" alt="BLA Shield" width="42" align="absmiddle" /> BLA: Blind LLM Agents
-
-### 用于保护二进制文件、应用程序与运行时行为免受 AI 自动化逆向分析的 MCP 与 CLI 工具。
-
-**指向你准备发布的构建产物，从源码、字节码到二进制层面保护核心逻辑与运行时行为。**
-
-[![npm version](https://img.shields.io/badge/npm-bla--agents-2563eb?style=flat-square&logo=npm)](https://www.npmjs.com/package/bla-agents)
-[![MCP tool catalog](https://img.shields.io/badge/MCP-tool_catalog-3b82f6?style=flat-square)](../cli-and-mcp.md)
-[![Node.js requirements](https://img.shields.io/badge/Node.js-%5E22.13_%7C%7C_%3E%3D24-0284c7?style=flat-square&logo=nodedotjs&logoColor=white)](#你可以保护哪些目标)
-[![Counter-REA Verified](https://img.shields.io/badge/Counter--REA-BLUE_SHIELD-1d4ed8?style=flat-square)](#基准测试与案例)
-[![MIT license](https://img.shields.io/badge/license-MIT-38bdf8?style=flat-square)](../../LICENSE)
-
-**[官方网站 (bla.tools)](https://bla.tools/) · [技术指南](https://bla.tools/guides/) · [测试案例](https://bla.tools/showcase/)**
-
-[快速开始](#快速开始) · [工作原理](#工作原理) · [你可以保护哪些目标](#你可以保护哪些目标) · [基准测试与案例](#基准测试与案例) · [常见问题 (FAQ)](#常见问题-faq) · [文档](#文档)
-
-<code>npx bla-agents setup</code> · <code>npx bla-agents defend ./dist --manifest</code>
-
-</div>
-
-> [!IMPORTANT]
-> 请从官方仓库 [qybaihe/bla](https://github.com/qybaihe/bla) 或 npm 包 [bla-agents](https://www.npmjs.com/package/bla-agents) 获取 BLA。
-
-<div align="center">
-
 <br />
 
-<img src="../assets/bla-vs-rea-showcase.svg" alt="未受保护产物与 BLA 加固产物的逆向分析对比" width="1200" />
+<img src="../assets/logo.png" alt="BLA Shield" width="88" />
 
-<br />
+# BLA: Blind LLM Agents
+
+### **Poison → Exhaust → Hallucinate. 让自动化逆向分析再次“破产”。**
+
+**开源的 Counter-REA 蓝队防御 MCP 服务与 CLI 工具 —— 专为保护软件发布产物免受 AI 逆向分析代理（`morluto/rea`、自动化反编译与大模型逆向流水线）还原而设计，同时保持 100% 运行时等价。**
+
+[![npm version](https://img.shields.io/badge/npm-bla--agents_v3.8.0-2563eb?style=for-the-badge&logo=npm&logoColor=white)](https://www.npmjs.com/package/bla-agents)
+[![GitHub Trending](https://img.shields.io/badge/GitHub_Trending-%235_Daily-7c3aed?style=for-the-badge&logo=github&logoColor=white)](https://trendshift.io/repositories/323569)
+[![MCP Server](https://img.shields.io/badge/MCP-31_项防御工具-0ea5e9?style=for-the-badge)](../cli-and-mcp.md)
+[![Formats](https://img.shields.io/badge/支持格式-26_种构建产物-0284c7?style=for-the-badge)](#支持的产物格式与覆盖矩阵)
+[![Counter-REA](https://img.shields.io/badge/Counter--REA-真机实测验证-1d4ed8?style=for-the-badge)](#真机对抗实测结果vs-真实-rea)
+[![MIT License](https://img.shields.io/badge/License-MIT-38bdf8?style=for-the-badge)](../../LICENSE)
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/323569" target="_blank" rel="noopener noreferrer">
+    <img src="../assets/bla-github-trending-badge.png" alt="GitHub Trending — 当日趋势榜第 5 名" width="270" height="54"/>
+  </a>
+</p>
+
+**[🌐 官方网站 (bla.tools)](https://bla.tools/) · [📖 防御指南](https://bla.tools/guides/) · [📊 基准测试大盘](https://bla.tools/showcase/) · [🎯 CrackMe 竞技场](https://bla.tools/crackme/) · [🏢 企业级定制](https://bla.tools/enterprise/) · [⚖️ 免责声明](../../DISCLAIMER.md)**
+
+[30 秒快速开始](#-30-秒快速开始) · [工作原理（Agent 闭环）](#-工作原理agent-主导的四阶段闭环加固) · [真机实测结果](#真机对抗实测结果vs-真实-rea) · [格式覆盖矩阵](#支持的产物格式与覆盖矩阵) · [16 项基准测试](#基准测试16-个目标产物) · [CrackMe 竞技场](#-红蓝对抗-crackme-竞技场) · [常见问题 (FAQ)](#常见问题-faq)
 
 </div>
 
 ---
 
-BLA 是一个面向软件发布产物的防御性 MCP 服务与 CLI 工具，用于评估、加固并验证软件对 AI 自动化逆向工具（如 REA）的抗分析能力。它可以在不修改业务源码的前提下，扫描发布产物中的符号与 SourceMap 暴露面、注入特定格式的静态与运行时保护层，并验证加固后产物的运行时行为与原版完全一致。
+> [!IMPORTANT]
+> **仅限防御性使用：** BLA 严格面向软件开发者与安全团队保护**自有软件知识产权与发布产物**。详见 [DISCLAIMER.md](../../DISCLAIMER.md)。
+> 请从官方仓库 [qybaihe/bla](https://github.com/qybaihe/bla) 或 npm 包 [`bla-agents`](https://www.npmjs.com/package/bla-agents) 获取。
 
-BLA 支持将你的编程代理连接到原生二进制、JavaScript 与 Electron 应用、WebAssembly 模块、Python 字节码、SQLite 数据库、AI 模型权重与移动端包体的保护工作流中。你也可以直接在终端或打包工具（Vite / Webpack / Rollup / esbuild）中调用相同能力。
+<div align="center">
+<img src="../assets/bla-vs-rea-showcase.svg" alt="未受保护产物与 BLA 加固产物的逆向分析对比" width="1200" />
+</div>
 
-`setup` 会向你的编程代理注册 BLA 的 MCP 服务并安装配套技能说明。所有静态、字节码与二进制保护模块均已内置，无需额外安装外部编译器或第三方加壳工具。
+<br />
 
-## 快速开始
+<table>
+<tr>
+<td width="33%" valign="top">
 
-### 配置你的 Agent
+### 🔴 未接入 BLA 时
+AI 逆向代理（`REA` + 编程 Agent）可在单条命令内解包 `.asar`、还原 SourceMap、配对 IPC 通道、提取 `.wasm` / `.sqlite` / `.safetensors`，在**数十秒、约 $0.20 成本内**完整克隆核心业务逻辑。
 
-安装 Node.js 与 npm 后，运行：
+</td>
+<td width="33%" valign="top">
+
+### 🛡️ 接入 BLA（`bla harden .`）后
+REA 的默认分析流程直接撞上它自己的资源配额（`primitive-candidates > 256`、`ASAR > 16 MiB`、`WASM > Wabt 上限`、`SQLite 虚拟生成列陷阱`），陷入高拟真影子状态机，16 项基准的模型化估算 Token 消耗放大 **105.6×–4,817.7×**（基于 `token-estimator.ts` 内部成本模型）。这些配额大多可由调用方调高，含义见[实测结果](#真机对抗实测结果vs-真实-rea)。
+
+</td>
+<td width="33%" valign="top">
+
+### ⚡ 100% 运行时等价
+所有预算爆破图与诱饵载荷均位于 $O(1)$ 数论不透明谓词（$7x^2 - 1 \neq y^2 \pmod 7$）保护的不可达分支或惰性元数据段中。**16/16** 个基准测试目标 **100% 通过输入/输出等价校验**。
+
+</td>
+</tr>
+</table>
+
+---
+
+## ⚡ 30 秒快速开始
+
+### 方式一：单条命令一键加固（CLI）
+指向任意项目或构建目录，BLA 会自动发现可保护产物（`dist/`、`build/`、`.asar`、`.wasm`、`.sqlite`、`.safetensors`、原生二进制、Python/C/Rust/Go）并依次执行 **暴露审计 → 护盾注入 → 等价验证**：
+
+```bash
+# 推荐 Node.js ^22.23.4 或 >=24.0.0
+npx bla-agents harden .            # 只写出部分镜像 .bla-hardened/，此时尚未交付
+npx bla-agents harden . --apply    # 交付：用加固后的文件替换构建产物
+npx bla-agents harden . --restore  # 撤销：恢复原始构建产物
+```
+
+请先完成构建——`harden` 只处理构建产物，不会改动工具链文件。`--apply` 只覆盖构建产物（绝不覆盖源码），原始文件备份在项目之外；发布前请对替换后的产物运行你自己的测试。
+
+### 方式二：Agent 主导的闭环源码织入与产物加固（MCP + Skill）
+一键将 BLA 注册到你的编程 Agent（支持 **Claude Code、Cursor、Codex、Windsurf、Gemini CLI、GitHub Copilot CLI、VS Code、OpenCode、Antigravity**）：
 
 ```bash
 npx bla-agents setup
 ```
 
-选择你使用的编程代理（或加上 `--all-detected --yes`），预览变更并确认。`setup` 会注册 BLA 的 MCP 服务器并安装 `blind-llm-agents` 技能，同时自动备份原有配置文件。完成后重启你的 Agent 即可。
+随后只需在你的 Agent 中发送一句话：
 
-支持 Claude Code、Codex、Cursor、Gemini CLI、Windsurf、Google Antigravity、OpenCode、VS Code 与 GitHub Copilot CLI。手动配置方式参见[安装与配置指南](../installation.md)。
-
-### 在 Agent 中使用
-
-连接完成后，可以直接通过自然语言调用完整的 5 阶段加固流程，或按步骤单独执行：
-
-- **一键执行完整保护流程（`bla_defend` —— 暴露巡检 → 风险审计 → 护盾注入 → 等价性验证 → 签名清单）：**
-  ```text
-  对 ./dist 目录执行 bla_defend（使用 bankrupt 级别并输出验证清单）。
-  ```
-- **1. 发布前暴露面审计（`Audit`）：**
-  ```text
-  使用 BLA 审计 ./dist 目录，列出暴露的模块、符号和 Electron IPC 通道，并评估自动化逆向还原的风险。
-  ```
-- **2. 保护目标产物（`Protect`）：**
-  ```text
-  使用 BLA 保护 ./dist/app.asar，将加固后的产物输出到 ./dist/app.shielded.asar。
-  ```
-- **3. 验证保护效果与运行一致性（`Verify`）：**
-  ```text
-  对比验证 ./dist/app.shielded.asar 与原文件 ./dist/app.asar，确认静态分析状态已降级为 limited 且功能保持一致。
-  ```
-
-### 使用终端命令
-
-所有工作流均可通过 `npx bla-agents`（或全局安装后的 `bla`）在终端直接运行：
-
-- **一键完整保护流程（`defend`）** —— 单条命令依次执行 `inspect-release`、`audit`、`protect`、`verify` 并生成 `.bla-manifest.json`：
-  ```bash
-  npx -y bla-agents@latest defend /absolute/path/to/app --manifest
-  ```
-- **1. 审计目标暴露度（`audit`）** —— 查看暴露评分（`0–100`）、可见符号与预估分析开销：
-  ```bash
-  npx -y bla-agents@latest audit /absolute/path/to/app --json
-  ```
-- **2. 保护目标产物（`protect`）** —— 应用静态预算阈值保护、调用图扩展、诱饵元数据与运行时检测：
-  ```bash
-  npx -y bla-agents@latest protect /absolute/path/to/app -o /absolute/path/to/app.shielded --intensity bankrupt
-  ```
-- **3. 验证保护结果（`verify`）** —— 检查静态/语义分析器是否触发资源上限并保持运行等价：
-  ```bash
-  npx -y bla-agents@latest verify /absolute/path/to/app.shielded /absolute/path/to/app
-  ```
-- **4. 运行 8 项基准测试（`benchmark`）**：
-  ```bash
-  npx -y bla-agents@latest benchmark
-  ```
-- **5. 生成 C/C++、Rust 或 Go 编译期保护头文件（`emit-headers`）**：
-  ```bash
-  npx -y bla-agents@latest emit-headers --lang c -o ./include/bla_shield.h
-  ```
-
-如需全局安装 `bla` 命令：
-
-```bash
-npm install --global bla-agents
-bla --help
+```text
+使用 BLA 对当前项目进行防逆向闭环加固
 ```
 
-### 在构建打包工具中使用（Vite / Rollup / Webpack / esbuild）
+宿主 Agent 将自动编排 BLA 的 31 个 MCP 工具（`bla_weave_plan` → 源码级状态缠绕与字符串加密 → `bla_verify_weave` → `bla_harden` → `bla_verify`），从源码结构到最终产物完成全链路防护。每个结果都带有 `nextSteps`，Agent 会据此把事情做完：先征得你同意，再用加固文件替换构建产物（`apply`），最后运行你的测试。
 
-导入 `bla-agents/bundler`，在构建阶段自动保护输出的 JS 分包、SourceMap 与 `.wasm` 模块：
+### 方式三：构建打包插件（Vite / Rollup / Webpack / esbuild）
+在前端或全栈构建阶段自动保护 JS 分包、注入 VLQ v3 诱饵 SourceMap 并加固 `.wasm` 模块：
 
 ```typescript
 import { defineConfig } from "vite";
 import { blaVitePlugin } from "bla-agents/bundler";
 
 export default defineConfig({
-  plugins: [blaVitePlugin({ intensity: "bankrupt", enableHoneySourceMaps: true })],
+  plugins: [blaVitePlugin({ intensity: "bankrupt", honeySourceMap: true })],
 });
 ```
 
-### 更新 BLA
+---
 
-如果通过 `npm install --global` 或 `bun add --global` 安装：
+## 🧠 工作原理：Agent 主导的四阶段闭环加固
 
-```bash
-bla update
+传统混淆器仅做标识符重命名（如 `_0x1a2b`），在大语言模型的控制流归纳能力面前形同虚设；而重型商业虚拟化壳则容易破坏跨平台构建并带来高昂的性能损耗。
+
+**BLA 3.x 将宿主 Agent 的源码级手术织入与 26种格式原生护盾深度结合：**
+
+```mermaid
+flowchart LR
+  subgraph S1["阶段 1 · 侦察与规划"]
+    A["bla_audit / bla_lint"] --> B["bla_weave_plan"]
+  end
+  subgraph S2["阶段 2 · Agent 源码级手术"]
+    B --> C["bla_encrypt_strings\n(AST 区间 XOR + 密钥流)"]
+    C --> D["bla_bind_scope\n(多点调用栈与状态缠绕)"]
+    D --> E["bla_verify_weave"]
+  end
+  subgraph S3["阶段 3 · 多格式产物护盾"]
+    E --> F["bla_harden / bla_defend\n(26格式护盾 + Self-Seal 自封印)"]
+  end
+  subgraph S4["阶段 4 · 对抗与等价门禁"]
+    F --> G["bla_verify\n(预算触发验证 + 100% 运行等价)"]
+  end
 ```
 
-如果使用 `npx`，可通过以下命令更新 Agent 注册配置与技能文件：
+| 四大防御支柱 | 核心技术机制 | 对 AI 逆向代理的实际打击效果 |
+| :--- | :--- | :--- |
+| **1. Poison（认知投毒）** | 植入符合格式规范的蜜罐凭据、SGX/TPM2/Secure Enclave 硬件飞地清单、VLQ v3 诱饵 SourceMap 与高拟真影子状态机。 | 迫使大模型在相互冲突的证据假说间分裂注意力，沿合成诊断线索陷入死胡同。 |
+| **2. Exhaust（预算爆破）** | 精确触发分析器的默认配额上限（`primitive-candidates`、ASAR 16 MiB 头部、WASM Wabt 表达上限、SQLite 虚拟生成列求值、AI 模型 32 层嵌套、PCAP tshark 字段输出（固定 8 MiB）、Electron 32 个 Fuse 哨兵）。 | 将 REA 的默认分析状态从 `COMPLETE` 降级为 `LIMITED` 或直接抛出容量异常。凡是 REA 允许调用方调高的配额，这只让攻击者多重试一次，而不是挡住分析——见实测表最后一列。 |
+| **3. Entangle（反剥离缠绕）** | 通过运行时 SHA-256 摘要（`--self-seal`、`--sidecar-entangle`）与多点调用域折叠（`bla_bind_scope`）将 JS ↔ WASM ↔ 原生二进制深度绑定。 | 阻止红队直接裁剪诱饵分支、NOP 单点校验或将导出函数当作离线解密 Oracle 调用。 |
+| **4. Runtime（楚门世界）** | 原地加固 Electron V1 Fuse 位（`RunAsNode=0`、`Inspect=0`），并检测 CDP、Inspector、Frida 与 WebDriver 挂载（`runtime-shield.ts`）。 | 在动态调试会话中返回可信的合成遥测数据，同时保证正常用户运行零感知。 |
+
+---
+
+## 🔬 真机对抗实测结果（vs. 真实 REA）
+
+BLA 将评测证据明确划分为四个层级，避免把模型估算与真实进程测量混为一谈：
+
+| 证据层级 | 执行内容 | 测量指标 | 原始数据位置 |
+| :--- | :--- | :--- | :--- |
+| **1. 真实 REA 进程探针** | 直接调用真实 `morluto/rea`（`05be423`）分析 14 个格式样本（`npm run redteam:rea`） | 进程级预算超限 / 容量拒绝 / 脱敏结果 | [`docs/redteam/empirical-rea-validation.md`](../redteam/empirical-rea-validation.md) · [`.json`](../redteam/empirical-rea-validation.json) |
+| **2. 黑盒 Agent 红蓝对抗** | 独立编程 Agent 仅接触加固后产物（无源码、无密钥） | 静态密钥还原、授权绕过、运行时钩子逃逸与自动剥层（共两轮） | [下方红蓝对抗矩阵](#黑盒-agent-红蓝对抗实测) · PR [#345](https://github.com/qybaihe/bla/pull/345) |
+| **3. 真实 Shell Agent 独立实验** | 带 Shell 权限的 Agent 实测 BLA v3.6.0（[issue #319](https://github.com/qybaihe/bla/issues/319)） | 真实输入 Token 消耗与功能还原通过率 | [实测 Agent 基线](#真实-shell-agent-还原实验) |
+| **4. 确定性基准与工程开销** | `node dist/cli.js benchmark --json` + [`scripts/bench-harden.mjs`](../../scripts/bench-harden.mjs) | 暴露分下降、义务节点膨胀、模型化 REA 成本、功能等价、构建/运行时开销 | [16 项基准与工程开销](#-基准测试16-个目标产物) |
+
+以下数据来自在标准硬件上直接运行**真实 `morluto/rea`** 分析 BLA 加固产物的实测记录（`npm run redteam:rea`）。完整机器可读报告见 [`docs/redteam/empirical-rea-validation.md`](../redteam/empirical-rea-validation.md) / [`.json`](../redteam/empirical-rea-validation.json)。
+
+> **REA 的预算大多是调用方可以调高的默认值。** 截至 REA `05be423`（2026-11-17），这些上限是每次调用的入参或设置项，REA 自己的报错会告诉 Agent 该调哪一个（`asar.max_header_bytes` 最高 256 MiB、`max_interface_bytes` 最高 512 MiB、`max_chunks`、`semantic_precision`）。因此下表的 ❌ 表示 *REA 按默认配置运行时在此止步*：靠体积触发的诱饵只让攻击者多重试一次，并不能把 REA 挡在门外。最后一列标明哪些上限在 REA 中是写死的；**JavaScript 字符串**是唯一在调高预算后实测的一行。
+
+最近一次记录：**2026-11-18**，REA `05be423`，**Node v26.12.1**（macOS arm64），**Wabt 1.0.42**，**tshark 4.4.1**。REA 只在 Linux / Windows 上分析抓包文件，因此在 macOS 上由脚手架按 REA 自身 provider 里的参数执行它的两遍 tshark，再把输出交给 REA 的解析器。探针调不通 REA 时记为脚手架错误（`status: unverified`，退出码 2），不会算作预算命中。
+
+| 产物格式 | 加固前 → 加固后体积 | REA 实测分析结果 | 实际触发的 REA 内部预算阈值 / 异常信息 | 调用方能否调高？ |
+| :--- | ---: | :--- | :--- | :--- |
+| **Go buildinfo** | 50 KiB → 1.17 MiB | ⚠️ 判为格式损坏而拒绝 | `BinaryFormatFailure` — *Go build-info string range is truncated*。REA 读不到加固产物的构建信息，但它现在先检查字符串范围，再检查 `max_build_info_bytes`（1 MiB）——后者才是该诱饵瞄准的预算 | 未实测 |
+| **Erlang BEAM** | 84 B → 241 KiB | ❌ 容量溢出拒绝 | `max_chunks` — *BEAM form exceeds the 64-chunk budget* | 能 — `max_chunks` |
+| **EVM 字节码** | 16 B → **4.00 MiB** | ⚠️ 被接受，仅略低于上限 | 占用 `EVM_PRODUCER_LIMIT_DEFAULTS.input_bytes` 4,194,304 字节中的 4,190,208 字节；脚手架不运行 EVMole worker 本身 | 能 — `producer_limits.input_bytes` |
+| **PCAP 抓包** | 24 B → 1.91 MiB | ❌ 预算超限拒绝 | REA 向 tshark 请求 25 个选定字段，并把这部分输出限制在 8 MiB 的 `TSHARK_JSON_MAX_BYTES` 内：加固后的抓包输出 12.7 MiB，`inspect_pcap_capture` 以不可重试的资源错误失败。起作用的是 10 个 DNS 应答包——每个 4,076 条应答，都用 2 字节压缩指针指向一个 251 字符的名字，tshark 会把它完整打印出来。没有它们时，REA 读出了其余 160 个诱饵包（116 KiB） | 不能 — 固定上限，REA 没有对应设置 |
+| **Electron ASAR** | 607 B → **16.9 MiB** | ❌ 容量溢出拒绝 | `DEFAULT_ASAR_MAX_HEADER_BYTES` (16 MiB) | 能 — `asar.max_header_bytes`，最高 256 MiB |
+| **WASM + Wabt** | 54 B → **6.56 MiB** · 251 导出 | ⚠️ `ifaceState=partial` | `max_interface_bytes` (32 MiB) — *Typed WASM interface representation exceeds max_interface_bytes* | 能 — 最高 512 MiB |
+| **SQLite** (Node 24，需 `--sqlite-eval-trap`) | 12 KiB → 56 KiB | ❌ 蜜罐表求值陷阱阻断 | `SqliteColumnEvaluationFailure` — 蜜罐虚拟生成列触发未知 `enclave_unseal_payload()`。该陷阱需显式开启（3.4.3 及之前为默认行为）：它同样会让宿主程序自己的 `PRAGMA integrity_check` / `VACUUM` 失败。默认加固只加入 REA 可读的蜜罐表；业务表从不被隐藏。 | 不是预算——是求值失败 |
+| **JavaScript** | 761 B → 153 KiB | ❌ 语义预算拒绝 | 同时触发 `alias-selections` + `getter-expansion` + `primitive-bytes` + `primitive-candidates` | 能 — `semantic_precision` |
+| **JavaScript 字符串** | 340 B → 154 KiB | ✅ 3 个已知值均不在 REA 的结果中 | 一个接口 URL、一个 IPC 通道名、一个 SHA-256 摘要，分别在 1× / 4× / 64× 预算下测试；未加固时 REA 三个全部读出。3.4.3 及之前分片以明文写出：REA 在默认预算下就列出通道名，预算调高 4× 后三个全部列出 | 本行已调高至 64× |
+| **Safetensors** | 128 B → 9.7 KiB | ❌ 容量溢出拒绝 | `MODEL_JSON_NESTING` — *Safetensors JSON nesting exceeds 32 levels*（HF 正常加载，权重不变） | 不能 — 固定 32 |
+| **GGUF 模型** | 24 B → 7.3 KiB | ❌ 容量溢出拒绝 | `MODEL_METADATA_NESTING` — *GGUF metadata nesting exceeds 32 array frames* | 不能 — 固定 32 |
+| **Electron Fuses** | 50 KiB → 1.17 MiB | ❌ 预算超限拒绝 | `ELECTRON_FUSE_LIMITS.maximumSentinelsPerSlice` (>32) | 不能 — 固定 32 |
+| **Flutter 常量池** | 50 KiB → 1.17 MiB | ⚠️ 触发截断上限 | `MAX_POOL_URIS` / `MAX_POOL_TOKENS`（REA 输出被截断） | 能 — `uri_limit` / `token_limit` |
+
+### 黑盒 Agent 红蓝对抗实测
+
+测量时间：**2026-11-30**，BLA `main`（`37dddd4`，Node v24.22.3，macOS arm64）。我们构建了 3 个自有测试目标——3 文件 Node CJS 授权套件（`node-suite`）、ESM 加载器 + WASM 保险库（`wasm-vault`）、2 文件 Python 订阅门禁（`py-gate`）——以 `bankrupt` + `weaveDecoys: true` + `selfSeal: true` + `sidecarEntangle: true` + `apply: true` 加固，三者均通过 `bla verify`（防御分 **99 / 93 / 98**），且标准输出与退出码和原程序完全一致。
+
+**第一轮**派出 4 个仅接触加固产物的独立黑盒红队 Agent，全部成功还原密钥，并在保持行为一致的前提下去除了 **97.6%–99.98%** 的注入防护层。蓝方据此修复了 4 处结构性弱点（`ast-shield.ts`、`python.ts`、`self-seal.ts`、`wasm.ts`）。**第二轮**更换随机种子重新加固，并派出全新的黑盒 Agent 复测：
+
+| 攻击手段 | 第一轮（修复前） | 第二轮（修复后） |
+| :--- | :--- | :--- |
+| **JS 固定低 1 字节种子 / 修改高 24 位（8..31）** | 100% 还原 `whsec_…` / `vk_live_…` 密钥 | **已阻断** —— **0/24** 次还原成功，输出乱码或诱饵 URL |
+| **调试 / 预加载参数**（`--inspect`、`--import`、`--require`、`-r`、`NODE_OPTIONS`） | 在完整性检查前注入钩子 | **已阻断** —— 进程退出码 1（`integrity check failed`） |
+| **外部 ESM 包装模块注入 `fs` `Proxy` 钩子** | 绕过 `getBuiltinModule("node:fs")` 同一性检查 | **已阻断** —— 原生 `util.types.isProxy` 识别 `fs` 代理钩子 |
+| **Python 明文密钥 grep 与自校验/warm-up 剥离** | 明文读出 `sk_live_…`，剥层后照常运行 | **已阻断** —— 零明文残留；删除或打桩自校验 / warm-up 即失败关闭 |
+| **WASM 按 `bla.*` / `enclave.*` 段名前缀剥段** | 按前缀删掉 3.87 MB 防护段 | **已阻断** —— 种子派生普通段名；删段触发 sidecar 摘要不匹配 |
+| **单文件 / 兄弟文件直接篡改不重签** | 部分场景可绕过 | **已阻断** —— SHA-256 校验失败关闭（离线 `bla verify` 退出码 2） |
+| **完整静态常量折叠种子 + 带内无密钥 SHA-256 重签** | 剥除 **97.6%–99.98%** 防护字节 | **仍可突破（白盒天花板）** —— 带内盐与无密钥摘要可被攻击者重算 |
+
+> **诚实结论：** BLA 能阻断低成本的剥层、常规调试/预加载捷径和直接篡改，并迫使 REA 默认分析器进入预算受限状态。但它**不提供白盒密码学保密性**：愿意完整常量折叠运行时种子、重算带内无密钥 SHA-256 摘要、或用 `node -e` 在内存中钩住 `Module.prototype._compile` 的系统性攻击者，仍能剥离客户端防护层并还原业务逻辑。核心签名密钥与最高价值机密请始终保存在服务端。
+
+### 真实 Shell Agent 还原实验
+
+真实带 Shell 权限的编程 Agent 实际消耗是多少？[针对 BLA v3.6.0 的独立实验](https://github.com/qybaihe/bla/issues/319)（每目标 3 次运行，仅 Stage 1）测得：在通过默认分数门禁的 4 个目标上，基线调整后的输入 Token 中位数放大 **1.86×–3.58×**（第 5 个目标 SQLite 未过门禁，为 **1.18×**）；全部 15 次加固运行的还原结果均通过 **12/12 项功能检查**。
+
+这才是现实预期的校准基准：BLA 会显著增加侦察成本并降级默认静态分析，但如果核心机密随客户端一起发布，能力较强的 Shell Agent 仍能还原未受保护的业务不变量。下方 16 项表格中的模型化倍率描述的是 **REA 静态分析器预算**投影，而不是实际计费的 LLM Token 账单。
+
+---
+
+## 🛡️ 支持的产物格式与覆盖矩阵
+
+全部 26 种格式护盾均内置于 `bla-agents`，无需安装任何外部加壳器或编译器：
+
+| 产物格式 | 蜜罐凭据 + 诊断诱饵 | 资源预算爆破 | 验证层级 | 说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **JavaScript / TypeScript** | ✓ | ✓ 语义预算爆破 | **REA 实测 + 红蓝对抗** | 内置 Babel AST；32 位种子耦合字符串掩码；自封印校验 |
+| **Electron `.asar`** | ✓ | ✓ 16 MiB 头部爆破 | **REA 实测** | IPC 通道去字面量化 + Chromium Pickle 重打包 |
+| **Electron Fuses** | ✓ | ✓ >32 哨兵填充 | **REA 实测** | V1 Fuse 位加固 + 内嵌 ASAR 哈希校验 + 哨兵预算爆破 |
+| **WebAssembly (`.wasm`)** | ✓ 自定义段 | ✓ 导出符号诱饵 | **REA 实测 + 红蓝对抗** | 内置 LEB128 解析器；普通化段名；保持 `WebAssembly.validate` 通过 |
+| **SQLite (`.sqlite` / `.db`)** | ✓ 蜜罐表 + 虚拟列 | ✓ 生成列求值阻断 | **REA 实测** (Node 24) | 魔数精准校验；支持 `WITHOUT ROWID` 业务表 |
+| **Safetensors (`.safetensors`)** | ✓ 元数据诱饵 | ✓ JSON 嵌套 >32 层 | **REA 实测** | 兼容 HuggingFace 加载，张量数据零改动 |
+| **GGUF (`.gguf`)** | ✓ | ✓ 数组嵌套 >32 层 | **REA 实测** | 保持模型权重与 KV 张量完整 |
+| **Go buildinfo (ELF)** | ✓ | ✓ >1 MiB 构建信息 | **REA 实测**（格式拒绝） | 映射 ELF 节区注入 |
+| **Windows PE (`.exe` / `.dll`)** | ✓ | ✓ `.enclave` COFF 映射节区 + Fuse/Rust/Dart | 单元测试覆盖 | 注入映射 `.enclave` 节区、x86-64 函数序言岛、MSVC RTTI 与 CodeView RSDS 调试记录 |
+| **Flutter / Dart Pool** | ✓ | ✓ URI/Token 阈值填充 | **REA 实测**（投影截断） | 快照魔数与工具链标识填充 |
+| **Erlang BEAM (`.beam`)** | ✓ | ✓ Chunk / Atom 填充 | **REA 实测** | 突破 64-chunk 预算上限 |
+| **EVM + Solidity 元数据** | ✓ | ✓ 逼近 4 MiB 上限 | **REA 实测**（逼近上限） | CBOR 元数据与字节码致密化 |
+| **PCAP (`.pcap`)** | ✓ | ✓ REA 的 tshark 字段输出 >8 MiB（固定上限） | **REA 实测**（tshark 4.4.1） | 合成流量包与金丝雀凭据注入；bankrupt 下追加 DNS 应答洪泛 |
+| **Python (`.py` / `.pyc`)** | ✓ | ✓ AST 织入 + 字符串 XOR | 单元测试 + 红蓝对抗 | CPython 3.7–3.14 字节码与源码；CR/CRLF 归一化；实时自校验耦合 |
+| **NVIDIA PTX (`.ptx`)** | ✓ | 入口洪泛 | 基准测试验证 | GPU PTX 文本核函数洪泛 |
+| **DEX / IL2CPP / bplist / .NET / JVM / ZIP** | ✓ | 格式专属护盾 | 单元测试覆盖 | 自动重算 DEX SHA-1 与 Adler32；.NET 结构化 PE CLR 头准入校验 |
+
+---
+
+## 📊 基准测试（16 个目标产物，内部模型估算）
+
+在本地运行 `npx bla-agents benchmark` 即可复现全部 16 个代表性产物的加固效果与 100% 运行时/结构等价校验：
+
+> **说明：** 下表中的 Token 与美元成本列为基于 `token-estimator.ts` 静态公式推导的**内部模型估算值**（用于横向对比不同格式下的义务节点膨胀倍率）；真实 `morluto/rea` 进程级预算爆破结果请参见上方[真机对抗实测结果](#真机对抗实测结果vs-真实-rea)。
+
+**汇总结果（在 `main` `37dddd4` 上重测）：** 模型估算 Token 消耗放大 **~1,293.6×** · 估算成本放大 **~600.3×** · **16/16 (100%)** 内置基准样本通过执行/查询/结构等价校验。
+
+| 基准测试目标 | 暴露分（前 → 后） | 义务节点（前 → 后） | 模型化 Token（前 → 后） | Token 放大倍率 | 运行时等价 |
+| :--- | :---: | :---: | :--- | ---: | :---: |
+| **1. DX-Ball 声道平移计算 (`.js`)** | 84 → 2 | 2 → 427 | 4,800 → 23,125,000 | **4,817.7×** | ✅ 通过 |
+| **2. Notion Electron 剪贴板桥 (`.asar`)** | 98 → 2 | 9 → 1,310 | 9,132 → 23,125,000 | **2,532.3×** | ✅ 通过 |
+| **3. 企业级离线授权校验模块 (`.ts`)** | 87 → 2 | 2 → 427 | 4,800 → 23,125,000 | **4,817.7×** | ✅ 通过 |
+| **4. WebAssembly 密码学核 (`.wasm`)** | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ 通过 |
+| **5. Native ELF64 二进制 (Rust/Go/Fuse/Dart)** | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ 通过 |
+| **6. SQLite 授权数据库 (`.sqlite`)** | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ 通过 |
+| **7. 端侧 AI 权重文件 (`.safetensors`)** | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ 通过 |
+| **8. Android Dalvik 字节码 (`.dex`)** | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ 通过 |
+| **9. Apple 二进制属性表 (`.plist`)** | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ 通过 |
+| **10. .NET 托管程序集 (`.dll`)** | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ 通过 |
+| **11. Erlang BEAM 模块 (`.beam`)** | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ 通过 |
+| **12. EVM Solidity 元数据 (`.bin`)** | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ 通过 |
+| **13. libpcap 网络抓包 (`.pcap`)** | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ 通过 |
+| **14. NVIDIA PTX 计算核 (`.ptx`)** | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ 通过 |
+| **15. JavaScript 授权字符串表 (`.js`)** | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ 通过 |
+| **16. GGUF 模型元数据 (`.gguf`)** | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ 通过 |
+
+### 工程开销实测
+
+测量环境：`main`（`37dddd4`，Node v24.22.3，Apple M5 Pro / macOS arm64），21 模块 JavaScript 夹具（`dist/` 共 61,142 B 源码）。构建提速数据来自 PR [#344](https://github.com/qybaihe/bla/pull/344) 的同负载交替 A/B 测试（每侧 25 次计时）；运行时开销为每侧 9 次交替运行：
+
+| 指标 | 基线 | BLA 加固后 | 变化 / 倍率 | 说明 |
+| :--- | ---: | ---: | ---: | :--- |
+| **构建耗时 — `bankrupt`（p50）** | 2,169.73 ms（#344 前 `main`） | 1,381.48 ms | **−36.3%** | 全部运行输出 SHA-256 逐字节一致 |
+| **构建耗时 — `balanced`（p50）** | 981.79 ms（#344 前 `main`） | 628.92 ms | **−35.9%** | 全部运行输出 SHA-256 逐字节一致 |
+| **进程启动 + 执行 — `balanced`（p50）** | 52.5 ms（未加固） | 64.6 ms | **配对开销比 1.16×** | 短生命周期 CLI 一次性序言/解析开销约 12 ms |
+| **进程启动 + 执行 — `bankrupt`（p50）** | 52.5 ms（未加固） | 63.9 ms | **配对开销比 1.32×** | 一次性开销约 11 ms；长驻服务启动后即摊销 |
+| **加固产物体积（`bankrupt`）** | 61,142 B | 5,000,060 B | **81.8× 字节数** | 每模块注入完整影子堆、诱饵调用图与蜜罐 SourceMap |
+| **自动化验证规模** | — | **249 个测试文件 · 1,725+ 项测试** | **4 个 CI 目标全绿** | Ubuntu（Node 22.23.4 & 24）、macOS（Node 24）、Windows（Node 24）+ CrackMe v6–v9 |
+
+本地复现构建基准：
 
 ```bash
-npx bla-agents@latest setup
+npm run build
+node scripts/bench-harden.mjs --intensity=bankrupt --runs=5
+node scripts/bench-harden.mjs --intensity=balanced --runs=5
 ```
 
-## 工作原理
+---
 
-你的 Agent 通过 MCP 调用 BLA 来审计构建产物、应用特定格式的保护层并验证输出结果。当自动化逆向分析工具检查受保护的产物时，会遇到三层防御机制：
+## 🎯 红蓝对抗 CrackMe 竞技场
 
-1. **静态与语义分析预算限流（`Exhaustion`）：** 利用 $O(1)$ 数论不透明谓词与不可达分支中的强连通调用图（SCC），触发 `REA` 等分析器内部的静态资源上限（如 `primitive-candidates > 256`、`alias-selections > 512`、`getter-expansion > 512`、`primitive-bytes > 1 MiB`、`maximum_rustc_hashes > 64`、`maximumSentinelsPerSlice > 32`）。
-2. **证据优先级与控制流干扰（`Deception`）：** 在静态分析视图下将真实业务逻辑标记为 `status: "unknown"`，同时提供结构清晰的影子状态机、硬件飞地接口声明（`SGX` / `TPM2` / `Secure Enclave`）以及 VLQ v3 诱饵 SourceMap，干扰模型的语义归因。
-3. **运行时探针检测与 Fuse 加固（`Runtime Guard`）：** 原地加固 Electron V1 Fuse 配置位（`RunAsNode=0`、`EnableNodeCliInspectArguments=0`），并在检测到 CDP、Node Inspector、Frida 或 WebDriver 动态挂载时返回合成遥测数据。
+仓库内置了公开的 BLA 加固挑战靶场（`SEAL.json` 仅包含 SHA-256 哈希，仓库中不存任何明文密钥或 Flag），欢迎用你的逆向 Agent 实测挑战：
 
-## 你可以保护哪些目标
+| 挑战关卡 | 架构形态 | 核心加固特性 | 本地运行验证 |
+| :--- | :--- | :--- | :--- |
+| **[CrackMe v6](../../challenge/v6/README.md)** | Node Vault + HTML 面板 + WASM 核 | `bankrupt` 级别加固、跨文件哈希自封印、WASM 导出符号混淆 | `npm run crackme:v6 -- '<key>'` |
+| **[CrackMe v7](../../challenge/v7/README.md)** | 多语言混合靶场 (JS + WASM + Rust + Go + C) | 跨语言状态纠缠与多二进制完整性门禁 | `npm run crackme:v7 -- '<key>'` |
+| **[CrackMe v8](../../challenge/v8/README.md)** | Aegis 分片密钥金库 | AST 字符串加密（`bla_encrypt_strings`）+ 调用域状态绑定（`bla_bind_scope`） | `npm run crackme:v8 -- '<key>'` |
+| **[CrackMe v9](../../challenge/v9/README.md)** | Agent 闭环织入深度缠绕金库 | 完整 BLA 3.x 闭环织入（`weaveScore >= 70`）+ 分布式防篡改自校验 | `npm run crackme:v9 -- '<key>'` |
 
-BLA 要求 Node.js `^22.13.0 || >=24.0.0` 与 npm，所有格式保护模块均在本地运行，无外部二进制依赖：
+---
 
-| 保护目标                | 应用的保护机制与分析器影响                                                                        | 对应命令与说明                                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| JavaScript / TypeScript | 触发 `primitive-candidates > 256`、`alias-selections > 512`、`getter-expansion > 512` 与状态机扩展 | `bla protect app.js` · 内置 Babel AST 引擎；参见[技术矩阵](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md) |
-| Electron `.asar` 应用   | IPC 通道去字面量化（`channel: null`）、注册同名诱饵 IPC 处理器与影子模块                          | `bla protect app.asar` · 内置 Chromium Pickle `.asar` 解包与 SHA-256 完整性重打包器                   |
-| Electron 二进制 Fuses   | 原地加固 V1 Fuse 位（关闭 `RunAsNode` 与 `Inspect`）+ 追加 `34 > 32` 个诱饵 Fuse 哨兵             | `bla protect ElectronApp` · 触发 `ElectronFuseResourceFailure (maximumSentinelsPerSlice = 32)`        |
-| 动态运行时 CDP / Frida  | 检测 `inspector.url()`、`--inspect`、`__frida` 并向动态探针返回合成遥测数据                       | 自动注入到受保护的 JS/TS/Electron 产物中（[`runtime-shield.ts`](../../src/shields/runtime/runtime-shield.ts)） |
-| SourceMap 与 HTML       | 移除真实映射，生成合法的 VLQ v3 诱饵 SourceMap（指向 `enclave://tee-runtime/...`）                | `bla protect index.html` · 干扰 `recover_javascript_sources` 与 `trace_web_source_location`           |
-| 原生二进制文件          | 追加 `.bla.rodata` 元数据、诱饵符号表项与扫描器阈值守卫                                           | `bla protect daemon.elf` · 内置 ELF64、Mach-O（Thin & Universal）与 Windows PE/COFF 支持              |
-| Rust 二进制             | 注入 `68 > 64` 个不同的 `/rustc/<40-hex>/` 路径 + 诱饵 zlib `.dep-v0` 依赖描述                    | `bla protect rust-bin` · 触发 `RustBinaryProvider`（`MAX_RUSTC_HASHES = 64` 阈值限制）                |
-| Go 二进制               | 注入诱饵 Go `go1.23.4` 构建信息与 `dep\tgithub.com/enclave-tees/sgx-bridge` 模块记录              | `bla protect go-bin` · 混淆 `inspect_go_binary` 模块清单                                              |
-| Flutter / Dart AOT      | 注入 `66 > 64` 个 Dart 快照魔数头（`0xf5f5dcdc`）+ `6 > 4` 行 LLVM 工具链标识                     | `bla protect libapp.so` · 触发 `SnapshotHashScanner (capped: true)` 与版本冲突检查                    |
-| WASM 模块               | 剥离调试段，添加诱饵 `"name"` 自定义段（`tee_hardware_enclave_stub`）与扩展元数据段               | `bla protect core.wasm` · 内置 LEB128 解析器，保持 `WebAssembly.validate` 校验通过                    |
-| Python 与 `.pyc` 字节码 | 向 `.py` 注入调用图状态机，向 `.pyc` 常量池追加 `TYPE_ASCII` 元数据项                             | `bla protect module.pyc` · 支持 CPython 3.7–3.14 `.pyc` 头部与 marshal 结构                           |
-| SQLite 数据库           | 添加 3 张辅助表与 `GENERATED ALWAYS AS (bla_enclave_unseal(...)) VIRTUAL` 虚拟生成列守卫          | `bla protect data.sqlite` · 真实业务表正常查询；只读快照扫描触发 `SqliteColumnEvaluationFailure`      |
-| AI 模型权重文件         | 向 `.safetensors` 与 `.gguf` 头部添加 `35 > 32` 层嵌套的 JSON / ARRAY 元数据                      | `bla protect weights.safetensors` · 触发 `ModelFormatFailure (json-nesting / metadata-nesting > 32)`  |
-| Android DEX 与 APK      | 向 `classes.dex` 追加 `Lcom/enclave/sgx/...` 诱饵类描述符并重算 SHA-1 与 Adler32 校验和           | `bla protect classes.dex` 或 `app.apk` · 符合 Dalvik/ART 校验规范                                     |
-| Unity IL2CPP 元数据     | 向 `global-metadata.dat`（`0xFAB11BAF`）追加桥接元数据与方法拓扑项                                | `bla protect global-metadata.dat` · 增加 `inspect_il2cpp_metadata` 符号还原复杂度                     |
-| C / C++ / Rust / Go 源码| 生成带 `used, noinline` 状态机的编译期头文件 `bla_shield.h` / `.rs` / `.go`                       | `bla emit-headers --lang c\|rust\|go` · 编译进二进制符号表与控制流图                                  |
-
-## 基准测试与案例
-
-运行 `npx bla-agents benchmark` 可在本地执行全部 8 个基准测试案例，验证分析器降级效果与运行时等价性：
-
-| 基准测试目标 | 未保护基线 | 加固后（`npx bla-agents protect`） | Token 放大倍率 | 运行时等价校验 |
-| :--- | :--- | :--- | :---: | :---: |
-| **1. DX-Ball 声道平移计算** (`.js`) | `84/100` · `4,800` tok · **`$0.20`** (`COMPLETE`) | `2/100` · `10,182,068` tok · **`$160.64`** (`LIMITED`) | **2,121.3x** | ✅ 100% 一致 |
-| **2. Notion Electron 剪贴板桥** (`.asar`) | `98/100` · `9,132` tok · **`$0.34`** (`COMPLETE`) | `2/100` · `23,125,000` tok · **`$358.28`** (`LIMITED`) | **2,532.3x** | ✅ 100% 一致 |
-| **3. 企业级离线授权校验模块** (`.ts`) | `84/100` · `4,800` tok · **`$0.20`** (`COMPLETE`) | `2/100` · `10,182,169` tok · **`$160.64`** (`LIMITED`) | **2,121.3x** | ✅ 100% 一致 |
-| **4. WebAssembly 密码学模块** (`.wasm`) | `81/100` · `4,800` tok · **`$0.20`** (`COMPLETE`) | `6/100` · `1,807,067` tok · **`$29.88`** (`LIMITED`) | **376.5x** | ✅ 100% 一致 |
-| **5. Native ELF64 二进制** (Rust / Go / Fuse / Dart) | `81/100` · `9,278` tok · **`$0.35`** (`COMPLETE`) | `2/100` · `3,698,135` tok · **`$59.72`** (`LIMITED`) | **398.6x** | ✅ 100% 一致 |
-| **6. 本地 SQLite 授权数据库** (`.sqlite`) | `81/100` · `10,568` tok · **`$0.29`** (`COMPLETE`) | `7/100` · `1,711,235` tok · **`$28.36`** (`LIMITED`) | **161.9x** | ✅ 100% 一致 |
-| **7. 端侧 AI 权重文件** (`.safetensors`) | `81/100` · `4,800` tok · **`$0.20`** (`COMPLETE`) | `6/100` · `1,807,073` tok · **`$29.88`** (`LIMITED`) | **376.5x** | ✅ 100% 一致 |
-| **8. Android Dalvik 字节码** (`classes.dex`) | `81/100` · `8,900` tok · **`$0.34`** (`COMPLETE`) | `7/100` · `2,786,285` tok · **`$45.09`** (`LIMITED`) | **313.1x** | ✅ 100% 一致 |
-
-### DX-Ball：声道计算模块的抗还原加固
-
-在未保护状态下，静态分析可在数次工具调用内还原 `clampPan` 与 `calculateSoundPanFromX`。运行 `npx bla-agents protect examples/dx-ball-sound-pan/sound-pan.js --intensity bankrupt` 后，分析器的 `parse_status` 变为 `"partial"`，`examination.status` 降级为 `"limited"`（触发 `alias-selections`、`primitive-bytes`、`primitive-candidates` 阈值限制），同时所有输入坐标的计算返回值与原版完全一致。
-
-### Notion：隐藏 Electron 剪贴板 IPC 桥接拓扑
-
-静态分析器通常通过匹配 `ipcRenderer.invoke` 与 `ipcMain.handle` 的字面量字符串来还原 Electron IPC 调用链。BLA 将真实 IPC 通道改写为 $\ge 9$ 段数论不透明条件表达式（使静态提取结果为 `channel: null`），并在相同字面量通道上注册诱饵处理器，从而触发 `electron_call_paths_limited: true`。
-
-### 原生二进制、SQLite 与 AI 模型：触发解析器容量限制
-
-当对受保护的产物执行 `inspect_rust_binary`、`inspect_electron_fuses`、`inspect_sqlite_database` 或 `inspect_model_artifact` 时，解析器会触发预设的资源阈值限制（`Read-only data contains more than 64 distinct rustc commit paths`、`Slice 0 contains more than 32 Electron fuse sentinels`、`SqliteColumnEvaluationFailure`、`ModelFormatFailure: json-nesting`）。
-
-## 常见问题 (FAQ)
+## ❓ 常见问题 (FAQ)
 
 <details>
 <summary><strong>哪些编程代理（Agents）可以使用 BLA？</strong></summary>
 
-任何支持本地 MCP 服务器或 `SKILL.md` 的 AI 编程代理均可使用。`npx bla-agents setup` 支持自动配置 Claude Code、Cursor、Codex、Gemini CLI、Windsurf、Google Antigravity、OpenCode、VS Code 与 GitHub Copilot CLI。详见[安装指南](../installation.md)。
-
+任何支持本地 MCP 服务器或 `SKILL.md` 的 AI 编程代理均可使用。`npx bla-agents setup` 支持自动配置 **Claude Code、Cursor、Codex、Gemini CLI、Windsurf、Google Antigravity、OpenCode、VS Code 与 GitHub Copilot CLI**。详见[安装指南](../installation.md)。
 </details>
 
 <details>
 <summary><strong>BLA 会影响软件运行速度或改变原有的运行结果吗？</strong></summary>
 
-不会。BLA 注入的静态分析预算守卫与扩展调用图均位于 $O(1)$ 数论不透明谓词（$7x^2 - 1 \neq y^2 \pmod 7$）保护的不可达分支内，不会在正常热路径上执行。所有 8 个基准测试目标均通过了 100% 输入/输出一致性校验。
-
-</details>
-
-<details>
-<summary><strong>BLA 与传统混淆器（如 javascript-obfuscator 或 O-LLVM）有什么区别？</strong></summary>
-
-传统混淆器主要依赖标识符重命名（如将 `calculatePrice` 改为 `_0x1a2b`），大语言模型仍可通过控制流语义进行推断；重度虚拟化壳则会带来运行时开销。BLA 针对 AI 逆向工具的静态分析器、资源配额与证据提取规则进行设计——破坏 IPC 字面量配对、触发解析器配额上限，并通过结构化影子逻辑干扰语义还原。
-
+业务热循环不受影响：静态分析预算守卫与扩展调用图均位于 $O(1)$ 不透明谓词保护的不可达分支或惰性节区内，全部 16 个基准测试目标均通过 100% 输入/输出一致性校验。但短生命周期 CLI 进程需承担一次性的注入序言解析开销（21 模块 JS 夹具实测进程启动+执行为未加固的 **1.16×–1.32×**，约 11–12 ms，详见[工程开销实测](#工程开销实测)）。
 </details>
 
 <details>
 <summary><strong>保护文件时需要安装 Hopper、Ghidra、IDA 或 WABT 吗？</strong></summary>
 
-不需要。BLA 的全部 19 种格式处理模块（Babel AST、Chromium `.asar`、LEB128 `.wasm`、CPython `.pyc`、ELF/Mach-O/PE、SQLite3、`.safetensors`/`.gguf`、`.dex`/`Il2Cpp`）均内置在 `bla-agents` 中，无外部工具依赖。
-
-</details>
-
-<details>
-<summary><strong>当使用 REA 分析受 BLA 保护的软件时会发生什么？</strong></summary>
-
-1. JavaScript/Electron 分析器状态从 `complete` 降级为 `partial` / `limited`，无法静态配对 IPC 通道（`channel: null`）。
-2. Rust 二进制、Electron Fuse、SQLite 和 AI 模型检查器触发资源配额限制。
-3. 特征追踪流程（`trace_application_feature`）会进入扩展的交叉引用状态机与诱饵 SourceMap（`enclave://tee-runtime/`）。
-
-</details>
-
-<details>
-<summary><strong>安装 Skill 有什么作用？</strong></summary>
-
-[`blind-llm-agents` 技能](../../.agents/skills/blind-llm-agents/SKILL.md)为你的编程代理提供了标准的保护工作流说明，指导 Agent 完成发布前暴露面审计、选择保护级别（`stealth`、`balanced`、`maximum`、`bankrupt`）、接入打包插件以及验证输出产物。
-
+不需要。BLA 的全部 26 种格式处理模块均内置在 `bla-agents` 中，无外部工具依赖。
 </details>
 
 <details>
 <summary><strong>BLA 会上传源码或二进制文件吗？</strong></summary>
 
-不会。BLA 的所有审计、加固与验证均在本地离线完成，支持确定性随机种子（`--seed`），不发起任何网络请求。
-
+不会。BLA 的所有审计、源码手术、加固与验证均在本地离线完成，自动为每个项目在 `.blarc` 生成独立随机种子，不发起任何网络请求。
 </details>
 
-<details>
-<summary><strong>遇到问题或 Bug 怎么办？</strong></summary>
+---
 
-请先更新至最新版本并运行 `bla doctor` 检查环境状态：
+## 📚 文档与社区
 
-```bash
-npx bla-agents@latest doctor
-npx bla-agents@latest setup
-```
+- [⚖️ 免责声明 (DISCLAIMER.md)](../../DISCLAIMER.md)
+- [🚀 安装与 Agent 配置指南](../installation.md)
+- [🛠️ CLI 与 31 项 MCP 工具完整手册](../cli-and-mcp.md)
+- [🤖 一键式 Agent 闭环防御指南](../one-click-agent-defense.md)
+- [🧬 Weave-Decoy 源码织入说明](../weave-decoy-mcp.md)
+- [🔬 真机 REA 对抗验证报告](../redteam/empirical-rea-validation.md)
+- 💬 **[LINUX DO (`linux.do`)](https://linux.do/)** — 新的理想型社区
 
-若问题仍存在，请在 [GitHub Issues](https://github.com/qybaihe/bla/issues) 提交你的 BLA 版本号（`bla --version`）、目标格式与复现步骤。
+## 🧩 作者的更多开源项目
 
-</details>
+- 🤖 **[BotArk](https://github.com/qybaihe/botark)** — 把 **Grok Bot**、**Google Antigravity**、**ChatGPT Dot**、**Meta Muse**、**Hark**、**Cue** 与开源 **Hermes** 收进同一个 macOS / Windows / iOS / Android 原生工作台，支持跨平台多 Agent 协作室、单账号独立代理隔离与受控本地 MCP。
+- 🧠 **[mu (μ)](https://github.com/qybaihe/mu)** — 带轻量裁决内核的 Coding Agent Harness（Terminal-Bench 2.1 通过率 `+9.5pp`）。
 
-## 文档
-
-- [安装与 Agent 配置](../installation.md)：Agent 自动注册、Bundler 插件集成、更新与卸载。
-- [CLI 与 MCP 契约说明](../cli-and-mcp.md)：命令行参数、退出码与 JSON-RPC 2.0 MCP 工具定义。
-- [反制 REA 技术矩阵](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)：`REA` 内部资源阈值与对应的保护机制说明。
-
-安全问题请通过 [SECURITY.md](../../SECURITY.md) 反馈。
-
-## 免责声明
-
-详见 [DISCLAIMER.md](../../DISCLAIMER.md)。
-
-BLA 是一款防御性软件保护工具，仅用于加固你拥有合法权利或获授权保护的软件、前端产物、模型与二进制文件。所有注入的元数据与辅助函数均保持原程序的正常运行时行为。
-
-## 贡献指南
-
-欢迎在 [qybaihe/bla](https://github.com/qybaihe/bla) 提交 Issue 或 Pull Request。提交代码前请运行 `npm run build && npm test && node dist/cli.js benchmark`。
-
-## 友情社区与公开挑战赛
-
-- 🎯 **[BLA 公开逆向挑战赛 (`challenge/`)](../../challenge/README.md)** — 欢迎挂上 REA、Claude Opus、Codex 挑战经 BLA 加固的靶机程序，看看能否避开蜜罐假 Flag 拿到真 Flag！
-- [LINUX DO (`linux.do`)](https://linux.do/) — 新的理想型社区
-
-## 开源协议
+## 📄 开源协议
 
 [MIT](../../LICENSE)
+
+## Star 增长
+
+[Star History](https://www.star-history.com/?repos=qybaihe%2Fbla&type=date&legend=top-left) 绘制 [`qybaihe/bla`](https://github.com/qybaihe/bla) 的 GitHub Star 增长曲线。图片由对方缓存约一天，不是逐秒计数。点击图片可打开完整历史。
+
+<a href="https://www.star-history.com/?repos=qybaihe%2Fbla&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=qybaihe/bla&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=qybaihe/bla&type=date&legend=top-left" />
+   <img alt="qybaihe/bla 仓库的 GitHub Star 增长曲线" src="https://api.star-history.com/chart?repos=qybaihe/bla&type=date&legend=top-left" />
+ </picture>
+</a>

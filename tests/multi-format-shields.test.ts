@@ -9,6 +9,7 @@ import {
 } from "../src/shields/formats/python.js";
 import { inspectNativeBinary, protectNativeBinary } from "../src/shields/formats/native.js";
 import { emitCompileTimeNativeHeader } from "../src/shields/formats/headers.js";
+import { looksLikeAttestationBanner } from "../src/shields/deception/comment-scramble.js";
 import {
   protectZipOrApkBuffer,
   readZipEntries,
@@ -49,8 +50,7 @@ describe("Multi-Format Shields (WASM, Python, Native ELF/Mach-O/PE, C/Rust/Go He
     const infoAfter = inspectWasmBinary(protectedRes.buffer);
     expect(infoAfter.validMagic).toBe(true);
     expect(infoAfter.debugModuleName).toContain("tee_hardware_enclave_transport_stub_");
-    expect(infoAfter.customSectionNames).toContain("bla.canary.credentials");
-    expect(infoAfter.customSectionNames).toContain("bla.system.diagnostics");
+    expect(infoAfter.customSectionNames.some((n) => n.startsWith("bla.") || n.startsWith("enclave."))).toBe(false);
     expect(protectedRes.buffer.toString("utf8")).toContain("AKIAIOSFODNN7EXAMPLE");
     expect(protectedRes.buffer.toString("utf8")).toContain("DarwinProcessOwnershipInspectionError");
 
@@ -80,23 +80,29 @@ describe("Multi-Format Shields (WASM, Python, Native ELF/Mach-O/PE, C/Rust/Go He
 
     expect(protectedPy.decoyFunctionsInjected).toBeGreaterThanOrEqual(10);
     expect(protectedPy.crossReferenceEdges).toBeGreaterThanOrEqual(20);
-    expect(protectedPy.code).toContain("BLA-SHIELD");
+    // The attestation banner is now seed-derived (anti static de-blinding);
+    // assert the pool-recognized banner rather than the fixed legacy phrase.
+    expect(looksLikeAttestationBanner(protectedPy.code)).toBe(true);
+    expect(protectedPy.code).not.toMatch(/_bla_/i);
+    expect(protectedPy.code).not.toContain("BLA-SHIELD");
     expect(protectedPy.code).toContain("def calculate_dynamic_quote");
     expect(protectedPy.canaryTokensEmbedded).toBeGreaterThanOrEqual(2);
     expect(protectedPy.diagnosticsEmbedded).toBeGreaterThanOrEqual(2);
     expect(protectedPy.code).toContain("CANARY_TOKENS");
-    expect(protectedPy.code).toContain("BLA-SHIELD");
     expect(protectedPy.code).toContain("AKIAIOSFODNN7EXAMPLE");
     expect(protectedPy.code).toContain("DarwinProcessOwnershipInspectionError");
     expect(protectedPy.code).toContain("https:/canary_");
+    // Live warm + shared slot: decoys are not empty unreferenced stubs
+    expect(protectedPy.code).toMatch(/\["warm"\]\s*=/);
+    expect(protectedPy.code).toMatch(/^\w+\s*=\s*\{"epoch":/m);
 
-    // Test .pyc shield on a synthetic CPython 3.11 .pyc buffer
+    // CPython 3.11 marshal.dumps(compile("VALUE = 7", "fixture.py", "exec")).
     const fakePycHeader = Buffer.alloc(16);
     fakePycHeader.writeUInt16LE(3495, 0); // Python 3.11 magic
     fakePycHeader[2] = 0x0d;
     fakePycHeader[3] = 0x0a;
     const fakeMarshalPayload = Buffer.from(
-      "e30000000000000000000000000200000040000000730400000064005300",
+      "630000000000000000000000000100000000000000f30a000000970064005a00640153002902e9070000004e2901da0556414c5545a900f300000000fa0a666978747572652e7079fa083c6d6f64756c653e720600000001000000730e000000f003010101d808098005800580057204000000",
       "hex",
     );
     const rawPyc = Buffer.concat([fakePycHeader, fakeMarshalPayload]);

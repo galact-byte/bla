@@ -1,4 +1,5 @@
 import { BLA_IDENTITY } from "../identity.js";
+import { sanitizeTerminalText } from "./terminal-text.js";
 import type { AuditReport } from "./types.js";
 import type { ReleaseExposureReport } from "./release-exposure.js";
 
@@ -38,6 +39,18 @@ export interface SarifLog {
       }[];
     },
   ];
+}
+
+/** Convert a filesystem path to a URI reference without interpreting #, ? or %. */
+export function sarifArtifactUri(path: string): string {
+  const normalized = path.replaceAll("\\", "/");
+  const encodePath = (value: string): string => value.split("/").map(encodeURIComponent).join("/");
+  if (/^[A-Za-z]:\//.test(normalized)) {
+    return `file:///${normalized.slice(0, 2)}${encodePath(normalized.slice(2))}`;
+  }
+  if (normalized.startsWith("//")) return `file:${encodePath(normalized)}`;
+  if (normalized.startsWith("/")) return `file://${encodePath(normalized)}`;
+  return encodePath(normalized);
 }
 
 /**
@@ -80,19 +93,23 @@ export function buildSarifReport(
       });
     }
 
-    const [uriPart, linePart] = item.location.split(":");
-    const startLine = linePart ? Number.parseInt(linePart, 10) : undefined;
+    const lineMatch = /:(\d+)$/.exec(item.location);
+    const uriPart = lineMatch
+      ? item.location.slice(0, lineMatch.index)
+      : item.location;
+    const startLine = lineMatch ? Number.parseInt(lineMatch[1]!, 10) : undefined;
+    const normalizedUri = sarifArtifactUri(uriPart || audit.targetPath);
 
     results.push({
       ruleId,
       level,
       message: {
-        text: `${item.name}: ${item.reason} (Est. reconstruction: ${item.estimatedTokensToReconstruct} tokens / $${item.estimatedCostUsd.toFixed(2)})`,
+        text: `${sanitizeTerminalText(item.name)}: ${sanitizeTerminalText(item.reason)} (Est. reconstruction: ${item.estimatedTokensToReconstruct} tokens / $${item.estimatedCostUsd.toFixed(2)})`,
       },
       locations: [
         {
           physicalLocation: {
-            artifactLocation: { uri: uriPart || audit.targetPath },
+            artifactLocation: { uri: normalizedUri },
             ...(startLine && Number.isFinite(startLine) ? { region: { startLine } } : {}),
           },
         },
@@ -117,12 +134,12 @@ export function buildSarifReport(
         ruleId,
         level,
         message: {
-          text: `${f.kind} (${f.representation}) in ${f.file} — Run "npx bla-agents defend" to replace with decoy source maps.`,
+          text: `${f.kind} (${f.representation}) in ${sanitizeTerminalText(f.file)} — Run "npx bla-agents defend" to replace with decoy source maps.`,
         },
         locations: [
           {
             physicalLocation: {
-              artifactLocation: { uri: f.file },
+              artifactLocation: { uri: sarifArtifactUri(f.file) },
             },
           },
         ],

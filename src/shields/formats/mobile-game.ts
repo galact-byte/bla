@@ -1,18 +1,39 @@
-import { createHash } from "node:crypto";
 import { SeededPrng } from "../../core/prng.js";
 import type { ProtectionIntensity } from "../../core/types.js";
 import { generateChaffPayloads } from "../chaff/chaff-generator.js";
 import { buildCanaryAndDiagnosticPayloads } from "../deception/format-payloads.js";
 import { buildJniExportNames } from "./android-r8.js";
+import {
+  DEX_ENDIAN_LE,
+  DEX_HEADER_SIZE,
+  DEX_LEGACY_VERSIONS,
+  computeAdler32,
+  recomputeDexChecksums,
+} from "./dex-layout.js";
 
-function computeAdler32(bytes: Buffer): number {
-  let a = 1;
-  let b = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    a = (a + bytes[i]!) % 65521;
-    b = (b + a) % 65521;
+function dexHeaderError(bytes: Buffer): string | undefined {
+  if (bytes.length < DEX_HEADER_SIZE || bytes.toString("latin1", 0, 4) !== "dex\n" || bytes[7] !== 0) {
+    return "expected a complete DEX header";
   }
-  return ((b << 16) | a) >>> 0;
+  const version = bytes.toString("latin1", 4, 7);
+  if (version === "041") return "DEX v041 container layout is unsupported";
+  if (!DEX_LEGACY_VERSIONS.has(version)) return `unsupported DEX version ${version}`;
+  if (bytes.readUInt32LE(36) !== DEX_HEADER_SIZE) return "invalid header_size";
+  if (bytes.readUInt32LE(40) !== DEX_ENDIAN_LE) return "unsupported endian_tag";
+  if (bytes.readUInt32LE(32) !== bytes.length) return "file_size does not match input length";
+  // All sizes are unsigned; use multiplication in number space to avoid wraparound.
+  for (const [at, width] of [[44, 1], [56, 4], [64, 4], [72, 12], [80, 8], [88, 8], [96, 32], [104, 1]] as const) {
+    const size = bytes.readUInt32LE(at) * width;
+    const offset = bytes.readUInt32LE(at + 4);
+    if (size > 0 && (offset < DEX_HEADER_SIZE || offset + size > bytes.length)) {
+      return `section at header offset ${at} exceeds file bounds`;
+    }
+  }
+  const mapOff = bytes.readUInt32LE(52);
+  if (mapOff !== 0 && (mapOff < DEX_HEADER_SIZE || mapOff + 4 > bytes.length ||
+      mapOff + 4 + bytes.readUInt32LE(mapOff) * 12 > bytes.length)) {
+    return "map_list exceeds file bounds";
+  }
 }
 
 /**
@@ -22,27 +43,36 @@ export function inspectAndroidDex(bytes: Buffer): {
   readonly validDex: boolean;
   readonly version: string;
   readonly fileSize: number;
+  readonly decoyClassesCount: number;
   readonly blaProtected: boolean;
 } {
-  if (
-    bytes.length < 112 ||
-    bytes[0] !== 0x64 ||
-    bytes[1] !== 0x65 ||
-    bytes[2] !== 0x78 ||
-    bytes[3] !== 0x0a
-  ) {
-    return { validDex: false, version: "000", fileSize: 0, blaProtected: false };
+  if (dexHeaderError(bytes)) {
+    return {
+      validDex: false,
+      version: "000",
+      fileSize: 0,
+      decoyClassesCount: 0,
+      blaProtected: false,
+    };
   }
   const version = bytes.subarray(4, 7).toString("ascii");
   const fileSize = bytes.readUInt32LE(32);
+  const storedAdler = bytes.readUInt32LE(8);
+  const computedAdler = computeAdler32(bytes.subarray(12));
   const textLatin1 = bytes.toString("latin1");
+  const decoyMatches = textLatin1.match(/Lcom\/enclave\/[A-Za-z0-9_/$]+;/g);
+  const decoyClassesCount = decoyMatches ? decoyMatches.length : 0;
+  const headerConsistent =
+    fileSize === bytes.length && storedAdler === computedAdler;
   return {
     validDex: true,
     version,
     fileSize,
+    decoyClassesCount,
     blaProtected:
-      textLatin1.includes("Lcom/enclave/sgx/TeeAttestationBridge;") ||
-      textLatin1.includes("BLA-DEX-SHIELD"),
+      headerConsistent &&
+      decoyClassesCount >= 8 &&
+      textLatin1.includes("Lcom/enclave/sgx/TeeAttestationBridge;"),
   };
 }
 
@@ -66,6 +96,8 @@ export function protectAndroidDexBuffer(
   readonly canaryTokensEmbedded: number;
   readonly diagnosticsEmbedded: number;
 } {
+  const error = dexHeaderError(bytes);
+  if (error) throw new Error(`Invalid Android DEX container: ${error}; refusing to synthesize a replacement container.`);
   const intensity = options.intensity ?? "balanced";
   const prng = new SeededPrng(options.seed ?? "bla-dex-shield-v1");
   const chaffPayloads = generateChaffPayloads(prng, intensity);
@@ -81,16 +113,6 @@ export function protectAndroidDexBuffer(
     decoyClasses.push(`Lcom/enclave/tarpit/EnclaveStateNode_${prng.hex(6)}_${i};`);
   }
 
-  let baseDex: Buffer;
-  if (bytes.length >= 112 && bytes[0] === 0x64 && bytes[1] === 0x65 && bytes[2] === 0x78) {
-    baseDex = Buffer.from(bytes);
-  } else {
-    baseDex = Buffer.alloc(112, 0);
-    baseDex.write("dex\n035\0", 0, "ascii");
-    baseDex.writeUInt32LE(112, 36); // header_size = 0x70
-    baseDex.writeUInt32LE(0x12345678, 40); // endian_tag
-  }
-
   // Trailer doubles as a string-pool pollution region for JADX/JEB string scanners
   // and plants JNI-mangled Java_* names that match the decoy .so exports (REA #7472).
   const jniNames = buildJniExportNames(prng, intensity === "stealth" ? 8 : intensity === "balanced" ? 16 : 48);
@@ -102,18 +124,11 @@ export function protectAndroidDexBuffer(
     ...deception.textRecords,
   ].join("\0") + "\0";
 
-  const outDex = Buffer.concat([baseDex, Buffer.from(trailerText, "utf8")]);
+  const outDex = Buffer.concat([bytes, Buffer.from(trailerText, "utf8")]);
   // Update file_size at offset 32
   outDex.writeUInt32LE(outDex.length, 32);
-  // Recompute SHA-1 signature over bytes [32..end] and store at [12..32]
-  const sha1 = createHash("sha1").update(outDex.subarray(32)).digest();
-  sha1.copy(outDex, 12);
-  // Recompute Adler32 checksum over bytes [12..end] and store at [8..12]
-  const adler = computeAdler32(outDex.subarray(12));
-  outDex.writeUInt32LE(adler, 8);
-
   return {
-    buffer: outDex,
+    buffer: recomputeDexChecksums(outDex),
     decoyClassesInjected: decoyClasses.length,
     chaffPayloadsEmbedded: chaffPayloads.length,
     canaryTokensEmbedded: deception.canary.syntheticCanaryTokens.length,
@@ -143,14 +158,12 @@ export function protectIl2cppMetadataBuffer(
   const chaffPayloads = generateChaffPayloads(prng, intensity);
   const deception = buildCanaryAndDiagnosticPayloads(prng, intensity);
 
-  let header: Buffer;
-  if (bytes.length >= 256 && bytes.readUInt32LE(0) === 0xfab11baf) {
-    header = Buffer.from(bytes);
-  } else {
-    header = Buffer.alloc(256, 0);
-    header.writeUInt32LE(0xfab11baf, 0); // magic
-    header.writeInt32LE(29, 4); // version 29
+  if (bytes.length < 256 || bytes.readUInt32LE(0) !== 0xfab11baf) {
+    throw new Error(
+      "Invalid Unity IL2CPP metadata: expected the 0xFAB11BAF magic with at least 256 bytes; refusing to synthesize a replacement container.",
+    );
   }
+  const header = Buffer.from(bytes);
 
   const decoyLiteralsCount = intensity === "stealth" ? 32 : intensity === "balanced" ? 128 : 512;
   const literals: string[] = [];

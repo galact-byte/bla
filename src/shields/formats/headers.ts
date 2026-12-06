@@ -1,8 +1,26 @@
 import { SeededPrng } from "../../core/prng.js";
 import type { ProtectionIntensity } from "../../core/types.js";
 import { generateChaffPayloads } from "../chaff/chaff-generator.js";
+import { deriveAttestationBanner } from "../deception/comment-scramble.js";
+import {
+  deriveParameterizedMbaParams,
+  formatCParameterizedMbaExpr,
+  generateUnsignedMbaOpaqueFalseC,
+} from "../tarpit/mba-substitutions.js";
 
 export type NativeHeaderLanguage = "c" | "rust" | "go";
+
+/**
+ * Issue #40 template hygiene: derive a per-decoy odd 32-bit mixing constant from
+ * the project PRNG so the emitted native tarpit never ships the classic
+ * `0x9e3779b9` golden-ratio probe bit-identically. Odd constants keep the
+ * 32-bit multiply a bijection (full avalanche) just like the original value.
+ */
+function deriveMixConstant(prng: SeededPrng): number {
+  let mix = (prng.nextUint32() | 1) >>> 0;
+  if (mix === 0x9e3779b9 || mix === 2654435769) mix = (mix ^ 2) >>> 0;
+  return mix >>> 0;
+}
 
 export interface EmittedNativeHeader {
   readonly language: NativeHeaderLanguage;
@@ -39,7 +57,7 @@ export function emitCompileTimeNativeHeader(
     const dataTableCount = chaffPayloads.length * 2 + 1;
     const lines: string[] = [
       "/* ==========================================================================",
-      " * BLA-SHIELD: Adversarial Defense Header for C/C++ Native Binaries",
+      " * Runtime Attestation Boundary Header for C/C++ Native Binaries",
       " * Compatible with GCC (__GNUC__), Clang (__clang__), and MSVC (_MSC_VER / cl.exe)",
       " * Counter-REA Native Decompilation Tarpit & Read-Only Section Shield",
       " * ========================================================================== */",
@@ -81,13 +99,13 @@ export function emitCompileTimeNativeHeader(
       dataTableEntries.push(`(const void*)${rustcAnchorStem}_${idx}`);
     });
 
-    // Mutable .data shadow heap slots to defeat GDB/Rizin/Frida/WinDbg before/after memory diffing
+    // Keep an immutable template for per-call scratch slots.
     const slotInit = Array.from(
       { length: 32 },
       () => `0x${prng.hex(8)}u`,
     ).join(", ");
     lines.push(
-      `static volatile uint32_t ${shadowHeapName}[32] BLA_USED = { ${slotInit} };`,
+      `static const uint32_t ${shadowHeapName}[32] BLA_USED = { ${slotInit} };`,
     );
     dataTableEntries.push(`(const void*)${shadowHeapName}`);
     lines.push("");
@@ -116,15 +134,19 @@ export function emitCompileTimeNativeHeader(
       const next1 = (i + 1) % decoyCount;
       const next2 = (i + 3) % decoyCount;
       const k = prng.nextInt(0x1000, 0xffff);
+      const mix = deriveMixConstant(prng);
+      const mbaInit = formatCParameterizedMbaExpr("^", "seed", `0x${k.toString(16)}u`, prng);
+      const mbaPred = generateUnsignedMbaOpaqueFalseC(prng, "acc ^ seed");
       const chaffSym = chaffPayloads[i % chaffPayloads.length]!.symbolName;
       lines.push(`BLA_NOINLINE static uint32_t ${tarpitStem}_${i}(uint32_t seed, int depth) {`);
       lines.push(`    const char* _anchor_str = (const char*)enclave_keep_data_table[(seed + ${i}u) % ${dataTableCount}u];`);
-      lines.push(`    uint32_t acc = seed ^ 0x${k.toString(16)}u ^ (uint32_t)(unsigned char)${chaffSym}[0] ^ (uint32_t)(unsigned char)_anchor_str[0];`);
+      lines.push(`    uint32_t acc = ${mbaInit} ^ (uint32_t)(unsigned char)${chaffSym}[0] ^ (uint32_t)(unsigned char)_anchor_str[0];`);
+      lines.push(`    volatile uint32_t scratch = ${shadowHeapName}[${i % 32}];`);
       lines.push(`    for (int r = 0; r < 4; ++r) {`);
-      lines.push(`        acc = (acc * 0x9E3779B9u) ^ (acc >> 13) ^ (uint32_t)r;`);
-      lines.push(`        ${shadowHeapName}[(${i} * 4 + r) & 31] ^= acc;`);
+      lines.push(`        acc = (acc * 0x${mix.toString(16)}u) ^ (acc >> 13) ^ (uint32_t)r;`);
+      lines.push(`        scratch ^= acc;`);
       lines.push(`    }`);
-      lines.push(`    if (depth > 0 && ((7u * (seed | 3u) * (seed | 3u) - 1u) == (seed ^ 5u) * (seed ^ 5u))) {`);
+      lines.push(`    if (depth > 0 && ${mbaPred}) {`);
       lines.push(`        enclave_tarpit_fn_t _fn_ptr = enclave_keep_fn_table[(seed ^ (uint32_t)depth) % ${decoyCount}u];`);
       lines.push(`        return ${tarpitStem}_${next1}(acc, depth - 1) ^ ${tarpitStem}_${next2}(acc ^ 0x5Au, depth - 1) ^ _fn_ptr(acc, depth - 1);`);
       lines.push(`    }`);
@@ -150,7 +172,7 @@ export function emitCompileTimeNativeHeader(
   if (language === "rust") {
     const lines: string[] = [
       "// ==========================================================================",
-      "// BLA-SHIELD: Adversarial Defense Module for Rust Native Binaries",
+      "// Runtime Attestation Boundary Module for Rust Native Binaries",
       "// Counter-REA Native Decompilation Tarpit & Rust Hash Capacity Shield",
       "// ==========================================================================",
       "#![allow(dead_code, non_upper_case_globals)]",
@@ -177,13 +199,17 @@ export function emitCompileTimeNativeHeader(
       const next1 = (i + 1) % decoyCount;
       const next2 = (i + 2) % decoyCount;
       const k = prng.nextInt(0x1000, 0xffff);
+      const mix = deriveMixConstant(prng);
+      const mba = deriveParameterizedMbaParams(prng);
+      const predSalt = prng.nextUint32() >>> 0;
       lines.push(`#[inline(never)]`);
       lines.push(`pub fn enclave_tarpit_${i}(seed: u32, depth: u32) -> u32 {`);
-      lines.push(`    let mut acc = seed ^ 0x${k.toString(16)};`);
+      lines.push(`    let mut acc = 0x${mba.mInv.toString(16)}u32.wrapping_mul(0x${mba.m.toString(16)}u32.wrapping_mul(seed | 0x${k.toString(16)}u32).wrapping_sub(0x${mba.m.toString(16)}u32.wrapping_mul(seed & 0x${k.toString(16)}u32)).wrapping_add(0x${mba.c.toString(16)}u32)).wrapping_add(0x${mba.d.toString(16)}u32);`);
       lines.push(`    for r in 0..4u32 {`);
-      lines.push(`        acc = acc.wrapping_mul(0x9E37_79B9) ^ (acc >> 13) ^ r;`);
+      lines.push(`        acc = acc.wrapping_mul(0x${mix.toString(16)}) ^ (acc >> 13) ^ r;`);
       lines.push(`    }`);
-      lines.push(`    if depth > 0 && ((seed | 1).wrapping_mul(seed | 2) & 1) == 1 {`);
+      lines.push(`    let u = acc ^ seed ^ 0x${predSalt.toString(16)}u32;`);
+      lines.push(`    if depth > 0 && (u | u.wrapping_sub(1)) < (u ^ u.wrapping_sub(1)) {`);
       lines.push(`        return enclave_tarpit_${next1}(acc, depth - 1) ^ enclave_tarpit_${next2}(acc ^ 0x5A, depth - 1);`);
       lines.push(`    }`);
       lines.push(`    std::hint::black_box(acc)`);
@@ -202,8 +228,10 @@ export function emitCompileTimeNativeHeader(
   // Go (`bla_shield.go`)
   const goSlots = Array.from({ length: 16 }, () => `0x${prng.hex(8)}`).join(", ");
   const lines: string[] = [
-    "// Code generated by BLA-SHIELD. DO NOT EDIT.",
+    `// Code generated for ${deriveAttestationBanner(prng)}. DO NOT EDIT.`,
     "package main",
+    "",
+    'import "sync/atomic"',
     "",
     `var ShadowHeapSlots = [16]uint32{${goSlots}}`,
     "",
@@ -219,14 +247,23 @@ export function emitCompileTimeNativeHeader(
     const next1 = (i + 1) % decoyCount;
     const next2 = (i + 2) % decoyCount;
     const k = prng.nextInt(0x1000, 0xffff);
+    const mix = deriveMixConstant(prng);
+    const mba = deriveParameterizedMbaParams(prng);
+    const predSalt = prng.nextUint32() >>> 0;
     lines.push(`//go:noinline`);
     lines.push(`func EnclaveTarpit${i}(seed uint32, depth int) uint32 {`);
-    lines.push(`\tacc := seed ^ 0x${k.toString(16)} ^ uint32(len(EnclaveManifests[0]))`);
+    lines.push(`\tmbaSeed := uint32(0x${mba.mInv.toString(16)})*(uint32(0x${mba.m.toString(16)})*(seed|0x${k.toString(16)})-uint32(0x${mba.m.toString(16)})*(seed&0x${k.toString(16)})+uint32(0x${mba.c.toString(16)})) + uint32(0x${mba.d.toString(16)})`);
+    lines.push(`\tacc := mbaSeed ^ uint32(len(EnclaveManifests[0]))`);
     lines.push(`\tfor r := uint32(0); r < 4; r++ {`);
-    lines.push(`\t\tacc = (acc * 0x9E3779B9) ^ (acc >> 13) ^ r`);
-    lines.push(`\t\tShadowHeapSlots[(${i}*4+int(r))&15] ^= acc`);
+    lines.push(`\t\tacc = (acc * 0x${mix.toString(16)}) ^ (acc >> 13) ^ r`);
+    lines.push(`\t\tslot := &ShadowHeapSlots[(${i}*4+int(r))&15]`);
+    lines.push(`\t\tfor {`);
+    lines.push(`\t\t\tprevious := atomic.LoadUint32(slot)`);
+    lines.push(`\t\t\tif atomic.CompareAndSwapUint32(slot, previous, previous^acc) { break }`);
+    lines.push(`\t\t}`);
     lines.push(`\t}`);
-    lines.push(`\tif depth > 0 && (((seed|1)*((seed|1)+1))&1) == 1 {`);
+    lines.push(`\tu := acc ^ seed ^ uint32(0x${predSalt.toString(16)})`);
+    lines.push(`\tif depth > 0 && (u|(u-1)) < (u^(u-1)) {`);
     lines.push(`\t\treturn EnclaveTarpit${next1}(acc, depth-1) ^ EnclaveTarpit${next2}(acc^0x5A, depth-1)`);
     lines.push(`\t}`);
     lines.push(`\treturn acc`);

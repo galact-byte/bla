@@ -1,15 +1,47 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+
+const require = createRequire(import.meta.url);
+
+/**
+ * Locates `npm-cli.js` so `npm pack` can run through `node` without a shell.
+ * Checked in order: project-local resolve, the standard layout next to
+ * `node.exe` (Windows/nvm-windows), and the POSIX `../lib/node_modules` layout.
+ * When none is found on Windows we refuse to fall back to `shell: true`
+ * (Node concatenates shell arguments unescaped → command injection through
+ * paths containing `&`, `|`, or quotes).
+ */
+function resolveNpmCliPath(): string | null {
+  const candidates: (string | null)[] = [];
+  try {
+    candidates.push(require.resolve("npm-cli.js"));
+  } catch {
+    candidates.push(null);
+  }
+  const nodeDir = dirname(process.execPath);
+  candidates.push(join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"));
+  candidates.push(join(dirname(nodeDir), "lib", "node_modules", "npm", "bin", "npm-cli.js"));
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 
 export type ReleaseConsistencyErrorCode =
   | "INVALID_PACKAGE_VERSION"
@@ -294,8 +326,77 @@ export interface DualPackResult {
   readonly sha256SumsPath: string;
 }
 
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
 function sha256File(filePath: string): string {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  const hash = createHash("sha256");
+  const fd = openSync(filePath, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+    let read = 0;
+    while ((read = readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      hash.update(chunk.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Write through a same-directory temp file and rename, so a crash cannot leave
+ * a half-written checksum file behind.
+ */
+function writeTextFileAtomicSync(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.bla-tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const fd = openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, content, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+function resolveTarCommand(): string {
+  if (process.platform === "win32") {
+    const winSystemTar = join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "tar.exe",
+    );
+    if (existsSync(winSystemTar)) return winSystemTar;
+  }
+  return "tar";
+}
+
+/**
+ * Runs `npm pack` without a shell. On Windows a bare `execFileSync("npm.cmd")`
+ * throws EINVAL (`.cmd` is not executable directly), which previously forced
+ * `shell: true` — but Node concatenates shell arguments unescaped, so a path
+ * containing `&`, `|`, or quotes would execute arbitrary commands. Invoking
+ * `npm-cli.js` through `process.execPath` sidesteps `.cmd` shims entirely and
+ * keeps every argument an opaque argv entry on all platforms.
+ */
+function runNpmPack(args: readonly string[], cwd: string): void {
+  const npmCli = resolveNpmCliPath();
+  if (npmCli) {
+    execFileSync(process.execPath, [npmCli, ...args], { cwd, stdio: "pipe" });
+    return;
+  }
+  if (process.platform !== "win32") {
+    // POSIX: `npm` is a shebang script and runs without a shell.
+    execFileSync(npmCmd, [...args], { cwd, stdio: "pipe" });
+    return;
+  }
+  throw new Error(
+    "npm-cli.js not found next to the Node installation; refusing to run npm via shell:true (command injection risk). Reinstall Node.js so node_modules/npm is present.",
+  );
 }
 
 /**
@@ -318,10 +419,7 @@ export function packDualReleaseTarballs(repoDir: string, outDir: string): DualPa
   const version = pkgJson.version;
 
   // 1. Pack primary (`bla-agents-<version>.tgz`) directly into `absOut`
-  execFileSync("npm", ["pack", "--pack-destination", absOut], {
-    cwd: absRepo,
-    stdio: "pipe",
-  });
+  runNpmPack(["pack", "--pack-destination", absOut], absRepo);
 
   const primaryFilename = `bla-agents-${version}.tgz`;
   const primaryPath = join(absOut, primaryFilename);
@@ -332,8 +430,9 @@ export function packDualReleaseTarballs(repoDir: string, outDir: string): DualPa
 
   // 2. Build alias (`bla-shield-<version>.tgz`) in an isolated temp staging directory
   const stageDir = mkdtempSync(join(tmpdir(), "bla-alias-pack-"));
+  const tarCmd = resolveTarCommand();
   try {
-    execFileSync("tar", ["-xzf", primaryPath, "-C", stageDir], {
+    execFileSync(tarCmd, ["-xzf", primaryPath, "-C", stageDir], {
       stdio: "pipe",
     });
     const unpackedPkgDir = join(stageDir, "package");
@@ -345,10 +444,7 @@ export function packDualReleaseTarballs(repoDir: string, outDir: string): DualPa
     unpackedPkg.name = "bla-shield";
     writeFileSync(unpackedPkgJsonPath, JSON.stringify(unpackedPkg, null, 2) + "\n", "utf8");
 
-    execFileSync("npm", ["pack", "--pack-destination", absOut, "--ignore-scripts"], {
-      cwd: unpackedPkgDir,
-      stdio: "pipe",
-    });
+    runNpmPack(["pack", "--pack-destination", absOut, "--ignore-scripts"], unpackedPkgDir);
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
   }
@@ -366,7 +462,7 @@ export function packDualReleaseTarballs(repoDir: string, outDir: string): DualPa
     `${aliasSha256}  ${basename(aliasPath)}`,
     "",
   ].join("\n");
-  writeFileSync(sha256SumsPath, sumsContent, "utf8");
+  writeTextFileAtomicSync(sha256SumsPath, sumsContent);
 
   return {
     version,

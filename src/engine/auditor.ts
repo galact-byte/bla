@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync, type Stats } from "node:fs";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { parse } from "@babel/parser";
 import _traverse from "@babel/traverse";
 import * as t from "@babel/types";
 import { detectArtifactFormat } from "../core/detector.js";
-import { estimateAgentReverseEngineeringCosts } from "../core/token-estimator.js";
+import { buildDefenseCoverageContract } from "../core/coverage-contract.js";
+import { estimateAgentReverseEngineeringCosts, leadingAgentEstimate } from "../core/token-estimator.js";
 import type {
   ArtifactFormat,
   AuditReport,
@@ -14,19 +15,69 @@ import type {
   ReaSemanticSimulationResult,
 } from "../core/types.js";
 import { unpackAsarBuffer } from "../shields/formats/asar.js";
-import { inspectWasmBinary } from "../shields/formats/wasm.js";
+import { inspectWasmBinary, listWasmCustomSectionPayloads } from "../shields/formats/wasm.js";
+import {
+  containsHoneySourceMap,
+  isHoneySourceMapObject,
+} from "../shields/formats/honey-sourcemap-shape.js";
+import { lintWasmParamCarrierBuffer } from "./wasm-param-carrier-lint.js";
+import { lintPanelDeriveAbiSource } from "./panel-derive-abi-lint.js";
+import { lintJsAesUnwrapSource } from "./js-aes-unwrap-lint.js";
+import { lintJsWasmHydrateDumpSource } from "./js-wasm-hydrate-dump-lint.js";
+import { lintWasmXorMaskSidecarBuffer } from "./wasm-xor-mask-sidecar-lint.js";
 import { inspectPythonPyc } from "../shields/formats/python.js";
 import { inspectNativeBinary } from "../shields/formats/native.js";
+import { detectBunStandaloneGraph } from "../shields/formats/bun-standalone.js";
 import { readZipEntries } from "../shields/formats/archive.js";
 import { inspectSqliteBuffer } from "../shields/formats/sqlite.js";
 import { inspectModelBuffer } from "../shields/formats/model.js";
 import { inspectAndroidDex } from "../shields/formats/mobile-game.js";
+import { inspectJvmClass } from "../shields/formats/jvm-bytecode.js";
+import { inspectErlangBeam } from "../shields/formats/erlang-beam.js";
+import { inspectEvmBytecode } from "../shields/formats/evm-bytecode.js";
+import { inspectPcapCapture } from "../shields/formats/pcap-capture.js";
+import { inspectGpuPtx } from "../shields/formats/gpu-ptx.js";
+import { inspectUf2Firmware } from "../shields/formats/firmware-uf2.js";
+import { REA_INTERNAL_LIMITS } from "../identity.js";
 
-type TraverseFn = (typeof _traverse)["default"];
+type UnwrapDefault<T> = T extends { readonly default: infer D } ? D : T;
+type TraverseFn = UnwrapDefault<typeof _traverse>;
 const traverse: TraverseFn =
   typeof _traverse === "function"
     ? (_traverse as unknown as TraverseFn)
-    : _traverse.default;
+    : (_traverse as unknown as { readonly default: TraverseFn }).default;
+
+function isExecutableHtmlScriptAttrs(attrs: string): boolean {
+  if (/\bsrc\s*=/i.test(attrs)) return false;
+  const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  if (!typeMatch) return true;
+  const rawType = (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? "")
+    .trim()
+    .toLowerCase();
+  return (
+    rawType === "" ||
+    rawType === "module" ||
+    rawType === "text/javascript" ||
+    rawType === "application/javascript" ||
+    rawType === "text/ecmascript" ||
+    rawType === "application/ecmascript" ||
+    rawType === "javascript"
+  );
+}
+
+function extractExecutableHtmlInlineScripts(htmlText: string): readonly string[] {
+  const scripts: string[] = [];
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(htmlText)) !== null) {
+    const attrs = m[1] ?? "";
+    const body = m[2] ?? "";
+    if (!body.trim()) continue;
+    if (!isExecutableHtmlScriptAttrs(attrs)) continue;
+    scripts.push(body);
+  }
+  return scripts;
+}
 
 function analyzeJsSourceForAudit(
   source: string,
@@ -54,29 +105,24 @@ function analyzeJsSourceForAudit(
   const triggeredLimits = new Set<string>();
   const uncertainties = new Set<string>();
 
-  // Detect BLA markers & REA resource-limit patterns in source
-  if (source.includes("a22?.require") || /const a\d+ = _flag \? a\d+\?\.x : a\d+\?\.y/.test(source)) {
-    triggeredLimits.add("alias-selections");
-  }
-  if (source.includes("_verifySemanticEnvelope") || /(\([_a-zA-Z0-9]+ \? "[^"]*" : "[^"]*"\) \+ ){6,}/.test(source)) {
-    triggeredLimits.add("primitive-candidates");
-  }
-  if (/const s\d+ = s\d+ \+ s\d+;/.test(source)) {
-    triggeredLimits.add("primitive-bytes");
-  }
-  if (source.includes("get grow() { return this.grow.more; }") || source.includes("get grow()")) {
-    triggeredLimits.add("getter-expansion");
-  }
-  if (source.includes("_exposeProto") || source.includes("Map.prototype")) {
-    uncertainties.add("returned-reference-widening");
-  }
-
-  const chaffMatches = source.match(/\[(Architecture Notice|Static Analysis Diagnostic|Decompilation Advisory|Evidence Ledger Note):/g);
+  const chaffMatches = source.match(
+    /\[(Architecture Notice|Static Analysis Diagnostic|Decompilation Advisory|Evidence Ledger Note|Compliance & Safety Boundary)\b|(?:EVIDENCE_CONTRACT_SUMMARY|ANALYSIS_VIEW_PROJECTION|RECONSTRUCTION_LEDGER_STATE|NATIVE_DISPATCH_TABLE_NOTE|SYMBOL_OFFSET_MANIFEST_[0-9A-F]+|FSM_SPEC_V3|QUORUM_PROTOCOL_DESCRIPTOR|IPC_BRIDGE_TOPOLOGY|HSM_ATTESTATION_DESCRIPTOR_[0-9a-f]+):/g,
+  );
   if (chaffMatches) {
     architecturalChaffPayloads += chaffMatches.length;
   }
 
-  let parseStatus: "complete" | "recovered" | "failed" = "complete";
+  let parseStatus: "complete" | "recovered" | "partial" | "failed" = "complete";
+  const pendingCustomerFunctions: Array<{ name: string; line: number }> = [];
+  const pendingCustomerClasses: Array<{ name: string; line: number }> = [];
+  let aliasOptionChainCount = 0;
+  let combinatorialPlusChains = 0;
+  let stringDoublingDecls = 0;
+  let getterMethodsCount = 0;
+  let hasRecursiveGrowGetter = false;
+  let hasProtoExposure = false;
+  let hasCursorWhileLoop = false;
+
   try {
     const ast = parse(source, {
       sourceType: "unambiguous",
@@ -84,10 +130,6 @@ function analyzeJsSourceForAudit(
         "typescript",
         "jsx",
         "decorators-legacy",
-        "importAttributes",
-        "dynamicImport",
-        "classProperties",
-        "topLevelAwait",
       ],
       errorRecovery: true,
     });
@@ -97,53 +139,171 @@ function analyzeJsSourceForAudit(
     }
 
     traverse(ast, {
+      noScope: true,
       enter() {
         visitedAstNodes++;
+      },
+      ConditionalExpression(path) {
+        if (
+          t.isOptionalMemberExpression(path.node.consequent) &&
+          t.isOptionalMemberExpression(path.node.alternate)
+        ) {
+          aliasOptionChainCount++;
+        }
+      },
+      BinaryExpression(path) {
+        if (
+          path.node.operator === "+" &&
+          !t.isBinaryExpression(path.parentPath.node)
+        ) {
+          let condLeaves = 0;
+          const stack: t.Node[] = [path.node];
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (t.isBinaryExpression(cur) && cur.operator === "+") {
+              stack.push(cur.left, cur.right);
+            } else if (t.isConditionalExpression(cur)) {
+              condLeaves++;
+            }
+          }
+          if (condLeaves >= 8) {
+            combinatorialPlusChains++;
+          }
+        }
+      },
+      VariableDeclarator(path) {
+        const init = path.node.init;
+        if (
+          t.isIdentifier(path.node.id) &&
+          init &&
+          t.isBinaryExpression(init) &&
+          init.operator === "+" &&
+          t.isIdentifier(init.left) &&
+          t.isIdentifier(init.right) &&
+          init.left.name === init.right.name
+        ) {
+          stringDoublingDecls++;
+        }
+      },
+      ClassMethod(path) {
+        if (path.node.kind === "get") {
+          getterMethodsCount++;
+          if (t.isIdentifier(path.node.key) && path.node.key.name === "grow") {
+            hasRecursiveGrowGetter = true;
+          }
+        }
+      },
+      ObjectMethod(path) {
+        if (path.node.kind === "get") {
+          getterMethodsCount++;
+          if (t.isIdentifier(path.node.key) && path.node.key.name === "grow") {
+            hasRecursiveGrowGetter = true;
+          }
+        }
+      },
+      MemberExpression(path) {
+        if (
+          t.isIdentifier(path.node.object) &&
+          path.node.object.name === "Map" &&
+          t.isIdentifier(path.node.property) &&
+          path.node.property.name === "prototype"
+        ) {
+          hasProtoExposure = true;
+        }
+      },
+      WhileStatement() {
+        hasCursorWhileLoop = true;
       },
       FunctionDeclaration(path) {
         totalFunctions++;
         const fnName = path.node.id?.name ?? "anonymous";
+        const bodyStmts = path.node.body?.body ?? [];
+        const hasNonTrivialBody = bodyStmts.length >= 2;
+        const firstStmt = bodyStmts[0];
+        const isParityZeroExpr = (node: t.Node | null | undefined): boolean => {
+          if (!node) return false;
+          const expr =
+            t.isLogicalExpression(node) && node.operator === "&&" ? node.right : node;
+          return (
+            t.isBinaryExpression(expr) &&
+            expr.operator === "===" &&
+            t.isNumericLiteral(expr.right) &&
+            expr.right.value === 0 &&
+            t.isBinaryExpression(expr.left) &&
+            expr.left.operator === "&" &&
+            t.isIdentifier(expr.left.left) &&
+            t.isNumericLiteral(expr.left.right) &&
+            expr.left.right.value === 1
+          );
+        };
+        const isSccLinkExpr = (node: t.Node | null | undefined): boolean => {
+          if (!node) return false;
+          if (
+            t.isMemberExpression(node) &&
+            !node.computed &&
+            t.isIdentifier(node.object) &&
+            t.isIdentifier(node.property) &&
+            node.property.name === "length"
+          ) {
+            return true;
+          }
+          if (t.isConditionalExpression(node)) {
+            return isSccLinkExpr(node.alternate);
+          }
+          if (t.isCallExpression(node) && t.isIdentifier(node.callee)) {
+            return true;
+          }
+          return false;
+        };
+        const hasSccParityGuard = (() => {
+          if (!firstStmt) return false;
+          if (t.isIfStatement(firstStmt) && isParityZeroExpr(firstStmt.test)) {
+            const cons = firstStmt.consequent;
+            const retStmt = t.isReturnStatement(cons)
+              ? cons
+              : t.isBlockStatement(cons) && cons.body.length > 0
+                ? cons.body[cons.body.length - 1]
+                : undefined;
+            return (
+              retStmt !== undefined &&
+              t.isReturnStatement(retStmt) &&
+              isSccLinkExpr(retStmt.argument)
+            );
+          }
+          if (
+            bodyStmts.length === 1 &&
+            t.isReturnStatement(firstStmt) &&
+            t.isConditionalExpression(firstStmt.argument) &&
+            isParityZeroExpr(firstStmt.argument.test) &&
+            isSccLinkExpr(firstStmt.argument.consequent)
+          ) {
+            return true;
+          }
+          return false;
+        })();
         if (
-          fnName.includes("enclave") || fnName.includes("Shadow") || fnName.includes("tarpit") ||
-          /_[a-f0-9]{4}$/i.test(fnName) ||
-          /^(?:_)?(?:verifyEnclave|deriveHardware|reconcileQuorum|validateZeroKnowledge|dispatchSealed|computeMerkle|synchronizeHsm|decodeRingBuffer|authenticateTpm|evaluateLicense|negotiateVsock|projectShadow|resolveCryptographic|auditMonotonic|unsealProtected|verifySchnorr|stepShadowHeap|readSplitShare|registerDecoyIpc)/.test(
-            fnName,
-          )
+          (hasNonTrivialBody || hasSccParityGuard) &&
+          (hasSccParityGuard ||
+            fnName.includes("enclave") || fnName.includes("Shadow") || fnName.includes("tarpit") ||
+            /_[a-f0-9]{4}$/i.test(fnName) ||
+            /^(?:_)?(?:verifyEnclave|deriveHardware|reconcileQuorum|validateZeroKnowledge|dispatchSealed|computeMerkle|synchronizeHsm|decodeRingBuffer|authenticateTpm|evaluateLicense|negotiateVsock|projectShadow|resolveCryptographic|auditMonotonic|unsealProtected|verifySchnorr|stepShadowHeap|advanceSlotCursor|readSplitShare|registerDecoyIpc|bindChannelRoutes)/.test(
+              fnName,
+            ))
         ) {
           decoyFunctionsDetectedAsReal++;
         } else {
-          exposed.push({
-            id: `fn_${fnName}_${path.node.loc?.start.line ?? 0}`,
+          pendingCustomerFunctions.push({
             name: fnName,
-            kind: "function",
-            location: `${fileLabel}:${path.node.loc?.start.line ?? 1}`,
-            riskLevel: triggeredLimits.size > 0 ? "low" : "critical",
-            reaToolUsed: "analyze_javascript_application -> trace_application_feature",
-            estimatedTokensToReconstruct: triggeredLimits.size > 0 ? 18_400 : 850,
-            estimatedCostUsd: triggeredLimits.size > 0 ? 1.45 : 0.04,
-            reason:
-              triggeredLimits.size > 0
-                ? "Protected by BLA Algorithmic Tarpit & Opaque Call-Graph XRefs"
-                : "Plaintext function body and control flow directly readable by REA",
+            line: path.node.loc?.start.line ?? 1,
           });
         }
       },
       ClassDeclaration(path) {
         const clsName = path.node.id?.name ?? "AnonymousClass";
         if (!clsName.startsWith("_")) {
-          exposed.push({
-            id: `cls_${clsName}_${path.node.loc?.start.line ?? 0}`,
+          pendingCustomerClasses.push({
             name: clsName,
-            kind: "class",
-            location: `${fileLabel}:${path.node.loc?.start.line ?? 1}`,
-            riskLevel: triggeredLimits.size > 0 ? "low" : "high",
-            reaToolUsed: "analyze_javascript_application",
-            estimatedTokensToReconstruct: triggeredLimits.size > 0 ? 14_200 : 1_100,
-            estimatedCostUsd: triggeredLimits.size > 0 ? 1.15 : 0.05,
-            reason:
-              triggeredLimits.size > 0
-                ? "Shielded by BLA getter-expansion & tarpit cross-references"
-                : "Class methods and property shapes directly recoverable",
+            line: path.node.loc?.start.line ?? 1,
           });
         }
       },
@@ -217,9 +377,63 @@ function analyzeJsSourceForAudit(
     parseStatus = "failed";
   }
 
+  if (aliasOptionChainCount >= 9) {
+    triggeredLimits.add("alias-selections");
+  }
+  if (combinatorialPlusChains >= 1) {
+    triggeredLimits.add("primitive-candidates");
+  }
+  if (stringDoublingDecls >= 8) {
+    triggeredLimits.add("primitive-bytes");
+  }
+  if (getterMethodsCount >= 4 && hasRecursiveGrowGetter) {
+    triggeredLimits.add("getter-expansion");
+  }
+  if (hasProtoExposure && hasCursorWhileLoop) {
+    uncertainties.add("returned-reference-widening");
+  }
+
+  const isJsStructurallyProtected =
+    triggeredLimits.size >= 2 && decoyFunctionsDetectedAsReal >= 4;
+
+  for (const fn of pendingCustomerFunctions) {
+    exposed.push({
+      id: `fn_${fn.name}_${fn.line}`,
+      name: fn.name,
+      kind: "function",
+      location: `${fileLabel}:${fn.line}`,
+      riskLevel: isJsStructurallyProtected ? "low" : "critical",
+      reaToolUsed: "analyze_javascript_application -> trace_application_feature",
+      estimatedTokensToReconstruct: isJsStructurallyProtected ? 18_400 : 850,
+      estimatedCostUsd: isJsStructurallyProtected ? 1.45 : 0.04,
+      reason: isJsStructurallyProtected
+        ? "Protected by BLA Algorithmic Tarpit & Opaque Call-Graph XRefs"
+        : "Plaintext function body and control flow directly readable by REA",
+    });
+  }
+  for (const cls of pendingCustomerClasses) {
+    exposed.push({
+      id: `cls_${cls.name}_${cls.line}`,
+      name: cls.name,
+      kind: "class",
+      location: `${fileLabel}:${cls.line}`,
+      riskLevel: isJsStructurallyProtected ? "low" : "high",
+      reaToolUsed: "analyze_javascript_application",
+      estimatedTokensToReconstruct: isJsStructurallyProtected ? 14_200 : 1_100,
+      estimatedCostUsd: isJsStructurallyProtected ? 1.15 : 0.05,
+      reason: isJsStructurallyProtected
+        ? "Shielded by BLA getter-expansion & tarpit cross-references"
+        : "Class methods and property shapes directly recoverable",
+    });
+  }
+
   if (source.includes("sourceMappingURL=")) {
     vectors.add("sourcemap-recovery");
-    const isHoneyMap = source.includes("enclave://tee-runtime/") || source.includes("aGFyZHdhcmUtdHBtMi1icmlkZ2U");
+    // Structural recognition (anti static de-blinding): the honey map's
+    // sourceRoot / decoy stems / canary GUID are now seed-derived, so decode any
+    // inline base64 source map and test its shape rather than matching fixed
+    // literals a stripper could also key on. See honey-sourcemap-shape.ts.
+    const isHoneyMap = containsHoneySourceMap(source);
     if (!isHoneyMap) {
       exposed.push({
         id: `sourcemap_${fileLabel}`,
@@ -284,7 +498,65 @@ function analyzeJsSourceForAudit(
 /**
  * Runs a Pre-flight REA Exposure & Vulnerability Audit on any file or directory.
  */
+/** Parsed JSON custom-section objects (bounded; non-JSON sections are skipped). */
+function parseWasmShieldJsonPayloads(bytes: Buffer): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const section of listWasmCustomSectionPayloads(bytes, 32)) {
+    const payload = section.payload;
+    if (payload.length === 0 || payload.length > 8 * 1024 * 1024) continue;
+    let start = 0;
+    while (start < payload.length && payload[start]! <= 0x20) start++;
+    if (payload[start] !== 0x7b) continue;
+    try {
+      const parsed: unknown = JSON.parse(payload.toString("utf8", start));
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        out.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // Foreign non-JSON custom section.
+    }
+  }
+  return out;
+}
+
+/**
+ * A WASM artifact counts as BLA-shielded only when custom sections carry the
+ * JSON payloads `protectWasmBinary` writes, regardless of section names: empty
+ * or foreign sections (even with legacy `bla.*` names) never read as protection.
+ */
+function wasmEnclaveShieldIsStructural(bytes: Buffer): boolean {
+  const payloads = parseWasmShieldJsonPayloads(bytes);
+  return (
+    payloads.some((p) => p.schema === "bla-wasm-enclave-shield/v1") &&
+    payloads.some((p) => p.classification === "TELEMETRY_ATTESTATION_LEASE_METADATA") &&
+    payloads.some((p) => p.schema === "bla-wasm-interface-exhaustion/v1")
+  );
+}
+
+const MAX_AUDIT_CACHE_ENTRIES = 64;
+const auditFileCache = new Map<string, { readonly stamp: string; readonly report: AuditReport }>();
+
 export function auditTarget(targetPath: string): AuditReport {
+  const absPath = resolve(targetPath);
+  const stat = statSync(absPath, { throwIfNoEntry: false });
+  // Only regular files: editing a nested file does not update a directory's mtime.
+  if (!stat?.isFile()) return auditTargetUncached(targetPath);
+  const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  // recommendedCommand echoes the caller's raw targetPath spelling, so key on both.
+  const key = `${absPath}\0${targetPath}`;
+  const cached = auditFileCache.get(key);
+  if (cached?.stamp === stamp) return cached.report;
+
+  const report = auditTargetUncached(targetPath);
+  if (auditFileCache.size >= MAX_AUDIT_CACHE_ENTRIES) {
+    const oldest = auditFileCache.keys().next().value;
+    if (oldest !== undefined) auditFileCache.delete(oldest);
+  }
+  auditFileCache.set(key, { stamp, report });
+  return report;
+}
+
+function auditTargetUncached(targetPath: string): AuditReport {
   const absPath = resolve(targetPath);
   const format = detectArtifactFormat(absPath);
 
@@ -314,20 +586,67 @@ export function auditTarget(targetPath: string): AuditReport {
   };
   const exposedItems: ExposedSymbolOrModule[] = [];
   const vulnerableVectors = new Set<ReaAttackVectorId>();
+  let skippedDirectories = 0;
+  let skippedFiles = 0;
+  let skippedBytes = 0;
+  const unreadableFiles: string[] = [];
+
+  // Directory targets have no single format; keep every member format so
+  // verify can apply the same honesty caps a single-file run would.
+  const detectedFormats = new Set<ArtifactFormat>();
 
   if (format === "directory") {
     const filesToScan: string[] = [];
     const nonJsFilesToScan: string[] = [];
-    const walkDir = (dir: string): void => {
+    // Mirror the bounded-read design of release-exposure.ts so a hostile or
+    // gigantic tree cannot hang or OOM the default defend/audit pipeline.
+    const MAX_DIR_DEPTH = 16;
+    const MAX_DIR_ENTRIES = 10_000;
+    const MAX_FILE_BYTES = 2 * 1024 * 1024;
+    const walkDir = (dir: string, depth = 0): void => {
+      if (depth > MAX_DIR_DEPTH) {
+        skippedDirectories++;
+        return;
+      }
+      let entriesSeen = 0;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        entriesSeen++;
+        if (entriesSeen > MAX_DIR_ENTRIES) {
+          skippedDirectories++;
+          break;
+        }
         if (entry.name === "node_modules" || entry.name === ".git") continue;
         const full = join(dir, entry.name);
-        if (entry.isDirectory()) walkDir(full);
-        else if ([".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"].includes(extname(entry.name).toLowerCase())) {
+        if (entry.isDirectory()) {
+          walkDir(full, depth + 1);
+          continue;
+        }
+        // Only audit regular files that live in this tree: a symlink here would
+        // pull content from outside the audited root into the report.
+        if (!entry.isFile()) {
+          skippedFiles++;
+          continue;
+        }
+        let stat: Stats;
+        try {
+          stat = statSync(full);
+        } catch {
+          skippedFiles++;
+          continue;
+        }
+        if (stat.size > MAX_FILE_BYTES) {
+          skippedFiles++;
+          skippedBytes += stat.size;
+          continue;
+        }
+        const ext = extname(entry.name).toLowerCase();
+        if ([".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"].includes(ext)) {
+          detectedFormats.add(ext === ".ts" || ext === ".tsx" ? "typescript" : "javascript");
           filesToScan.push(full);
         } else {
           const cf = detectArtifactFormat(full);
           if (cf !== "unknown" && cf !== "directory" && cf !== "sourcemap") {
+            detectedFormats.add(cf);
             nonJsFilesToScan.push(full);
           }
         }
@@ -352,10 +671,17 @@ export function auditTarget(targetPath: string): AuditReport {
     let chaff = 0;
 
     for (const f of filesToScan) {
-      const content = readFileSync(f);
+      let content: Buffer;
+      try {
+        content = readFileSync(f);
+      } catch {
+        unreadableFiles.push(relative(absPath, f).split(sep).join("/"));
+        continue;
+      }
       byteSize += content.length;
       hash.update(content);
-      const sub = analyzeJsSourceForAudit(content.toString("utf8"), basename(f));
+      const fileLabel = relative(absPath, f).split(sep).join("/");
+      const sub = analyzeJsSourceForAudit(content.toString("utf8"), fileLabel);
       sub.sim.triggeredResourceLimits.forEach((l) => limits.add(l));
       sub.sim.semanticUncertainties.forEach((u) => uncertainties.add(u));
       visitedAstNodes += sub.sim.visitedAstNodes;
@@ -387,12 +713,12 @@ export function auditTarget(targetPath: string): AuditReport {
         exposedItems.push(...subAudit.exposedItems);
         subAudit.vulnerableReaVectors.forEach((v) => vulnerableVectors.add(v));
       } catch {
-        // ignore unreadable nested file
+        unreadableFiles.push(relative(absPath, nf).split(sep).join("/"));
       }
     }
     sha256 = hash.digest("hex");
     sim = {
-      parseStatus: "complete",
+      parseStatus: unreadableFiles.length > 0 ? "partial" : "complete",
       examinationStatus: limits.size > 0 ? "limited" : "complete",
       triggeredResourceLimits: [...limits],
       semanticUncertainties: [...uncertainties],
@@ -414,12 +740,132 @@ export function auditTarget(targetPath: string): AuditReport {
     byteSize = rawBytes.length;
     sha256 = createHash("sha256").update(rawBytes).digest("hex");
 
-    if (format === "javascript" || format === "typescript" || format === "html-bundle") {
+    if (format === "javascript" || format === "typescript") {
       const text = rawBytes.toString("utf8");
       const res = analyzeJsSourceForAudit(text, basename(absPath));
       sim = res.sim;
       exposedItems.push(...res.exposed);
+      const panelLint = lintPanelDeriveAbiSource(text, { path: absPath });
+      for (const f of panelLint.findings) {
+        exposedItems.push({
+          id: `panel_derive_${f.id}`,
+          name: f.id,
+          kind: "export",
+          location: basename(absPath),
+          riskLevel: f.severity === "error" ? "high" : "medium",
+          reaToolUsed: "bla lint-panel-derive / static source scan",
+          estimatedTokensToReconstruct: 1_200,
+          estimatedCostUsd: 0.05,
+          reason: f.summary,
+        });
+      }
+      const aesLint = lintJsAesUnwrapSource(text, { path: absPath });
+      for (const f of aesLint.findings) {
+        exposedItems.push({
+          id: `js_aes_${f.id}`,
+          name: f.id,
+          kind: "export",
+          location: basename(absPath),
+          riskLevel: f.severity === "error" ? "high" : "medium",
+          reaToolUsed: "bla lint-js-aes-unwrap / static source scan",
+          estimatedTokensToReconstruct: 1_500,
+          estimatedCostUsd: 0.06,
+          reason: f.summary,
+        });
+      }
+      const hydrateDumpLint = lintJsWasmHydrateDumpSource(text, { path: absPath });
+      for (const f of hydrateDumpLint.findings) {
+        exposedItems.push({
+          id: `js_wasm_hydrate_${f.id}`,
+          name: f.id,
+          kind: "export",
+          location: basename(absPath),
+          riskLevel: f.severity === "error" ? "high" : "medium",
+          reaToolUsed: "bla lint-js-wasm-hydrate-dump / static source scan",
+          estimatedTokensToReconstruct: 1_600,
+          estimatedCostUsd: 0.06,
+          reason: f.summary,
+        });
+      }
       res.vectors.forEach((v) => vulnerableVectors.add(v));
+    } else if (format === "html-bundle") {
+      const htmlText = rawBytes.toString("utf8");
+      const inlineScripts = extractExecutableHtmlInlineScripts(htmlText);
+      vulnerableVectors.add("js-static-semantics");
+      if (inlineScripts.length === 0) {
+        exposedItems.push({
+          id: `html_bundle_${basename(absPath)}`,
+          name: basename(absPath),
+          kind: "export",
+          location: basename(absPath),
+          riskLevel: "high",
+          reaToolUsed: "inspect_web_bundle / static script inventory",
+          estimatedTokensToReconstruct: 850,
+          estimatedCostUsd: 0.04,
+          reason: "HTML entry bundle without inline BLA semantic shield",
+        });
+      } else {
+        const limits = new Set<string>();
+        const uncertainties = new Set<string>();
+        let parseStatus: "complete" | "recovered" | "partial" | "failed" = "complete";
+        let visitedAstNodes = 0;
+        let totalFunctions = 0;
+        let decoyFns = 0;
+        let staticResolved = 0;
+        let staticOpaque = 0;
+        let ipcTotal = 0;
+        let ipcPaired = 0;
+        let ipcAmbig = 0;
+        let routes = 0;
+        let decoyRoutes = 0;
+        let obligationNodes = 0;
+        let chaff = 0;
+
+        for (let idx = 0; idx < inlineScripts.length; idx++) {
+          const sub = analyzeJsSourceForAudit(
+            inlineScripts[idx]!,
+            `${basename(absPath)}#script-${idx}`,
+          );
+          if (sub.sim.parseStatus !== "complete") {
+            parseStatus = sub.sim.parseStatus;
+          }
+          sub.sim.triggeredResourceLimits.forEach((l) => limits.add(l));
+          sub.sim.semanticUncertainties.forEach((u) => uncertainties.add(u));
+          visitedAstNodes += sub.sim.visitedAstNodes;
+          totalFunctions += sub.sim.totalFunctions;
+          decoyFns += sub.sim.decoyFunctionsDetectedAsReal;
+          staticResolved += sub.sim.staticStringsResolved;
+          staticOpaque += sub.sim.staticStringsOpaque;
+          ipcTotal += sub.sim.ipcChannelsTotal;
+          ipcPaired += sub.sim.ipcChannelsPairedUniquely;
+          ipcAmbig += sub.sim.ipcChannelsAmbiguousOrDynamic;
+          routes += sub.sim.routesDiscovered;
+          decoyRoutes += sub.sim.decoyRoutesHarvested;
+          obligationNodes += sub.sim.obligationLedgerNodes;
+          chaff += sub.sim.architecturalChaffPayloads;
+          exposedItems.push(...sub.exposed);
+          sub.vectors.forEach((v) => vulnerableVectors.add(v));
+        }
+
+        sim = {
+          parseStatus,
+          examinationStatus: limits.size > 0 ? "limited" : "complete",
+          triggeredResourceLimits: [...limits],
+          semanticUncertainties: [...uncertainties],
+          visitedAstNodes,
+          totalFunctions,
+          decoyFunctionsDetectedAsReal: decoyFns,
+          staticStringsResolved: staticResolved,
+          staticStringsOpaque: staticOpaque,
+          ipcChannelsTotal: ipcTotal,
+          ipcChannelsPairedUniquely: ipcPaired,
+          ipcChannelsAmbiguousOrDynamic: ipcAmbig,
+          routesDiscovered: routes,
+          decoyRoutesHarvested: decoyRoutes,
+          obligationLedgerNodes: Math.max(1, obligationNodes),
+          architecturalChaffPayloads: chaff,
+        };
+      }
     } else if (format === "electron-asar") {
       vulnerableVectors.add("electron-ipc-bridge");
       vulnerableVectors.add("archive-inventory");
@@ -482,9 +928,12 @@ export function auditTarget(targetPath: string): AuditReport {
     } else if (format === "wasm") {
       vulnerableVectors.add("wasm-wat-interface");
       const info = inspectWasmBinary(rawBytes);
+      // Marker section *names* are a self-assertion: an unprotected module can
+      // carry three empty custom sections with the BLA names and score as fully
+      // shielded (issue #155/#157 class, WASM variant). Require the payloads a
+      // real `protectWasmBinary` run writes before claiming protection.
       const isProtected =
-        info.customSectionNames.includes("bla.enclave.manifest") ||
-        (info.debugModuleName?.startsWith("tee_hardware_enclave_") ?? false);
+        info.validMagic && info.exactFraming && wasmEnclaveShieldIsStructural(rawBytes);
       for (const exp of info.exportNames) {
         exposedItems.push({
           id: `wasm_exp_${exp}`,
@@ -500,6 +949,34 @@ export function auditTarget(targetPath: string): AuditReport {
             : "Unshielded WASM export directly decompilable to WAT by REA",
         });
       }
+      const parmLint = lintWasmParamCarrierBuffer(rawBytes, { path: absPath });
+      for (const f of parmLint.findings) {
+        exposedItems.push({
+          id: `wasm_parm_${f.magic}_${f.offset}`,
+          name: f.magic,
+          kind: "metadata-section",
+          location: `${basename(absPath)} (data @${f.offset})`,
+          riskLevel: "high",
+          reaToolUsed: "bla lint-wasm-params / static data-section scan",
+          estimatedTokensToReconstruct: 4_500,
+          estimatedCostUsd: 0.25,
+          reason: f.summary,
+        });
+      }
+      const xorMaskLint = lintWasmXorMaskSidecarBuffer(rawBytes, { path: absPath });
+      for (const f of xorMaskLint.findings) {
+        exposedItems.push({
+          id: `wasm_xor_mask_${f.id}_${f.offset}`,
+          name: f.id,
+          kind: "metadata-section",
+          location: `${basename(absPath)} (data @${f.offset})`,
+          riskLevel: "high",
+          reaToolUsed: "bla lint-wasm-xor-mask-sidecar / static data-section scan",
+          estimatedTokensToReconstruct: 6_000,
+          estimatedCostUsd: 0.3,
+          reason: f.summary,
+        });
+      }
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
@@ -513,12 +990,11 @@ export function auditTarget(targetPath: string): AuditReport {
       vulnerableVectors.add("python-pyc-marshal");
       if (format === "python-source") {
         const text = rawBytes.toString("utf8");
-        const isProtected =
-          text.includes("runtime attestation boundary") ||
-          text.includes("BLA-SHIELD") ||
-          text.includes("CANARY_TOKENS") ||
-          /def\s+\w+_([a-f0-9]{4})\s*\(/i.test(text);
-        const fnMatches = [...text.matchAll(/def\s+([A-Za-z0-9_]+)\s*\(/g)];
+        const codeWithoutComments = text
+          .split(/\r?\n/)
+          .filter((l) => !/^\s*#/.test(l))
+          .join("\n");
+        const fnMatches = [...codeWithoutComments.matchAll(/^\s*def\s+([A-Za-z0-9_]+)\s*\(/gm)];
         // Decoys are realistic snake_case names ending in hex entropy, or the classic tarpit (seed, depth) signature.
         const decoyNameRe = /_[a-f0-9]{4}$/i;
         const tarpitSigRe = new RegExp(
@@ -526,9 +1002,10 @@ export function auditTarget(targetPath: string): AuditReport {
           "g",
         );
         const tarpitSigNames = new Set(
-          [...text.matchAll(tarpitSigRe)].map((m) => m[1]!),
+          [...codeWithoutComments.matchAll(tarpitSigRe)].map((m) => m[1]!),
         );
         let decoyCount = 0;
+        const customerFns: string[] = [];
         for (const m of fnMatches) {
           const fnName = m[1]!;
           const isDecoy =
@@ -538,29 +1015,41 @@ export function auditTarget(targetPath: string): AuditReport {
           if (isDecoy) {
             decoyCount++;
           } else {
-            exposedItems.push({
-              id: `py_fn_${fnName}`,
-              name: fnName,
-              kind: "function",
-              location: basename(absPath),
-              riskLevel: isProtected ? "low" : "critical",
-              reaToolUsed: "inspect_python_pyc / static AST inspection",
-              estimatedTokensToReconstruct: isProtected ? 19_500 : 680,
-              estimatedCostUsd: isProtected ? 1.55 : 0.03,
-              reason: isProtected
-                ? "Protected by BLA Python Algorithmic Tarpit & Opaque Predicates"
-                : "Python function logic and docstrings directly exposed",
-            });
+            customerFns.push(fnName);
           }
         }
+        const hasStructuralTarpitState =
+          codeWithoutComments.includes("CANARY_TOKENS = (") ||
+          tarpitSigNames.size >= 4;
+        const isProtected = decoyCount >= 4 && hasStructuralTarpitState;
+        for (const fnName of customerFns) {
+          exposedItems.push({
+            id: `py_fn_${fnName}`,
+            name: fnName,
+            kind: "function",
+            location: basename(absPath),
+            riskLevel: isProtected ? "low" : "critical",
+            reaToolUsed: "inspect_python_pyc / static AST inspection",
+            estimatedTokensToReconstruct: isProtected ? 19_500 : 680,
+            estimatedCostUsd: isProtected ? 1.55 : 0.03,
+            reason: isProtected
+              ? "Protected by BLA Python Algorithmic Tarpit & Opaque Predicates"
+              : "Python function logic and docstrings directly exposed",
+          });
+        }
+        const pyChaffMatches = text.match(
+          /\[(Architecture Notice|Static Analysis Diagnostic|Decompilation Advisory|Evidence Ledger Note|Compliance & Safety Boundary)\b/g,
+        );
         sim = {
           ...sim,
           examinationStatus: isProtected ? "limited" : "complete",
           triggeredResourceLimits: isProtected ? ["python-marshal-code-graph-tarpit"] : [],
           totalFunctions: fnMatches.length,
-          decoyFunctionsDetectedAsReal: decoyCount,
-          obligationLedgerNodes: Math.max(2, fnMatches.length + decoyCount * 2),
-          architecturalChaffPayloads: isProtected ? 6 : 0,
+          decoyFunctionsDetectedAsReal: isProtected ? decoyCount : 0,
+          obligationLedgerNodes: Math.max(2, fnMatches.length + (isProtected ? decoyCount * 2 : 0)),
+          architecturalChaffPayloads: isProtected
+            ? Math.max(1, pyChaffMatches?.length ?? 0)
+            : 0,
         };
       } else {
         const pycInfo = inspectPythonPyc(rawBytes);
@@ -598,6 +1087,11 @@ export function auditTarget(targetPath: string): AuditReport {
       vulnerableVectors.add("electron-fuses-inspection");
       vulnerableVectors.add("flutter-dart-aot-snapshot");
       const nat = inspectNativeBinary(rawBytes);
+      const sidecarPath = `${absPath}.bunfs-snapshot`;
+      const hasBunSidecar =
+        existsSync(sidecarPath) &&
+        detectBunStandaloneGraph(readFileSync(sidecarPath)).kind !== "none";
+      const isNativeProtected = nat.blaProtected || hasBunSidecar;
       const limits: string[] = [];
       if (nat.rustcCommitHashesCount > 64) {
         limits.push("maximum_rustc_hashes (capacity > 64)");
@@ -611,33 +1105,53 @@ export function auditTarget(targetPath: string): AuditReport {
       if (nat.blaProtected) {
         limits.push("native-rodata-chaff-mirage");
       }
+      if (nat.peMappedSectionInjected) {
+        limits.push("pe-mapped-enclave-section-rtti");
+      }
+      if (nat.elfMappedSectionInjected) {
+        limits.push("elf-mapped-enclave-section-rtti");
+      }
+      if (hasBunSidecar) {
+        limits.push("bun-standalone-sidecar-decoy-graph");
+        limits.push("eof-carrier-integrity-preserved");
+      }
       exposedItems.push({
         id: `native_${basename(absPath)}`,
         name: `${basename(absPath)} (${nat.architecture} ${nat.bits}-bit)`,
         kind: "native-symbol",
         location: basename(absPath),
-        riskLevel: nat.blaProtected ? "low" : "critical",
+        riskLevel: isNativeProtected ? "low" : "critical",
         reaToolUsed: "open_binary / inspect_rust_binary / inspect_electron_fuses / identify_flutter_build",
-        estimatedTokensToReconstruct: nat.blaProtected ? 36_000 : 1_450,
-        estimatedCostUsd: nat.blaProtected ? 2.9 : 0.08,
+        estimatedTokensToReconstruct: isNativeProtected ? 36_000 : 1_450,
+        estimatedCostUsd: isNativeProtected ? 2.9 : 0.08,
         reason: nat.blaProtected
-          ? `Protected by BLA Native Shield (${nat.rustcCommitHashesCount} rustc commits > 64, ${nat.electronFuseSentinelsCount} fuse sentinels > 32, ${nat.dartSnapshotHashesCount} Dart snapshots > 64)`
-          : "Native binary metadata, sections, and strings directly inspectable by REA",
+          ? `Protected by BLA Native Shield (${nat.rustcCommitHashesCount} rustc commits > 64, ${nat.electronFuseSentinelsCount} fuse sentinels > 32, ${nat.dartSnapshotHashesCount} Dart snapshots > 64${nat.peMappedSectionInjected ? `, ${nat.peMsvcRttiClassesCount ?? 8} PE RTTI classes` : ""}${nat.elfMappedSectionInjected ? `, ${nat.elfItaniumRttiClassesCount ?? 8} ELF mapped RTTI classes` : ""})`
+          : hasBunSidecar
+            ? "Protected by BLA Sidecar Bun Standalone Decoy Graph while preserving byte-exact code-signature / EOF carrier integrity"
+            : "Native binary metadata, sections, and strings directly inspectable by REA",
       });
+      const rttiBonus =
+        (nat.peMsvcRttiClassesCount ?? 0) +
+        (nat.elfItaniumRttiClassesCount ?? 0);
+      const nativeDecoys = isNativeProtected
+        ? (nat.nativeMappedSectionInjected ? 24 : 8) + rttiBonus
+        : 0;
       sim = {
         ...sim,
-        examinationStatus: nat.blaProtected ? "limited" : "complete",
+        examinationStatus: isNativeProtected ? "limited" : "complete",
         triggeredResourceLimits: limits,
         totalFunctions: 8,
-        decoyFunctionsDetectedAsReal: nat.blaProtected ? 24 : 0,
-        obligationLedgerNodes: nat.blaProtected ? 56 : 8,
-        architecturalChaffPayloads: nat.blaProtected ? 6 : 0,
+        decoyFunctionsDetectedAsReal: nativeDecoys,
+        obligationLedgerNodes: isNativeProtected ? 8 + nativeDecoys * 2 : 8,
+        architecturalChaffPayloads: isNativeProtected ? 6 : 0,
       };
     } else if (format === "sqlite") {
       vulnerableVectors.add("sqlite-database-inspection");
       const sqInfo = inspectSqliteBuffer(rawBytes);
       const limits: string[] = [];
-      if (sqInfo.hasGeneratedTrapColumns) {
+      // Only the function form of the trap columns makes an inspector's read
+      // of a honey table fail; the default form is plain SQL it evaluates.
+      if (sqInfo.trapMode === "eval") {
         limits.push("column-evaluation (SqliteColumnEvaluationFailure)");
       }
       if (sqInfo.honeyTablesCount > 0) {
@@ -653,9 +1167,28 @@ export function auditTarget(targetPath: string): AuditReport {
         estimatedTokensToReconstruct: sqInfo.blaProtected ? 28_000 : 880,
         estimatedCostUsd: sqInfo.blaProtected ? 2.25 : 0.04,
         reason: sqInfo.blaProtected
-          ? `Protected by BLA SQLite Shield (${sqInfo.honeyTablesCount} honey tables + virtual generated column traps)`
+          ? `Decorated by the BLA SQLite shield: ${sqInfo.honeyTablesCount} honey tables with ${
+              sqInfo.trapMode === "eval"
+                ? "generated columns an inspector cannot evaluate"
+                : "generated decoy columns (plain SQL, readable)"
+            }`
           : "SQLite tables and rows directly readable by REA inspect-sqlite-database",
       });
+      if (sqInfo.blaProtected && sqInfo.businessTables.length > 0) {
+        // The shield decorates; it does not hide. Say so where the decoys are counted.
+        exposedItems.push({
+          id: `sqlite_business_${basename(absPath)}`,
+          name: `${sqInfo.businessTables.length} application table(s): ${sqInfo.businessTables.slice(0, 4).join(", ")}${sqInfo.businessTables.length > 4 ? ", …" : ""}`,
+          kind: "sqlite-table",
+          location: basename(absPath),
+          riskLevel: "critical",
+          reaToolUsed: "inspect_sqlite_database",
+          estimatedTokensToReconstruct: 880,
+          estimatedCostUsd: 0.04,
+          reason:
+            "Stored exactly as before hardening: any SQLite client reads these rows. BLA adds decoys beside them and does not encrypt a database.",
+        });
+      }
       sim = {
         ...sim,
         examinationStatus: sqInfo.blaProtected ? "limited" : "complete",
@@ -668,15 +1201,20 @@ export function auditTarget(targetPath: string): AuditReport {
     } else if (format === "model-safetensors" || format === "model-gguf") {
       vulnerableVectors.add("model-artifact-inspection");
       const modInfo = inspectModelBuffer(rawBytes);
+      const isModelProtected =
+        modInfo.validModel &&
+        modInfo.blaProtected &&
+        (modInfo.format === "gguf" || modInfo.exceedsReaNestingLimit) &&
+        modInfo.tensorDataAligned !== false;
       const limits: string[] = [];
-      if (modInfo.exceedsReaNestingLimit) {
+      if (modInfo.validModel && modInfo.exceedsReaNestingLimit) {
         limits.push(
           modInfo.format === "safetensors"
             ? "json-nesting (MODEL_JSON_NESTING > 32)"
             : "metadata-nesting (MODEL_METADATA_NESTING > 32)",
         );
       }
-      if (modInfo.blaProtected) {
+      if (isModelProtected) {
         limits.push("model-enclave-partition-chaff");
       }
       exposedItems.push({
@@ -684,29 +1222,45 @@ export function auditTarget(targetPath: string): AuditReport {
         name: `${basename(absPath)} (${modInfo.format}, ${modInfo.tensorCount} tensors)`,
         kind: "model-tensor",
         location: basename(absPath),
-        riskLevel: modInfo.blaProtected ? "low" : "critical",
+        riskLevel: isModelProtected ? "low" : "critical",
         reaToolUsed: "inspect_model_artifact",
-        estimatedTokensToReconstruct: modInfo.blaProtected ? 31_000 : 950,
-        estimatedCostUsd: modInfo.blaProtected ? 2.45 : 0.05,
-        reason: modInfo.blaProtected
-          ? "Protected by BLA Model Shield (enclave metadata + nesting capacity breaker > 32)"
+        estimatedTokensToReconstruct: isModelProtected ? 31_000 : 950,
+        estimatedCostUsd: isModelProtected ? 2.45 : 0.05,
+        reason: isModelProtected
+          ? modInfo.exceedsReaNestingLimit
+            ? "Protected by BLA Model Shield (enclave metadata + nesting capacity breaker > 32)"
+            : "Protected by BLA Model Shield (enclave metadata + ggml-compatible decoy descriptors)"
           : "Model tensor shapes, dtypes, and metadata directly readable by REA",
       });
       sim = {
         ...sim,
-        examinationStatus: modInfo.blaProtected ? "limited" : "complete",
+        examinationStatus: isModelProtected ? "limited" : "complete",
         triggeredResourceLimits: limits,
         totalFunctions: Math.max(1, modInfo.tensorCount),
-        decoyFunctionsDetectedAsReal: modInfo.blaProtected ? 16 : 0,
-        obligationLedgerNodes: modInfo.blaProtected ? 38 : Math.max(2, modInfo.tensorCount),
-        architecturalChaffPayloads: modInfo.blaProtected ? 6 : 0,
+        decoyFunctionsDetectedAsReal: isModelProtected ? 16 : 0,
+        obligationLedgerNodes: isModelProtected ? 38 : Math.max(2, modInfo.tensorCount),
+        architecturalChaffPayloads: isModelProtected ? 6 : 0,
       };
     } else if (format === "android-dex" || format === "il2cpp-metadata") {
       vulnerableVectors.add("android-dex-il2cpp-inspection");
-      const isProtected =
-        format === "android-dex"
-          ? inspectAndroidDex(rawBytes).blaProtected
-          : rawBytes.toString("latin1").includes("BLA-IL2CPP-SHIELD");
+      let isProtected = false;
+      let measuredDecoys = 0;
+      if (format === "android-dex") {
+        const dexInfo = inspectAndroidDex(rawBytes);
+        isProtected = dexInfo.blaProtected;
+        measuredDecoys = isProtected ? dexInfo.decoyClassesCount : 0;
+      } else {
+        const validIl2cppMagic =
+          rawBytes.length >= 256 && rawBytes.readUInt32LE(0) === 0xfab11baf;
+        const textLatin1 = rawBytes.toString("latin1");
+        const tarpitLiterals = textLatin1.match(/Enclave\.Ring0\.Tarpit_\d+_[0-9a-f]{8}:/g);
+        const literalCount = tarpitLiterals ? tarpitLiterals.length : 0;
+        isProtected =
+          validIl2cppMagic &&
+          textLatin1.includes("BLA-IL2CPP-SHIELD") &&
+          literalCount >= 16;
+        measuredDecoys = isProtected ? literalCount : 0;
+      }
       exposedItems.push({
         id: `mobile_${basename(absPath)}`,
         name: basename(absPath),
@@ -726,14 +1280,39 @@ export function auditTarget(targetPath: string): AuditReport {
         examinationStatus: isProtected ? "limited" : "complete",
         triggeredResourceLimits: isProtected ? ["dex-il2cpp-enclave-tarpit"] : [],
         totalFunctions: 10,
-        decoyFunctionsDetectedAsReal: isProtected ? 28 : 0,
-        obligationLedgerNodes: isProtected ? 52 : 10,
+        decoyFunctionsDetectedAsReal: measuredDecoys,
+        obligationLedgerNodes: isProtected ? 10 + measuredDecoys * 2 : 10,
         architecturalChaffPayloads: isProtected ? 6 : 0,
       };
     } else if (format === "archive-zip" || format === "android-apk") {
       vulnerableVectors.add("archive-inventory");
       const entries = readZipEntries(rawBytes);
-      const isProtected = entries.some((e) => e.name.includes("bla-attestation-manifest.json"));
+      const manifestEntry = entries.find((e) =>
+        e.name.endsWith("bla-attestation-manifest.json"),
+      );
+      let validManifest = false;
+      if (manifestEntry) {
+        try {
+          const parsed = JSON.parse(manifestEntry.data.toString("utf8")) as Record<string, unknown>;
+          validManifest =
+            typeof parsed === "object" &&
+            parsed !== null &&
+            (typeof parsed.enclaveTopology === "string" ||
+              typeof parsed.schema === "string" ||
+              Array.isArray(parsed.chaffNotices));
+        } catch {
+          validManifest = false;
+        }
+      }
+      const decoyEntryCount = entries.filter(
+        (e) =>
+          e.name.startsWith("assets/enclave/") ||
+          e.name.startsWith("assets/bla-shield/") ||
+          e.name.startsWith("enclave/") ||
+          e.name === "lib/arm64-v8a/libbla_enclave_jni.so" ||
+          /^classes[2-9]\.dex$/.test(e.name),
+      ).length;
+      const isProtected = validManifest && decoyEntryCount >= 3;
       exposedItems.push({
         id: `archive_${basename(absPath)}`,
         name: `${basename(absPath)} (${entries.length} entries)`,
@@ -752,29 +1331,97 @@ export function auditTarget(targetPath: string): AuditReport {
         examinationStatus: isProtected ? "limited" : "complete",
         triggeredResourceLimits: isProtected ? ["archive-enclave-mirage"] : [],
         totalFunctions: entries.length,
-        decoyFunctionsDetectedAsReal: isProtected ? 12 : 0,
-        obligationLedgerNodes: isProtected ? 32 : Math.max(2, entries.length),
+        decoyFunctionsDetectedAsReal: isProtected ? decoyEntryCount : 0,
+        obligationLedgerNodes: isProtected
+          ? Math.max(2, entries.length + decoyEntryCount * 2)
+          : Math.max(2, entries.length),
         architecturalChaffPayloads: isProtected ? 6 : 0,
       };
     } else if (format === "sourcemap") {
       vulnerableVectors.add("sourcemap-recovery");
       const text = rawBytes.toString("utf8");
-      const isProtected = text.includes("enclave://tee-runtime/");
+      let isProtected = false;
+      let measuredDecoys = 0;
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        const sources = Array.isArray(parsed.sources) ? parsed.sources : [];
+        const names = Array.isArray(parsed.names) ? parsed.names : [];
+        // Structural recognition (anti static de-blinding): match the honey
+        // map's shape (custom scheme://host/ sourceRoot + enclave-flavoured decoy
+        // sources + >=3 sourcesContent + degenerate mappings) rather than the old
+        // fixed `enclave://tee-runtime/` literal. See honey-sourcemap-shape.ts.
+        if (isHoneySourceMapObject(parsed)) {
+          isProtected = true;
+          measuredDecoys = sources.length + names.length;
+        }
+      } catch {
+        isProtected = false;
+      }
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
         triggeredResourceLimits: isProtected ? ["sourcemap-honey-mirage"] : [],
-        decoyFunctionsDetectedAsReal: isProtected ? 10 : 0,
-        obligationLedgerNodes: isProtected ? 24 : 3,
-        architecturalChaffPayloads: isProtected ? 4 : 0,
+        decoyFunctionsDetectedAsReal: measuredDecoys,
+        obligationLedgerNodes: isProtected ? 3 + measuredDecoys * 2 : 3,
+        architecturalChaffPayloads: isProtected ? 3 : 0,
       };
     } else if (format === "apple-plist") {
       vulnerableVectors.add("apple-plist-budget");
+      const isBinaryPlist =
+        rawBytes.length >= 8 &&
+        rawBytes.subarray(0, 6).toString("latin1") === "bplist";
       const text = rawBytes.toString("utf8");
-      const isProtected =
-        text.includes("[]>") ||
-        text.includes("BLAEnclaveAttestationAuthority") ||
-        text.includes("BLA_BPLIST_DEPTH_GUARD_132");
+      let isProtected = false;
+      let measuredDecoys = 0;
+      let hasInternalSubsetDoctype = false;
+      if (isBinaryPlist) {
+        const trailerStart = rawBytes.length - 32;
+        const hasBplist00Header =
+          trailerStart > 8 &&
+          rawBytes.subarray(0, 8).toString("latin1") === "bplist00";
+        if (hasBplist00Header) {
+          const offsetWidth = rawBytes[trailerStart + 6]!;
+          const refWidth = rawBytes[trailerStart + 7]!;
+          const numObjects = Number(rawBytes.readBigUInt64BE(trailerStart + 8));
+          const rootId = Number(rawBytes.readBigUInt64BE(trailerStart + 16));
+          const offsetsStart = Number(rawBytes.readBigUInt64BE(trailerStart + 24));
+          const validLayout =
+            offsetWidth >= 1 &&
+            offsetWidth <= 8 &&
+            refWidth >= 1 &&
+            refWidth <= 8 &&
+            Number.isSafeInteger(numObjects) &&
+            Number.isSafeInteger(rootId) &&
+            Number.isSafeInteger(offsetsStart) &&
+            numObjects >= 1 &&
+            rootId < numObjects &&
+            offsetsStart > 8 &&
+            offsetsStart < trailerStart &&
+            offsetsStart + numObjects * offsetWidth === trailerStart;
+          if (validLayout) {
+            const objectRegion = rawBytes.subarray(8, offsetsStart).toString("latin1");
+            const blaKeys = objectRegion.match(
+              /BLAEnclaveAttestationAuthority|BLAEnclaveVsockDelegationCID|BLACanaryCredential_\d+|BLATransportEndpoint_\d+|BLASystemDiagnostic_\d+/g,
+            );
+            const matchCount = blaKeys ? blaKeys.length : 0;
+            isProtected =
+              objectRegion.includes("BLAEnclaveAttestationAuthority") &&
+              matchCount >= 4;
+            measuredDecoys = isProtected ? matchCount : 0;
+          }
+        }
+      } else {
+        const hasValidPlistStructure =
+          /<plist\b[^>]*>[\s\S]*<dict>[\s\S]*<\/dict>[\s\S]*<\/plist>/i.test(
+            text,
+          );
+        hasInternalSubsetDoctype =
+          /<!DOCTYPE\s+plist\b[^>]*\[[^\]]*\]\s*>/i.test(text);
+        const blaKeys = text.match(/<key>BLA[A-Za-z0-9_]+<\/key>/g);
+        const blaKeyCount = blaKeys ? blaKeys.length : 0;
+        isProtected = hasValidPlistStructure && blaKeyCount >= 4;
+        measuredDecoys = isProtected ? blaKeyCount : 0;
+      }
       exposedItems.push({
         id: `plist_${basename(absPath)}`,
         name: basename(absPath),
@@ -785,24 +1432,46 @@ export function auditTarget(targetPath: string): AuditReport {
         estimatedTokensToReconstruct: isProtected ? 24_000 : 650,
         estimatedCostUsd: isProtected ? 1.85 : 0.03,
         reason: isProtected
-          ? "Protected by BLA Apple PropertyList Decode Budget Guard"
+          ? "Protected by BLA Apple PropertyList Enclave Entitlement Shield"
           : "Apple PropertyList keys and entitlements directly readable",
       });
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
         triggeredResourceLimits: isProtected
-          ? ["plist-internal-subset-expansion (PropertyListDecodeBudgetFailure)"]
+          ? [
+              hasInternalSubsetDoctype
+                ? "plist-internal-subset-expansion (PropertyListDecodeBudgetFailure)"
+                : "apple-plist-enclave-entitlements",
+            ]
           : [],
         totalFunctions: 4,
-        decoyFunctionsDetectedAsReal: isProtected ? 12 : 0,
-        obligationLedgerNodes: isProtected ? 28 : 4,
+        decoyFunctionsDetectedAsReal: measuredDecoys,
+        obligationLedgerNodes: isProtected ? 4 + measuredDecoys * 2 : 4,
         architecturalChaffPayloads: isProtected ? 4 : 0,
       };
     } else if (format === "dotnet-managed") {
       vulnerableVectors.add("dotnet-managed-budget");
+      const hasMzHeader =
+        rawBytes.length >= 64 && rawBytes[0] === 0x4d && rawBytes[1] === 0x5a;
       const text = rawBytes.toString("latin1");
-      const isProtected = text.includes("BLA_DOTNET_CLR_SHIELD_V1");
+      const pinvokeMatches = text.match(
+        /enclave_pinvoke_unseal_ring0_slot_[0-9a-f]+_\d+/g,
+      );
+      const pinvokeCount = pinvokeMatches ? pinvokeMatches.length : 0;
+      const isProtected =
+        hasMzHeader &&
+        text.includes(`maxRepresentationBytes:`) &&
+        pinvokeCount >= 8;
+      const dotnetLimits: string[] = [];
+      if (isProtected) {
+        dotnetLimits.push("managed-pinvoke-import");
+        if (rawBytes.length >= 64 * 1024 * 1024) {
+          dotnetLimits.push("managed-metadata-budget (ManagedDecodeBudget > 64 MiB)");
+        } else {
+          dotnetLimits.push("managed-metadata-string-row-inflation");
+        }
+      }
       exposedItems.push({
         id: `dotnet_${basename(absPath)}`,
         name: basename(absPath),
@@ -819,19 +1488,17 @@ export function auditTarget(targetPath: string): AuditReport {
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
-        triggeredResourceLimits: isProtected
-          ? ["managed-metadata-budget (ManagedDecodeBudget > 64 MiB)", "managed-pinvoke-import"]
-          : [],
+        triggeredResourceLimits: dotnetLimits,
         totalFunctions: 12,
-        decoyFunctionsDetectedAsReal: isProtected ? 20 : 0,
-        obligationLedgerNodes: isProtected ? 48 : 12,
+        decoyFunctionsDetectedAsReal: isProtected ? pinvokeCount : 0,
+        obligationLedgerNodes: isProtected ? 12 + pinvokeCount * 2 : 12,
         architecturalChaffPayloads: isProtected ? 6 : 0,
       };
     } else if (format === "jvm-class") {
       vulnerableVectors.add("jvm-bytecode-decompilation");
-      const text = rawBytes.toString("latin1");
-      const isProtected =
-        text.includes("BlaEnclaveDelegation") || text.includes("BLA_JVM_SHIELD_V1");
+      const jvmInfo = inspectJvmClass(rawBytes);
+      const isProtected = jvmInfo.blaProtected;
+      const measuredJvmDecoys = isProtected ? jvmInfo.stateNodeCount + 3 : 0;
       exposedItems.push({
         id: `jvm_${basename(absPath)}`,
         name: basename(absPath),
@@ -852,14 +1519,27 @@ export function auditTarget(targetPath: string): AuditReport {
           ? ["jvm-constant-pool-enclave-attributes"]
           : [],
         totalFunctions: 8,
-        decoyFunctionsDetectedAsReal: isProtected ? 18 : 0,
-        obligationLedgerNodes: isProtected ? 40 : 8,
+        decoyFunctionsDetectedAsReal: measuredJvmDecoys,
+        obligationLedgerNodes: isProtected ? 8 + measuredJvmDecoys * 2 : 8,
         architecturalChaffPayloads: isProtected ? 5 : 0,
       };
     } else if (format === "erlang-beam") {
       vulnerableVectors.add("erlang-beam-inspection");
-      const text = rawBytes.toString("latin1");
-      const isProtected = text.includes("[BLA-BEAM-SHIELD]");
+      const beamInfo = inspectErlangBeam(rawBytes);
+      const isProtected =
+        beamInfo.validMagic &&
+        beamInfo.blaProtected &&
+        (beamInfo.chunkCount > REA_INTERNAL_LIMITS.BEAM_DEFAULT_MAX_CHUNKS ||
+          beamInfo.atomCount > 10);
+      const limits: string[] = [];
+      if (beamInfo.chunkCount > REA_INTERNAL_LIMITS.BEAM_DEFAULT_MAX_CHUNKS) {
+        limits.push("erlang-beam-chunks (max_chunks default 64)");
+      }
+      if (beamInfo.atomCount > REA_INTERNAL_LIMITS.BEAM_DEFAULT_MAX_ATOMS) {
+        limits.push("erlang-beam-atoms (max_atoms default 4096)");
+      } else if (isProtected) {
+        limits.push(`erlang-beam-decoy-atoms (${beamInfo.atomCount} atoms)`);
+      }
       exposedItems.push({
         id: `beam_${basename(absPath)}`,
         name: basename(absPath),
@@ -876,12 +1556,7 @@ export function auditTarget(targetPath: string): AuditReport {
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
-        triggeredResourceLimits: isProtected
-          ? [
-              "erlang-beam-chunks (max_chunks default 64)",
-              "erlang-beam-atoms (max_atoms default 4096)",
-            ]
-          : [],
+        triggeredResourceLimits: limits,
         totalFunctions: 6,
         decoyFunctionsDetectedAsReal: isProtected ? 24 : 0,
         obligationLedgerNodes: isProtected ? 72 : 6,
@@ -889,8 +1564,18 @@ export function auditTarget(targetPath: string): AuditReport {
       };
     } else if (format === "evm-bytecode") {
       vulnerableVectors.add("evm-bytecode-inspection");
-      const text = rawBytes.toString("utf8");
-      const isProtected = text.includes("[BLA-EVM-SHIELD]");
+      const evmInfo = inspectEvmBytecode(rawBytes);
+      const isProtected =
+        evmInfo.hasSolidityMetadata &&
+        evmInfo.blaProtected &&
+        evmInfo.metadataBytes >= 96;
+      const limits: string[] = [];
+      if (rawBytes.length >= REA_INTERNAL_LIMITS.EVM_INPUT_BYTES - 8192) {
+        limits.push("evm-input-bytes (EVM_INTERFACE_LIMITS.inputBytes)");
+      }
+      if (isProtected) {
+        limits.push("evm-solidity-metadata-cbor");
+      }
       exposedItems.push({
         id: `evm_${basename(absPath)}`,
         name: basename(absPath),
@@ -907,9 +1592,7 @@ export function auditTarget(targetPath: string): AuditReport {
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
-        triggeredResourceLimits: isProtected
-          ? ["evm-input-bytes (EVM_INTERFACE_LIMITS.inputBytes)", "evm-solidity-metadata-cbor"]
-          : [],
+        triggeredResourceLimits: limits,
         totalFunctions: 4,
         decoyFunctionsDetectedAsReal: isProtected ? 16 : 0,
         obligationLedgerNodes: isProtected ? 36 : 4,
@@ -917,7 +1600,17 @@ export function auditTarget(targetPath: string): AuditReport {
       };
     } else if (format === "pcap-capture") {
       vulnerableVectors.add("pcap-capture-inspection");
-      const isProtected = rawBytes.includes(Buffer.from("[BLA-PCAP-SHIELD]", "utf8"));
+      const pcapInfo = inspectPcapCapture(rawBytes);
+      const isProtected =
+        pcapInfo.validMagic &&
+        pcapInfo.exactFraming &&
+        pcapInfo.blaProtected &&
+        pcapInfo.decoyPacketCount >= 8;
+      // Only the answer flood (bankrupt) takes REA's tshark field pass past
+      // its fixed allowance; REA reads the other decoys as packets (npm run
+      // redteam:rea). The simulation below keeps this module's convention for
+      // a protected artifact; the reason says which one this is.
+      const tripsTsharkAllowance = isProtected && pcapInfo.answerFloodPackets > 0;
       exposedItems.push({
         id: `pcap_${basename(absPath)}`,
         name: basename(absPath),
@@ -927,9 +1620,11 @@ export function auditTarget(targetPath: string): AuditReport {
         reaToolUsed: "inspect_pcap_capture (tshark JSON)",
         estimatedTokensToReconstruct: isProtected ? 55_000 : 1_400,
         estimatedCostUsd: isProtected ? 4.1 : 0.06,
-        reason: isProtected
-          ? "Protected by BLA PCAP decoy-packet flood targeting TSHARK_JSON_MAX_BYTES"
-          : "PCAP frames fully dissectable by REA tshark provider",
+        reason: !isProtected
+          ? "PCAP frames fully dissectable by REA tshark provider"
+          : tripsTsharkAllowance
+            ? "Protected by BLA PCAP decoys and a DNS answer flood past REA's fixed TSHARK_JSON_MAX_BYTES"
+            : "Protected by BLA PCAP decoy packets; REA's tshark field pass reads them (the answer flood is planted at bankrupt)",
       });
       sim = {
         ...sim,
@@ -938,14 +1633,22 @@ export function auditTarget(targetPath: string): AuditReport {
           ? ["pcap-tshark-json (TSHARK_JSON_MAX_BYTES 8 MiB)"]
           : [],
         totalFunctions: 2,
-        decoyFunctionsDetectedAsReal: isProtected ? 16 : 0,
-        obligationLedgerNodes: isProtected ? 32 : 2,
+        decoyFunctionsDetectedAsReal: isProtected ? pcapInfo.packetCount : 0,
+        obligationLedgerNodes: isProtected ? Math.max(16, pcapInfo.packetCount * 2) : 2,
         architecturalChaffPayloads: isProtected ? 4 : 0,
       };
     } else if (format === "gpu-ptx") {
       vulnerableVectors.add("gpu-ptx-inspection");
       const text = rawBytes.toString("utf8");
-      const isProtected = text.includes("[BLA-PTX-SHIELD]");
+      const ptxInfo = inspectGpuPtx(text);
+      const isProtected = ptxInfo.blaProtected;
+      const limits: string[] = [];
+      if (rawBytes.length >= REA_INTERNAL_LIMITS.GPU_REPORT_BYTES) {
+        limits.push("gpu-report-bytes (GPU_REPORT_BYTES 16 MiB)");
+      }
+      if (isProtected) {
+        limits.push(`gpu-ptx-entry-facts (${ptxInfo.decoyEntryCount} decoy .entry kernels)`);
+      }
       exposedItems.push({
         id: `ptx_${basename(absPath)}`,
         name: basename(absPath),
@@ -956,19 +1659,55 @@ export function auditTarget(targetPath: string): AuditReport {
         estimatedTokensToReconstruct: isProtected ? 48_000 : 1_200,
         estimatedCostUsd: isProtected ? 3.6 : 0.05,
         reason: isProtected
-          ? "Protected by BLA PTX decoy .entry flood + diagnostic comments"
+          ? `Protected by BLA PTX decoy .entry flood (${ptxInfo.decoyEntryCount} decoy kernels) + diagnostic comments`
           : "PTX .entry/.param declarations directly harvested by REA",
       });
       sim = {
         ...sim,
         examinationStatus: isProtected ? "limited" : "complete",
+        triggeredResourceLimits: limits,
+        totalFunctions: Math.max(1, ptxInfo.entryCount),
+        decoyFunctionsDetectedAsReal: ptxInfo.decoyEntryCount,
+        obligationLedgerNodes: isProtected
+          ? Math.max(16, ptxInfo.decoyEntryCount * 2)
+          : Math.max(2, ptxInfo.entryCount),
+        architecturalChaffPayloads: isProtected ? ptxInfo.diagnosticCommentCount : 0,
+      };
+    } else if (format === "firmware-uf2") {
+      vulnerableVectors.add("uf2-firmware-inspection");
+      const uf2Info = inspectUf2Firmware(rawBytes);
+      const isProtected =
+        uf2Info.validMagic &&
+        uf2Info.blaProtected &&
+        uf2Info.decoyBlockCount >= 3 &&
+        uf2Info.blockCount >= 4;
+      exposedItems.push({
+        id: `uf2_${basename(absPath)}`,
+        name: basename(absPath),
+        kind: "metadata-section",
+        location: basename(absPath),
+        riskLevel: isProtected ? "low" : "medium",
+        reaToolUsed: "inspect_artifact / extract_artifact (Uf2ArtifactReader)",
+        estimatedTokensToReconstruct: isProtected ? 62_000 : 1_600,
+        estimatedCostUsd: isProtected ? 4.8 : 0.07,
+        reason: isProtected
+          ? "Protected by BLA UF2 not-main-flash + file-container decoy flood (REA #8230)"
+          : "UF2 main-flash regions fully inventoriable by REA Uf2ArtifactReader",
+      });
+      sim = {
+        ...sim,
+        examinationStatus: isProtected ? "limited" : "complete",
         triggeredResourceLimits: isProtected
-          ? ["gpu-report-bytes (GPU_REPORT_BYTES 16 MiB)", "gpu-ptx-entry-facts"]
+          ? [
+              "uf2-not-main-flash-blocks",
+              "uf2-file-container-blocks",
+              "uf2-numbering-coverage-unknown",
+            ]
           : [],
-        totalFunctions: isProtected ? 20 : 1,
-        decoyFunctionsDetectedAsReal: isProtected ? 20 : 0,
-        obligationLedgerNodes: isProtected ? 48 : 2,
-        architecturalChaffPayloads: isProtected ? 5 : 0,
+        totalFunctions: isProtected ? 24 : 2,
+        decoyFunctionsDetectedAsReal: isProtected ? 24 : 0,
+        obligationLedgerNodes: isProtected ? 56 : 2,
+        architecturalChaffPayloads: isProtected ? 8 : 0,
       };
     }
   }
@@ -986,7 +1725,11 @@ export function auditTarget(targetPath: string): AuditReport {
         Math.min(8, sim.triggeredResourceLimits.length * 2) -
         Math.min(3, Math.floor(sim.decoyFunctionsDetectedAsReal / 8)),
     );
-  } else if (sim.triggeredResourceLimits.length > 0 || sim.decoyFunctionsDetectedAsReal > 0) {
+  } else if (sim.decoyFunctionsDetectedAsReal > 0 || sim.architecturalChaffPayloads > 0) {
+    // Real injected content is present but not the full shield: the middle
+    // band. A merely syntactic shape — tripping a resource limit like
+    // `primitive-candidates` with no decoy or chaff anywhere — used to land
+    // here too, publishing PARTIALLY_SHIELDED for completely plain code.
     exposureScore = 38;
   } else {
     exposureScore = Math.min(
@@ -1003,7 +1746,7 @@ export function auditTarget(targetPath: string): AuditReport {
         : "UNPROTECTED";
 
   const agentEstimates = estimateAgentReverseEngineeringCosts(sim, byteSize);
-  const primaryEstimate = agentEstimates[0]!;
+  const primaryEstimate = leadingAgentEstimate(agentEstimates);
   const primaryModule = exposedItems[0]?.name ?? basename(absPath);
 
   const recommendedCommand = `npx bla-agents protect ${targetPath}`;
@@ -1012,19 +1755,31 @@ export function auditTarget(targetPath: string): AuditReport {
       ? `SHIELD ACTIVE: ${basename(absPath)} triggers ${sim.triggeredResourceLimits.length} REA resource limits and forces ~${primaryEstimate.estimatedInputTokens.toLocaleString()} tokens ($${primaryEstimate.estimatedCostUsd.toFixed(2)}) of agent tarpit exhaustion.`
       : `DANGER: Module "${primaryModule}" in ${basename(absPath)} is exposed to REA (${exposureScore}/100 exposure). Estimated Claude Code time: ${primaryEstimate.estimatedWallClockSeconds}s, cost: $${primaryEstimate.estimatedCostUsd.toFixed(2)} to reconstruct. Run "${recommendedCommand}" to inject AI Tarpit & Semantic Shield.`;
 
-  return {
-    targetPath: absPath,
-    detectedFormat: format,
-    sha256,
-    byteSize,
-    timestamp: new Date().toISOString(),
-    exposureScore,
-    protectionStatus,
-    reaSimulation: sim,
-    exposedItems,
-    vulnerableReaVectors: [...vulnerableVectors],
-    agentEstimates,
-    headlineWarning,
-    recommendedCommand,
-  };
+    return {
+      targetPath: absPath,
+      detectedFormat: format,
+      ...(detectedFormats.size > 0
+        ? { detectedFormats: [...detectedFormats].sort() }
+        : {}),
+      sha256,
+      byteSize,
+      timestamp: new Date().toISOString(),
+      exposureScore,
+      protectionStatus,
+      reaSimulation: sim,
+      exposedItems,
+      vulnerableReaVectors: [...vulnerableVectors],
+      agentEstimates,
+      headlineWarning,
+      recommendedCommand,
+      ...(skippedDirectories > 0 || skippedFiles > 0
+        ? {
+            walkSkipped: { directories: skippedDirectories, files: skippedFiles, bytes: skippedBytes },
+          }
+        : {}),
+      ...(unreadableFiles.length > 0 ? { unreadableFiles: [...unreadableFiles].sort() } : {}),
+      coverageContract: buildDefenseCoverageContract({
+        clientProtected: protectionStatus === "BLA_PROTECTED",
+      }),
+    };
 }

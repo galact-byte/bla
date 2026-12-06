@@ -1,16 +1,24 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fchmodSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BLA_IDENTITY } from "../identity.js";
 import {
@@ -39,6 +47,7 @@ export interface PlannedSetupAction {
   readonly selectionSource: ClientSelectionSource;
   readonly status: "planned" | "applied" | "error" | "conflict";
   readonly applied: boolean;
+  readonly mcpEnabled?: boolean;
   readonly error?: string;
 }
 
@@ -90,6 +99,12 @@ export interface InstalledClientRecord {
   readonly skillExistedBefore: boolean;
   readonly skillDirectoryExistedBefore: boolean;
   readonly writtenSkillSha256: string;
+  /**
+   * Supporting skill bundle files (e.g. `references/counter-rea-matrix.md`)
+   * written next to SKILL.md, keyed by POSIX relative path → sha256.
+   * Absent on manifests written before full-bundle installs.
+   */
+  readonly writtenSkillFiles?: Readonly<Record<string, string>>;
   readonly installedAt: string;
 }
 
@@ -117,6 +132,7 @@ export interface UninstallRunOptions {
   readonly clientIds?: readonly (SupportedAgentClientId | string)[];
   readonly clients?: readonly (SupportedAgentClientId | string)[];
   readonly force?: boolean;
+  readonly dryRun?: boolean;
 }
 
 export interface UninstallRunResult {
@@ -139,46 +155,99 @@ function hashMcpEntry(entry: McpServerRegistration): string {
 }
 
 function isBlaOwnedMcpEntry(entry: McpServerRegistration): boolean {
-  const cmd = entry.command.trim();
-  const joinedArgs = entry.args.join(" ");
-  if (
-    cmd === "bla" ||
-    cmd === "bla-agents" ||
-    cmd === "bla-shield" ||
-    cmd.endsWith("/bla") ||
-    cmd.endsWith("\\bla") ||
-    cmd.endsWith("/bla-agents") ||
-    cmd.endsWith("\\bla-agents") ||
-    cmd.endsWith("/bla-shield") ||
-    cmd.endsWith("\\bla-shield")
-  ) {
+  const executable = entry.command.trim().split(/[\\/]/).pop() ?? "";
+  if (["bla", "bla-agents", "bla-shield"].includes(executable.replace(/\.cmd$/i, ""))) {
     return true;
   }
-  if (
-    joinedArgs.includes(BLA_IDENTITY.packageName) ||
-    joinedArgs.includes(BLA_IDENTITY.packageAlias) ||
-    joinedArgs.includes("dist/cli.js") ||
-    joinedArgs.includes("src/cli.ts")
-  ) {
-    return true;
-  }
-  return false;
+  // Only infer ownership from the package npx actually launches. A substring
+  // in another package name, an argument, or a generic dist/cli.js path does
+  // not identify BLA. Custom registrations remain owned through the manifest.
+  if (!/^npx(?:\.cmd)?$/i.test(executable)) return false;
+  let index = 0;
+  while (["-y", "--yes", "--no-install", "--"].includes(entry.args[index] ?? "")) index++;
+  const packageSpec = entry.args[index] ?? "";
+  const isBlaPackage = [BLA_IDENTITY.packageName, BLA_IDENTITY.packageAlias].some(
+    (name) => packageSpec === name ||
+      (packageSpec.startsWith(`${name}@`) && packageSpec.length > name.length + 1 &&
+        !/[\s/\\]/.test(packageSpec.slice(name.length + 1))),
+  );
+  return isBlaPackage && entry.args[index + 1] === "mcp";
 }
 
-function writeFileAtomicSync(targetPath: string, content: string | Buffer): void {
+interface ConfigSnapshot {
+  readonly bytes: Buffer;
+  readonly stat: Stats;
+}
+
+function snapshotConfig(path: string): ConfigSnapshot | null {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return null;
+  if (!entry.isFile()) throw new Error(`Expected a regular config file at '${path}'`);
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !sameConfigStat(entry, stat)) {
+      throw new Error(`Config changed while opening '${path}'`);
+    }
+    const bytes = readFileSync(fd);
+    if (!sameConfigStat(stat, fstatSync(fd))) {
+      throw new Error(`Config changed while reading '${path}'`);
+    }
+    return { bytes, stat };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function sameConfigStat(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode &&
+    a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+function assertConfigUnchanged(path: string, expected: ConfigSnapshot | null): void {
+  const current = snapshotConfig(path);
+  const unchanged = expected === null
+    ? current === null
+    : current !== null && sameConfigStat(current.stat, expected.stat) && current.bytes.equals(expected.bytes);
+  if (!unchanged) {
+    throw new Error(`Config changed since it was read; retry setup or uninstall for '${path}'`);
+  }
+}
+
+function writeFileAtomicSync(
+  targetPath: string,
+  content: string | Buffer,
+  options: {
+    readonly mode?: number;
+    readonly expected?: ConfigSnapshot | null;
+    readonly createOnly?: boolean;
+  } = {},
+): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
-  const tmpPath = `${targetPath}.bla-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const mode = options.mode ??
+    (lstatSync(targetPath, { throwIfNoEntry: false })?.mode ?? (0o666 & ~process.umask()));
+  const tmpPath = `${targetPath}.bla-tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  const fd = openSync(tmpPath, "wx", 0o600);
   try {
-    writeFileSync(tmpPath, content);
-    renameSync(tmpPath, targetPath);
+    try {
+      writeFileSync(fd, content);
+      fchmodSync(fd, mode & 0o777);
+    } finally {
+      closeSync(fd);
+    }
+    if (options.expected !== undefined) assertConfigUnchanged(targetPath, options.expected);
+    if (options.createOnly || options.expected === null) {
+      linkSync(tmpPath, targetPath);
+      unlinkSync(tmpPath);
+    } else {
+      renameSync(tmpPath, targetPath);
+    }
   } catch (err) {
     try {
-      if (existsSync(tmpPath)) {
-        unlinkSync(tmpPath);
-      }
+      unlinkSync(tmpPath);
     } catch {
-      // Ignore cleanup failure
+      // Preserve the primary error.
     }
     throw err;
   }
@@ -229,20 +298,32 @@ function writeInstallManifest(home: string, manifest: BlaInstallManifest): strin
     updatedAt: new Date().toISOString(),
     clients: manifest.clients,
   };
-  writeFileAtomicSync(manifestPath, JSON.stringify(updated, null, 2) + "\n");
+  writeFileAtomicSync(manifestPath, JSON.stringify(updated, null, 2) + "\n", { mode: 0o600 });
   return manifestPath;
 }
 
-export function resolveBundledSkillContent(): string {
+/** One file of the installable skill bundle (SKILL.md + references/appendices). */
+export interface BundledSkillFile {
+  /** POSIX path relative to the skill directory, e.g. `references/counter-rea-matrix.md`. */
+  readonly relativePath: string;
+  readonly content: string;
+  readonly sha256: string;
+}
+
+const SKILL_ENTRY_FILE = "SKILL.md";
+
+function resolveBundledSkillDirectory(): string | null {
   try {
     const thisDir = dirname(fileURLToPath(import.meta.url));
-    const candidate = resolve(thisDir, "../../.agents/skills/blind-llm-agents/SKILL.md");
-    if (existsSync(candidate)) {
-      return readFileSync(candidate, "utf8");
-    }
+    const candidate = resolve(thisDir, "../../.agents/skills/blind-llm-agents");
+    if (existsSync(join(candidate, SKILL_ENTRY_FILE))) return candidate;
   } catch {
-    // Fallback inline skill
+    // fall through to inline fallback
   }
+  return null;
+}
+
+function inlineFallbackSkill(): string {
   return [
     "---",
     "name: blind-llm-agents",
@@ -258,7 +339,75 @@ export function resolveBundledSkillContent(): string {
   ].join("\n");
 }
 
+export function resolveBundledSkillContent(): string {
+  const dir = resolveBundledSkillDirectory();
+  if (dir) return readFileSync(join(dir, SKILL_ENTRY_FILE), "utf8");
+  return inlineFallbackSkill();
+}
+
+function collectSkillFiles(root: string, dir: string, out: string[]): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) collectSkillFiles(root, full, out);
+    else if (entry.isFile()) out.push(relative(root, full).split(sep).join("/"));
+  }
+}
+
+/**
+ * Full installable skill bundle: SKILL.md first, then every supporting file
+ * (references/, format appendices) so relative links in SKILL.md resolve after
+ * `bla setup`. Falls back to the inline SKILL.md when the package tree is absent.
+ */
+export function resolveBundledSkillBundle(): readonly BundledSkillFile[] {
+  const dir = resolveBundledSkillDirectory();
+  if (!dir) {
+    const content = inlineFallbackSkill();
+    return [{ relativePath: SKILL_ENTRY_FILE, content, sha256: sha256Hex(content) }];
+  }
+  const rels: string[] = [];
+  collectSkillFiles(dir, dir, rels);
+  rels.sort((a, b) => (a === SKILL_ENTRY_FILE ? -1 : b === SKILL_ENTRY_FILE ? 1 : a.localeCompare(b)));
+  return rels.map((rel) => {
+    const content = readFileSync(join(dir, ...rel.split("/")), "utf8");
+    return { relativePath: rel, content, sha256: sha256Hex(content) };
+  });
+}
+
 export const generateBlaSkillMarkdown = resolveBundledSkillContent;
+
+function removeOwnedSkillSupportFiles(
+  skillDirectory: string,
+  recorded: Readonly<Record<string, string>> | undefined,
+  bundled: ReadonlyMap<string, string>,
+  force: boolean,
+): void {
+  const rels = new Set<string>([...Object.keys(recorded ?? {}), ...bundled.keys()]);
+  const touchedDirs = new Set<string>();
+  // A manifest key is data, not a path we trust: resolve it and refuse anything
+  // that lands outside the skill directory before it is hashed or unlinked, so a
+  // poisoned `writtenSkillFiles` cannot delete through `../`.
+  const root = resolve(skillDirectory);
+  for (const rel of rels) {
+    const full = resolve(root, ...rel.split("/"));
+    if (full === root || !full.startsWith(`${root}${sep}`)) continue;
+    if (!existsSync(full)) continue;
+    const current = sha256Hex(readFileSync(full));
+    if (force || current === recorded?.[rel] || current === bundled.get(rel)) {
+      unlinkSync(full);
+      touchedDirs.add(dirname(full));
+    }
+  }
+  // Deepest first so nested appendix dirs collapse before their parents.
+  for (const dir of [...touchedDirs].sort((a, b) => b.length - a.length)) {
+    let cur = dir;
+    while (cur.startsWith(skillDirectory) && cur !== skillDirectory) {
+      if (!existsSync(cur) || readdirSync(cur).length > 0) break;
+      rmdirSync(cur);
+      cur = dirname(cur);
+    }
+  }
+}
 
 export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
   const home = options.homeDir ?? homedir();
@@ -270,6 +419,7 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
   if (requestedList && requestedList.length > 0) {
     for (const rawId of requestedList) {
       const norm = normalizeClientId(String(rawId));
+      if (!norm) throw new Error(`Unknown agent client selector: ${String(rawId)}`);
       if (norm && !explicitClients.includes(norm)) {
         explicitClients.push(norm);
       }
@@ -296,7 +446,9 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
   }
 
   const mcpCommand = options.mcpCommand ?? "npx";
-  const mcpArgs = options.mcpArgs ? [...options.mcpArgs] : ["-y", `${BLA_IDENTITY.packageName}@latest`, "mcp"];
+  // Pin the registered version to the BLA that is running setup so agent startup
+  // never fetches a mutable `latest` tag from the registry (supply-chain hardening).
+  const mcpArgs = options.mcpArgs ? [...options.mcpArgs] : ["-y", `${BLA_IDENTITY.packageName}@${BLA_IDENTITY.version}`, "mcp"];
 
   const isDryRunOrPlanOnly = options.dryRun === true || options.yes === false;
   if (isDryRunOrPlanOnly) {
@@ -331,6 +483,12 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
 
   const skillContent = resolveBundledSkillContent();
   const expectedSkillSha256 = sha256Hex(skillContent);
+  const supportSkillFiles = resolveBundledSkillBundle().filter(
+    (f) => f.relativePath !== SKILL_ENTRY_FILE,
+  );
+  const writtenSkillFiles: Record<string, string> = Object.fromEntries(
+    supportSkillFiles.map((f) => [f.relativePath, f.sha256]),
+  );
   const manifest = readInstallManifest(home);
   const updatedManifestClients: Record<string, InstalledClientRecord> = { ...manifest.clients };
   const completedActions: PlannedSetupAction[] = [];
@@ -342,35 +500,37 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
     const adapter = getClientConfigAdapter(client.format);
     const skillPath = join(client.skillDirectory, "SKILL.md");
     const backupPathCandidate = `${client.configPath}.bla-backup`;
-    const configExistedBefore = existsSync(client.configPath);
     const skillDirectoryExistedBefore = existsSync(client.skillDirectory);
     const skillExistedBefore = existsSync(skillPath);
 
-    let existingRawContent: string | null = null;
-    if (configExistedBefore) {
-      try {
-        existingRawContent = readFileSync(client.configPath, "utf8");
-      } catch (err) {
-        anyError = true;
-        completedActions.push({
-          clientId: client.id,
-          displayName: client.displayName,
-          format: client.format,
-          configPath: client.configPath,
-          backupPath: null,
-          skillPath,
-          mcpCommand,
-          mcpArgs,
-          clientDetected: client.detected,
-          selectionSource,
-          status: "error",
-          applied: false,
-          error: `Permission or I/O error reading '${client.configPath}': ${err instanceof Error ? err.message : String(err)}`,
-        });
-        continue;
-      }
-
+    let configSnapshot: ConfigSnapshot | null;
+    try {
+      configSnapshot = snapshotConfig(client.configPath);
+    } catch (err) {
+      anyError = true;
+      completedActions.push({
+        clientId: client.id,
+        displayName: client.displayName,
+        format: client.format,
+        configPath: client.configPath,
+        backupPath: null,
+        skillPath,
+        mcpCommand,
+        mcpArgs,
+        clientDetected: client.detected,
+        selectionSource,
+        status: "error",
+        applied: false,
+        error: `Permission or I/O error reading '${client.configPath}': ${err instanceof Error ? err.message : String(err)}`,
+      });
+      continue;
+    }
+    const configExistedBefore = configSnapshot !== null;
+    const existingRawContent = configSnapshot?.bytes.toString("utf8") ?? null;
+    let mcpEnabled = true;
+    if (existingRawContent !== null) {
       const readRes = adapter.readServer(existingRawContent, BLA_IDENTITY.mcpServerName);
+      mcpEnabled = readRes.disabled !== true;
       if (readRes.status === "malformed") {
         anyError = true;
         completedActions.push({
@@ -392,8 +552,8 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
       }
 
       if (readRes.status === "invalid_entry" && !options.force) {
-        const prevManifestRecord = updatedManifestClients[client.id];
-        if (!prevManifestRecord) {
+        // A previous installation does not prove ownership of a replaced entry.
+        if (!readRes.entry) {
           anyError = true;
           completedActions.push({
             clientId: client.id,
@@ -408,6 +568,7 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
             selectionSource,
             status: "error",
             applied: false,
+            ...(!mcpEnabled ? { mcpEnabled } : {}),
             error:
               readRes.error ??
               `Invalid existing '${BLA_IDENTITY.mcpServerName}' MCP entry in '${client.configPath}'`,
@@ -416,7 +577,7 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
         }
       }
 
-      if (readRes.status === "valid" && readRes.entry && !options.force) {
+      if (readRes.entry && !options.force) {
         const prevManifestRecord = updatedManifestClients[client.id];
         const entryHash = hashMcpEntry(readRes.entry);
         const ownedByManifest = prevManifestRecord?.writtenEntryHash === entryHash;
@@ -532,20 +693,48 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
     // Non-clobbering backup: ONLY create `${configPath}.bla-backup` if it does not already exist!
     let recordedBackupPath: string | null = null;
     let recordedBackupSha256: string | null = null;
+    let writtenConfig: ConfigSnapshot | null = null;
     try {
-      if (configExistedBefore && existingRawContent !== null) {
-        recordedBackupPath = backupPathCandidate;
-        if (!existsSync(backupPathCandidate)) {
-          writeFileAtomicSync(backupPathCandidate, existingRawContent);
-          recordedBackupSha256 = sha256Hex(existingRawContent);
-        } else {
-          recordedBackupSha256 = sha256Hex(readFileSync(backupPathCandidate));
+      if (configSnapshot !== null) {
+        assertConfigUnchanged(client.configPath, configSnapshot);
+        try {
+          writeFileAtomicSync(backupPathCandidate, configSnapshot.bytes, { mode: 0o600, createOnly: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
         }
+        const backup = snapshotConfig(backupPathCandidate);
+        if (!backup) throw new Error(`Backup disappeared at '${backupPathCandidate}'`);
+        recordedBackupPath = backupPathCandidate;
+        recordedBackupSha256 = sha256Hex(backup.bytes);
       }
 
-      writeFileAtomicSync(client.configPath, nextConfigContent);
+      const configMode = configSnapshot?.stat.mode ?? 0o600;
+      writeFileAtomicSync(client.configPath, nextConfigContent, { expected: configSnapshot, mode: configMode });
+      mcpEnabled = adapter.readServer(nextConfigContent, BLA_IDENTITY.mcpServerName).disabled !== true;
+      writtenConfig = snapshotConfig(client.configPath);
       writeFileAtomicSync(skillPath, skillContent);
+      for (const file of supportSkillFiles) {
+        writeFileAtomicSync(join(client.skillDirectory, ...file.relativePath.split("/")), file.content);
+      }
     } catch (err) {
+      // Roll the config back when the skill write failed after a successful
+      // config write — never leave a half-installed registration (config
+      // pointing at BLA with no skill file).
+      if (writtenConfig?.bytes.equals(Buffer.from(nextConfigContent))) {
+        try {
+          if (configSnapshot !== null) {
+            writeFileAtomicSync(client.configPath, configSnapshot.bytes, {
+              expected: writtenConfig,
+              mode: configSnapshot.stat.mode,
+            });
+          } else {
+            assertConfigUnchanged(client.configPath, writtenConfig);
+            unlinkSync(client.configPath);
+          }
+        } catch {
+          // Best effort: the original failure is still reported below.
+        }
+      }
       anyError = true;
       completedActions.push({
         clientId: client.id,
@@ -583,6 +772,7 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
         ? prevRecord.skillDirectoryExistedBefore
         : skillDirectoryExistedBefore,
       writtenSkillSha256: expectedSkillSha256,
+      writtenSkillFiles,
       installedAt: new Date().toISOString(),
     };
 
@@ -600,6 +790,7 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
       selectionSource,
       status: "applied",
       applied: true,
+      mcpEnabled,
     });
   }
 
@@ -624,6 +815,8 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
   }
 
   const appliedCount = completedActions.filter((a) => a.applied).length;
+  const disabledCount = completedActions.filter((a) => a.applied && a.mcpEnabled === false).length;
+  const activeCount = appliedCount - disabledCount;
   return {
     status: overallStatus,
     actions: completedActions,
@@ -634,7 +827,9 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
     manifestPath,
     message:
       overallStatus === "applied"
-        ? `Configured BLA MCP server and skill for ${appliedCount} agent client(s). Restart your agent to load BLA tools, then run bla_harden . (or: Harden my software against REA).`
+        ? `Configured BLA MCP server and skill for ${activeCount} agent client(s).` +
+          (disabledCount > 0 ? ` Preserved ${disabledCount} disabled MCP registration(s).` : "") +
+          (activeCount > 0 ? " Restart your agent to load BLA tools, then run bla_harden ." : "")
         : `Completed setup with status '${overallStatus}' (${appliedCount}/${completedActions.length} applied).`,
   };
 }
@@ -649,6 +844,7 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
     const normalizedSet = new Set<SupportedAgentClientId>();
     for (const rawId of requestedList) {
       const norm = normalizeClientId(String(rawId));
+      if (!norm) throw new Error(`Unknown agent client selector: ${String(rawId)}`);
       if (norm) normalizedSet.add(norm);
     }
     targetClients = allClients.filter((c) => normalizedSet.has(c.id));
@@ -657,6 +853,11 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
   const manifest = readInstallManifest(home);
   const remainingManifestClients: Record<string, InstalledClientRecord> = { ...manifest.clients };
   const bundledSkillHash = sha256Hex(resolveBundledSkillContent());
+  const bundledSupportHashes = new Map(
+    resolveBundledSkillBundle()
+      .filter((f) => f.relativePath !== SKILL_ENTRY_FILE)
+      .map((f) => [f.relativePath, f.sha256] as const),
+  );
 
   const removedClients: string[] = [];
   const results: ClientUninstallResult[] = [];
@@ -673,52 +874,37 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
     let errorMsg: string | undefined;
 
     // 1. Check and remove MCP registration if owned by BLA
-    if (existsSync(client.configPath)) {
-      let rawConfig: string | null = null;
-      try {
-        rawConfig = readFileSync(client.configPath, "utf8");
-      } catch (err) {
-        errorMsg = `Failed to read '${client.configPath}': ${err instanceof Error ? err.message : String(err)}`;
-      }
-
-      if (rawConfig !== null) {
-        const readRes = adapter.readServer(rawConfig, BLA_IDENTITY.mcpServerName);
-        if (readRes.status === "malformed") {
-          conflictReason =
-            readRes.error ?? `Malformed configuration at '${client.configPath}'; refusing to modify`;
-        } else if (readRes.status === "invalid_entry") {
-          if (manifestRecord || options.force) {
-            try {
-              const rem = adapter.removeServer(rawConfig, BLA_IDENTITY.mcpServerName);
-              if (rem.removed) {
-                writeFileAtomicSync(client.configPath, rem.content);
-                mcpRemoved = true;
-              }
-            } catch (err) {
-              errorMsg = err instanceof Error ? err.message : String(err);
+    let configSnapshot: ConfigSnapshot | null = null;
+    try {
+      configSnapshot = snapshotConfig(client.configPath);
+    } catch (err) {
+      errorMsg = `Failed to read '${client.configPath}': ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (configSnapshot !== null) {
+      const rawConfig = configSnapshot.bytes.toString("utf8");
+      const readRes = adapter.readServer(rawConfig, BLA_IDENTITY.mcpServerName);
+      if (readRes.status === "malformed") {
+        conflictReason = readRes.error ?? `Malformed configuration at '${client.configPath}'; refusing to modify`;
+      } else if (readRes.status === "invalid_entry" && !readRes.entry && !options.force) {
+        conflictReason = readRes.error ??
+          `Invalid non-BLA entry '${BLA_IDENTITY.mcpServerName}' in '${client.configPath}'; refusing to remove`;
+      } else if (readRes.entry && !options.force &&
+        manifestRecord?.writtenEntryHash !== hashMcpEntry(readRes.entry) && !isBlaOwnedMcpEntry(readRes.entry)) {
+        conflictReason = `MCP entry '${BLA_IDENTITY.mcpServerName}' in '${client.configPath}' was not installed by BLA; preserving custom entry`;
+      } else if (readRes.status === "valid" || readRes.status === "invalid_entry") {
+        try {
+          const rem = adapter.removeServer(rawConfig, BLA_IDENTITY.mcpServerName);
+          if (rem.removed) {
+            if (!options.dryRun) {
+              writeFileAtomicSync(client.configPath, rem.content, {
+                expected: configSnapshot,
+                mode: configSnapshot.stat.mode,
+              });
             }
-          } else {
-            conflictReason =
-              readRes.error ??
-              `Invalid non-BLA entry '${BLA_IDENTITY.mcpServerName}' in '${client.configPath}'; refusing to remove`;
+            mcpRemoved = true;
           }
-        } else if (readRes.status === "valid" && readRes.entry) {
-          const entryHash = hashMcpEntry(readRes.entry);
-          const ownedByManifest = manifestRecord?.writtenEntryHash === entryHash;
-          const ownedBySignature = isBlaOwnedMcpEntry(readRes.entry);
-          if (!ownedByManifest && !ownedBySignature && !options.force) {
-            conflictReason = `MCP entry '${BLA_IDENTITY.mcpServerName}' in '${client.configPath}' was not installed by BLA; preserving custom entry`;
-          } else {
-            try {
-              const rem = adapter.removeServer(rawConfig, BLA_IDENTITY.mcpServerName);
-              if (rem.removed) {
-                writeFileAtomicSync(client.configPath, rem.content);
-                mcpRemoved = true;
-              }
-            } catch (err) {
-              errorMsg = err instanceof Error ? err.message : String(err);
-            }
-          }
+        } catch (err) {
+          errorMsg = err instanceof Error ? err.message : String(err);
         }
       }
     }
@@ -729,13 +915,15 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
       delete remainingManifestClients[client.id];
     }
 
-    // Check if another still-installed client in manifest (or another client not targeted in this uninstall) shares `skillPath`
-    const targetIdsSet = new Set(targetClients.map((c) => c.id));
-    const sharedByOtherRemainingManifestClient = Object.values(remainingManifestClients).some(
-      (rec) => rec.clientId !== client.id && rec.skillPath === skillPath && !targetIdsSet.has(rec.clientId),
+    // A skill may be shared by several clients. Delete it only after every
+    // manifest owner has been successfully unregistered, including clients
+    // selected for this same run whose removal has not yet succeeded.
+    // A failed removal also leaves the current client's manifest record intact.
+    const stillOwnedByManifestClient = Object.values(remainingManifestClients).some(
+      (rec) => rec.skillPath === skillPath,
     );
 
-    if (!sharedByOtherRemainingManifestClient && existsSync(skillPath)) {
+    if (!stillOwnedByManifestClient && existsSync(skillPath)) {
       try {
         const currentSkillSha = sha256Hex(readFileSync(skillPath));
         const ownedByThisManifest =
@@ -747,15 +935,25 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
           manifestRecord === undefined && mcpRemoved && currentSkillSha === bundledSkillHash;
 
         if (ownedByThisManifest || ownedByAnyManifest || ownedByFallbackUnmodified || options.force) {
-          unlinkSync(skillPath);
-          skillRemoved = true;
-          // Only remove `client.skillDirectory` if it is now completely empty!
-          if (existsSync(client.skillDirectory)) {
-            const remainingFiles = readdirSync(client.skillDirectory);
-            if (remainingFiles.length === 0) {
-              rmdirSync(client.skillDirectory);
+          if (!options.dryRun) {
+            unlinkSync(skillPath);
+            // Remove supporting bundle files BLA wrote (unmodified only), then
+            // prune their now-empty subdirectories.
+            removeOwnedSkillSupportFiles(
+              client.skillDirectory,
+              manifestRecord?.writtenSkillFiles,
+              bundledSupportHashes,
+              options.force === true,
+            );
+            // Only remove `client.skillDirectory` if it is now completely empty!
+            if (existsSync(client.skillDirectory)) {
+              const remainingFiles = readdirSync(client.skillDirectory);
+              if (remainingFiles.length === 0) {
+                rmdirSync(client.skillDirectory);
+              }
             }
           }
+          skillRemoved = true;
         } else if (manifestRecord !== undefined || mcpRemoved) {
           conflictReason =
             conflictReason ??
@@ -803,7 +1001,10 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
 
   // Persist updated manifest if it existed or has remaining records
   const manifestPath = getInstallManifestPath(home);
-  if (existsSync(manifestPath) || Object.keys(remainingManifestClients).length > 0) {
+  if (
+    !options.dryRun &&
+    (existsSync(manifestPath) || Object.keys(remainingManifestClients).length > 0)
+  ) {
     writeInstallManifest(home, {
       version: 1,
       updatedAt: new Date().toISOString(),

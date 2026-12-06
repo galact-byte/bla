@@ -1,11 +1,13 @@
 import { BLA_IDENTITY } from "../identity.js";
+import { sanitizeTerminalText } from "../core/terminal-text.js";
+import { leadingAgentEstimate } from "../core/token-estimator.js";
 import type {
   AuditReport,
   BenchmarkReport,
   ProtectionResult,
   VerificationReport,
 } from "../core/types.js";
-import type { DoctorDiagnosticReport } from "../setup/doctor.js";
+import type { DoctorDiagnosticReport, EngineHealthStatus } from "../setup/doctor.js";
 import type { SetupRunResult } from "../setup/setup.js";
 import type { OneClickDefenseReport } from "../engine/defender.js";
 
@@ -21,6 +23,13 @@ const ANSI = {
   cyan: "\x1b[36m",
   white: "\x1b[37m",
 };
+
+/**
+ * Re-exported so existing consumers (and tests) keep importing it from the
+ * reporter; the implementation lives in `src/core/terminal-text.ts` because
+ * engine-level formatters need it too.
+ */
+export { sanitizeTerminalText };
 
 export function formatBanner(): string {
   return [
@@ -39,11 +48,11 @@ export function formatAuditReport(report: AuditReport): string {
         ? ANSI.yellow
         : ANSI.red;
 
-  const est = report.agentEstimates[0]!;
+  const est = leadingAgentEstimate(report.agentEstimates);
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}Target Artifact:${ANSI.reset}    ${report.targetPath}`,
+    `${ANSI.bold}Target Artifact:${ANSI.reset}    ${sanitizeTerminalText(report.targetPath)}`,
     `${ANSI.bold}Detected Format:${ANSI.reset}    ${ANSI.cyan}${report.detectedFormat}${ANSI.reset} (${report.byteSize.toLocaleString()} bytes, sha256: ${report.sha256.slice(0, 16)}...)`,
     `${ANSI.bold}Protection Status:${ANSI.reset}  ${statusColor}${ANSI.bold}${report.protectionStatus}${ANSI.reset} (REA Exposure Score: ${statusColor}${report.exposureScore}/100${ANSI.reset})`,
     `${ANSI.bold}REA Examination:${ANSI.reset}    ${report.reaSimulation.examinationStatus === "limited" ? `${ANSI.green}LIMITED (Semantic Budgets Exhausted)${ANSI.reset}` : `${ANSI.red}COMPLETE (100% Exposed to Static Pass)${ANSI.reset}`}`,
@@ -52,6 +61,11 @@ export function formatAuditReport(report: AuditReport): string {
   if (report.reaSimulation.triggeredResourceLimits.length > 0) {
     lines.push(
       `${ANSI.bold}Triggered Limits:${ANSI.reset}   ${ANSI.green}${report.reaSimulation.triggeredResourceLimits.join(", ")}${ANSI.reset}`,
+    );
+  }
+  if (report.walkSkipped && (report.walkSkipped.files > 0 || report.walkSkipped.directories > 0)) {
+    lines.push(
+      `${ANSI.bold}Walk Skipped:${ANSI.reset}      ${ANSI.yellow}${report.walkSkipped.files} file(s) over size cap + ${report.walkSkipped.directories} directory subtree(s) over depth/entry cap (results are partial)${ANSI.reset}`,
     );
   }
 
@@ -76,13 +90,13 @@ export function formatAuditReport(report: AuditReport): string {
   lines.push("");
   if (report.protectionStatus !== "BLA_PROTECTED") {
     lines.push(
-      `${ANSI.bold}${ANSI.red}⚠️  ${report.headlineWarning}${ANSI.reset}`,
+      `${ANSI.bold}${ANSI.red}⚠️  ${sanitizeTerminalText(report.headlineWarning)}${ANSI.reset}`,
     );
     lines.push(
-      `   ${ANSI.bold}Fix now:${ANSI.reset} ${ANSI.cyan}${report.recommendedCommand}${ANSI.reset}`,
+      `   ${ANSI.bold}Fix now:${ANSI.reset} ${ANSI.cyan}${sanitizeTerminalText(report.recommendedCommand)}${ANSI.reset}`,
     );
   } else {
-    lines.push(`${ANSI.bold}${ANSI.green}✅ ${report.headlineWarning}${ANSI.reset}`);
+    lines.push(`${ANSI.bold}${ANSI.green}✅ ${sanitizeTerminalText(report.headlineWarning)}${ANSI.reset}`);
   }
 
   if (est && report.exposedItems.length > 0) {
@@ -92,7 +106,7 @@ export function formatAuditReport(report: AuditReport): string {
     );
     for (const item of report.exposedItems.slice(0, 6)) {
       const badge = item.riskLevel === "critical" ? `${ANSI.red}[CRITICAL]${ANSI.reset}` : `${ANSI.green}[SHIELDED]${ANSI.reset}`;
-      lines.push(`  ${badge} ${ANSI.bold}${item.name}${ANSI.reset} (${item.kind}) — ${item.reason}`);
+      lines.push(`  ${badge} ${ANSI.bold}${sanitizeTerminalText(item.name)}${ANSI.reset} (${item.kind}) — ${sanitizeTerminalText(item.reason)}`);
     }
   }
 
@@ -100,8 +114,8 @@ export function formatAuditReport(report: AuditReport): string {
 }
 
 export function formatProtectionResult(res: ProtectionResult): string {
-  const bEst = res.beforeAudit.agentEstimates[0]!;
-  const aEst = res.afterAudit.agentEstimates[0]!;
+  const bEst = leadingAgentEstimate(res.beforeAudit.agentEstimates);
+  const aEst = leadingAgentEstimate(res.afterAudit.agentEstimates);
   const tokenMult = (aEst.estimatedInputTokens / Math.max(1, bEst.estimatedInputTokens)).toFixed(1);
   const costMult = (aEst.estimatedCostUsd / Math.max(0.01, bEst.estimatedCostUsd)).toFixed(1);
 
@@ -110,9 +124,9 @@ export function formatProtectionResult(res: ProtectionResult): string {
     "",
     `${ANSI.bold}${ANSI.green}🛡️  BLA Adversarial Shield Successfully Injected!${ANSI.reset} (${res.elapsedMs} ms)`,
     "",
-    `  ${ANSI.bold}Input Target:${ANSI.reset}      ${res.inputPath}`,
-    `  ${ANSI.bold}Protected Output:${ANSI.reset}  ${ANSI.cyan}${res.outputPath}${ANSI.reset}`,
-    `  ${ANSI.bold}Format / Preset:${ANSI.reset}   ${res.detectedFormat} / ${ANSI.magenta}${res.intensity}${ANSI.reset} (seed: ${res.seed})`,
+    `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(res.inputPath)}`,
+    `  ${ANSI.bold}Protected Output:${ANSI.reset}  ${ANSI.cyan}${sanitizeTerminalText(res.outputPath)}${ANSI.reset}`,
+    `  ${ANSI.bold}Format / Preset:${ANSI.reset}   ${sanitizeTerminalText(res.detectedFormat)} / ${ANSI.magenta}${res.intensity}${ANSI.reset} (seed: ${sanitizeTerminalText(res.seed)})`,
     "",
     `${ANSI.bold}${ANSI.yellow}── Counter-REA Defense Metrics ─────────────────────────────────────────────────${ANSI.reset}`,
     `  • Decoy Tarpit Functions Injected:    ${ANSI.bold}${res.metrics.decoyFunctionsInjected}${ANSI.reset} (${res.metrics.fakeCrossReferencesCreated} fake cross-references)`,
@@ -120,6 +134,15 @@ export function formatProtectionResult(res: ProtectionResult): string {
     `  • Alias Selection States:             ${ANSI.bold}${res.metrics.aliasSelectionStatesCreated.toLocaleString()}${ANSI.reset} (> REA's 512 state limit)`,
     `  • IPC Ambiguity Sites / Decoy Routes: ${ANSI.bold}${res.metrics.ipcAmbiguitySitesInjected}${ANSI.reset} IPC sites / ${ANSI.bold}${res.metrics.decoyRoutesInjected}${ANSI.reset} decoy routes`,
     `  • Enclave Chaff Manifests Embedded:   ${ANSI.bold}${res.metrics.chaffPayloadsEmbedded}${ANSI.reset}`,
+    ...(res.metrics.inlineScriptsFailed > 0
+      ? [`  ${ANSI.red}⚠ ${res.metrics.inlineScriptsFailed} inline <script> body(ies) shipped UNPROTECTED (AST shield failed on them)${ANSI.reset}`]
+      : []),
+    ...(res.protectionSkipped
+      ? [`  ${ANSI.red}⚠ Protection skipped: ${sanitizeTerminalText(res.protectionSkipped)}${ANSI.reset}`]
+      : []),
+    ...(res.weaveSkipReason
+      ? [`  ${ANSI.yellow}⚠ Weave skipped: ${sanitizeTerminalText(res.weaveSkipReason)}${ANSI.reset}`]
+      : []),
     "",
     `${ANSI.bold}${ANSI.cyan}── Before vs. After BLA Impact (Claude Opus 4 / REA Loop) ──────────────────────${ANSI.reset}`,
     `  • REA Exposure Score:       ${ANSI.red}${res.beforeAudit.exposureScore}/100 (${res.beforeAudit.protectionStatus})${ANSI.reset}  -->  ${ANSI.green}${ANSI.bold}${res.afterAudit.exposureScore}/100 (${res.afterAudit.protectionStatus})${ANSI.reset}`,
@@ -135,17 +158,35 @@ export function formatVerificationReport(report: VerificationReport): string {
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}Verification Target:${ANSI.reset} ${report.targetPath}`,
+    `${ANSI.bold}Verification Target:${ANSI.reset} ${sanitizeTerminalText(report.targetPath)}`,
     `${ANSI.bold}Defense Score:${ANSI.reset}       ${report.overallPassed ? ANSI.green : ANSI.yellow}${ANSI.bold}${report.defenseScore}/100${ANSI.reset} (${report.overallPassed ? "ALL COUNTER-REA GATES PASSED" : "PARTIAL PASS"})`,
     `${ANSI.bold}Amplification:${ANSI.reset}       ${ANSI.cyan}${report.tokenAmplificationFactor}x tokens${ANSI.reset} | ${ANSI.cyan}${report.costAmplificationFactor}x API cost${ANSI.reset} | ${ANSI.cyan}${report.obligationGraphExpansionFactor}x call-graph expansion${ANSI.reset}`,
-    "",
-    `${ANSI.bold}Counter-REA Invariant Checks:${ANSI.reset}`,
+    `${ANSI.dim}${report.defenseScoreDisclaimer ?? "Score scope: Counter-REA gates + exposure drop — not a preimage-hardness claim (see issue #40)."}${ANSI.reset}`,
+    `${ANSI.bold}Runtime equivalence:${ANSI.reset} NOT VERIFIED (no original-versus-protected execution test was run)`,
+    `${ANSI.dim}The overall pass/fail verdict covers Counter-REA structural checks only.${ANSI.reset}`,
   ];
+
+  if (
+    report.defenseScoreRaw !== undefined &&
+    report.defenseScoreRaw !== report.defenseScore
+  ) {
+    lines.push(
+      `${ANSI.yellow}Honesty cap:${ANSI.reset}         raw ${report.defenseScoreRaw}/100 → reported ${report.defenseScore}/100 (known gaps; score ≠ preimage hardness)`,
+    );
+  }
+  if (report.defenseScoreGaps && report.defenseScoreGaps.length > 0) {
+    lines.push(`${ANSI.bold}Known gaps (score honesty):${ANSI.reset}`);
+    for (const gap of report.defenseScoreGaps) {
+      lines.push(`  • ${ANSI.yellow}${gap.id}${ANSI.reset} (cap ≤${gap.scoreCap}): ${sanitizeTerminalText(gap.summary)}`);
+    }
+  }
+
+  lines.push("", `${ANSI.bold}Counter-REA Invariant Checks:${ANSI.reset}`);
 
   for (const check of report.checks) {
     const icon = check.passed ? `${ANSI.green}✓ PASS${ANSI.reset}` : `${ANSI.red}✗ FAIL${ANSI.reset}`;
     lines.push(`  [${icon}] ${ANSI.bold}${check.name}${ANSI.reset} (${ANSI.dim}${check.targetReaComponent}${ANSI.reset})`);
-    lines.push(`         ${check.details}`);
+    lines.push(`         ${sanitizeTerminalText(check.details)}`);
   }
 
   return lines.join("\n");
@@ -157,7 +198,7 @@ export function formatBenchmarkReport(bench: BenchmarkReport): string {
     "",
     `${ANSI.bold}${ANSI.magenta}⚡ BLA vs. REA — ${bench.cases.length}-Target Counter-Showcase Benchmark Suite${ANSI.reset}`,
     "",
-    `${ANSI.bold}Showcase Target                          | Before BLA (REA Alone)        | After BLA Shield (Poison + Tarpit)       | Token Mult | Runtime Check${ANSI.reset}`,
+    `${ANSI.bold}Showcase Target                          | Before BLA (REA Alone)        | After BLA Shield (Poison + Tarpit)       | Token Mult | Fixture Check${ANSI.reset}`,
     `─────────────────────────────────────────┼───────────────────────────────┼──────────────────────────────────────────┼────────────┼──────────────`,
   ];
 
@@ -165,62 +206,127 @@ export function formatBenchmarkReport(bench: BenchmarkReport): string {
     const beforeCol = `${String(c.before.exposureScore).padStart(2)}/100 | ${c.before.estimatedTokens.toLocaleString().padStart(6)} tok | $${c.before.estimatedCostUsd.toFixed(2).padStart(5)}`;
     const afterCol = `${ANSI.green}${String(c.after.exposureScore).padStart(2)}/100 | ${c.after.estimatedTokens.toLocaleString().padStart(7)} tok | $${c.after.estimatedCostUsd.toFixed(2).padStart(6)} | LIMITED${ANSI.reset}`;
     const multCol = `${ANSI.yellow}${ANSI.bold}${String(c.tokenMultiplier + "x").padStart(8)}${ANSI.reset}`;
-    const fnCol = c.functionalCheckPassed ? `${ANSI.green}✓ 100% EXACT${ANSI.reset}` : `${ANSI.red}✗ FAILED${ANSI.reset}`;
+    const fnCol = c.functionalCheckPassed ? `${ANSI.green}✓ PASS${ANSI.reset}` : `${ANSI.red}✗ FAILED${ANSI.reset}`;
     lines.push(
       `${c.title.padEnd(40)} | ${beforeCol.padEnd(29)} | ${afterCol} | ${multCol}   | ${fnCol}`,
     );
   }
 
+  const failed = bench.cases.filter((entry) => entry.functionalCheckPassed === false).length;
+  const fixtureSummary = failed
+    ? `${ANSI.red}${failed} of ${bench.cases.length} fixture checks failed${ANSI.reset}`
+    : `${ANSI.green}All ${bench.cases.length} fixture-specific execution, query, or structural checks passed${ANSI.reset}`;
   lines.push(
     `─────────────────────────────────────────┴───────────────────────────────┴──────────────────────────────────────────┴────────────┴──────────────`,
-    `${ANSI.bold}Aggregate Token Amplification:${ANSI.reset} ${ANSI.yellow}${ANSI.bold}${bench.aggregateTokenMultiplier}x${ANSI.reset}   |   ${ANSI.bold}Aggregate Cost Multiplier:${ANSI.reset} ${ANSI.yellow}${ANSI.bold}${bench.aggregateCostMultiplier}x${ANSI.reset}   |   ${ANSI.green}${ANSI.bold}All ${bench.cases.length} Targets: 100% Runtime-Equivalent & REA-Resistant${ANSI.reset}`,
+    `${ANSI.bold}Aggregate Token Amplification:${ANSI.reset} ${ANSI.yellow}${ANSI.bold}${bench.aggregateTokenMultiplier}x${ANSI.reset}   |   ${ANSI.bold}Aggregate Cost Multiplier:${ANSI.reset} ${ANSI.yellow}${ANSI.bold}${bench.aggregateCostMultiplier}x${ANSI.reset}   |   ${fixtureSummary}`,
   );
 
   return lines.join("\n");
+}
+
+function formatReadiness(status: DoctorDiagnosticReport["status"]): string {
+  if (status === "pass") return `${ANSI.green}HEALTHY${ANSI.reset}`;
+  if (status === "warn") return `${ANSI.yellow}HEALTHY WITH WARNINGS${ANSI.reset}`;
+  return `${ANSI.red}UNHEALTHY${ANSI.reset}`;
+}
+
+function formatEngineStatus(status: EngineHealthStatus): string {
+  if (status === "ready") return `${ANSI.green}${status}${ANSI.reset}`;
+  if (status === "degraded") return `${ANSI.yellow}${status}${ANSI.reset}`;
+  return `${ANSI.red}${status}${ANSI.reset}`;
 }
 
 export function formatDoctorReport(doc: DoctorDiagnosticReport): string {
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}BLA Doctor Readiness:${ANSI.reset} ${ANSI.green}HEALTHY${ANSI.reset} (v${doc.blaVersion} on Node ${doc.nodeVersion}, ${doc.platform})`,
+    `${ANSI.bold}BLA Doctor Readiness:${ANSI.reset} ${formatReadiness(doc.status)} (v${doc.blaVersion} on Node ${doc.nodeVersion}, ${doc.platform})`,
     "",
     `${ANSI.bold}Protection Subsystems:${ANSI.reset}`,
-    `  • JavaScript/TypeScript AST & Semantic Budget Breaker: ${ANSI.green}${doc.engines.javascriptAstShield}${ANSI.reset}`,
-    `  • Electron .asar Unpacker & Integrity Repacker:        ${ANSI.green}${doc.engines.electronAsarPacker}${ANSI.reset}`,
-    `  • WebAssembly (.wasm) Custom & Name Section Shield:    ${ANSI.green}${doc.engines.wasmBinaryShield}${ANSI.reset}`,
-    `  • Python (.py / CPython .pyc) Marshal Tarpit Shield:   ${ANSI.green}${doc.engines.pythonPycMarshalShield}${ANSI.reset}`,
-    `  • Native Binary (ELF / Mach-O / PE) Section Shield:    ${ANSI.green}${doc.engines.nativeElfMachoPeShield}${ANSI.reset}`,
-    `  • Archive (ZIP / Android APK) Enclave Shield:          ${ANSI.green}${doc.engines.zipApkArchiveShield}${ANSI.reset}`,
+    `  • JavaScript/TypeScript AST & Semantic Budget Breaker: ${formatEngineStatus(doc.engines.javascriptAstShield)}`,
+    `  • Electron .asar Unpacker & Integrity Repacker:        ${formatEngineStatus(doc.engines.electronAsarPacker)}`,
+    `  • WebAssembly (.wasm) Custom & Name Section Shield:    ${formatEngineStatus(doc.engines.wasmBinaryShield)}`,
+    `  • Python (.py / CPython .pyc) Marshal Tarpit Shield:   ${formatEngineStatus(doc.engines.pythonPycMarshalShield)}`,
+    `  • Native Binary (ELF / Mach-O / PE) Section Shield:    ${formatEngineStatus(doc.engines.nativeElfMachoPeShield)}`,
+    `  • Android DEX / R8 Exhaustion & Layout Shield:         ${formatEngineStatus(doc.engines.androidDexR8Shield)}`,
+    `  • Archive (ZIP / Android APK) Enclave Shield:          ${formatEngineStatus(doc.engines.zipApkArchiveShield)}`,
+    `  • AI Model (Safetensors / GGUF) Nesting Breaker:       ${formatEngineStatus(doc.engines.aiModelShield)}`,
+    `  • Erlang BEAM Chunk & Atom Exhaustion Shield:          ${formatEngineStatus(doc.engines.erlangBeamShield)}`,
+    `  • EVM Bytecode Interface-Budget Shield:                ${formatEngineStatus(doc.engines.evmBytecodeShield)}`,
+    `  • SQLite Honey-Table & Trap-Column Runtime:            ${formatEngineStatus(doc.engines.sqliteRuntime)}`,
     "",
     `${ANSI.bold}Detected Coding Agent Integrations:${ANSI.reset}`,
   ];
 
   for (const c of doc.agentClients) {
     const det = c.detected ? `${ANSI.green}detected${ANSI.reset}` : `${ANSI.dim}not found${ANSI.reset}`;
-    const mcp = c.mcpRegistered ? `${ANSI.green}MCP registered${ANSI.reset}` : `${ANSI.yellow}MCP not registered${ANSI.reset}`;
+    const mcp = c.mcpRegistered
+      ? c.versionSkew
+        ? `${ANSI.yellow}MCP registered (pinned ${c.pinnedVersion ?? "?"})${ANSI.reset}`
+        : `${ANSI.green}MCP registered${ANSI.reset}`
+      : `${ANSI.yellow}MCP not registered${ANSI.reset}`;
     const skill = c.skillInstalled ? `${ANSI.green}Skill installed${ANSI.reset}` : `${ANSI.dim}Skill not installed${ANSI.reset}`;
     lines.push(`  • ${c.displayName.padEnd(22)} (${c.id.padEnd(15)}) : ${det} | ${mcp} | ${skill}`);
+  }
+
+  if (doc.projectRegistrations !== undefined && doc.projectRegistrations.length > 0) {
+    lines.push("", `${ANSI.bold}Registered In This Project:${ANSI.reset}`);
+    for (const r of doc.projectRegistrations) {
+      const state =
+        r.status === "pass"
+          ? `${ANSI.green}MCP registered${ANSI.reset}`
+          : r.status === "warn"
+            ? r.versionSkew
+              ? `${ANSI.yellow}MCP registered (pinned ${r.pinnedVersion ?? "?"})${ANSI.reset}`
+              : `${ANSI.yellow}not checked (file could not be parsed)${ANSI.reset}`
+            : `${ANSI.red}entry is broken${ANSI.reset}`;
+      lines.push(
+        `  • ${sanitizeTerminalText(r.relativePath).padEnd(22)} (${r.client.padEnd(15)}) : ${state}`,
+      );
+    }
+  }
+
+  if (doc.localMcpHandshake !== undefined) {
+    const passed = doc.localMcpHandshake === "verified";
+    lines.push("", `${ANSI.bold}Local BLA MCP self-test:${ANSI.reset} ${passed ? "VERIFIED" : "FAILED"}`);
+  }
+
+  if (doc.issues.length > 0) {
+    lines.push("", `${ANSI.bold}Issues (${doc.issues.length}):${ANSI.reset}`);
+    for (const issue of doc.issues) {
+      lines.push(`  • ${ANSI.red}${sanitizeTerminalText(issue)}${ANSI.reset}`);
+    }
+  }
+
+  if (doc.nextSteps !== undefined && doc.nextSteps.length > 0) {
+    lines.push("", `${ANSI.bold}Next:${ANSI.reset}`);
+    doc.nextSteps.forEach((step, index) => {
+      lines.push(`  ${index + 1}. ${sanitizeTerminalText(step)}`);
+    });
   }
 
   return lines.join("\n");
 }
 
 export function formatSetupReport(res: SetupRunResult): string {
+  const status = res.status === "planned" ? "PLANNED (Preview)" : res.status.toUpperCase();
+  const statusColor = res.status === "applied" ? ANSI.green : res.status === "planned" ? ANSI.yellow : ANSI.red;
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}Setup Status:${ANSI.reset} ${res.status === "applied" ? `${ANSI.green}APPLIED${ANSI.reset}` : `${ANSI.yellow}PLANNED (Preview)${ANSI.reset}`}`,
-    `  ${res.message}`,
+    `${ANSI.bold}Setup Status:${ANSI.reset} ${statusColor}${status}${ANSI.reset}`,
+    `  ${sanitizeTerminalText(res.message)}`,
     "",
     `${ANSI.bold}Agent Registrations (${res.actions.length}):${ANSI.reset}`,
   ];
 
   for (const a of res.actions) {
-    lines.push(`  • ${ANSI.bold}${a.displayName}${ANSI.reset} (${a.clientId})`);
-    lines.push(`      Config: ${a.configPath}`);
-    lines.push(`      Skill:  ${a.skillPath}`);
-    lines.push(`      MCP:    ${a.mcpCommand} ${a.mcpArgs.join(" ")}`);
+    const status = a.mcpEnabled === false && a.applied ? "DISABLED (preserved)" : a.status.toUpperCase();
+    lines.push(`  • ${ANSI.bold}${a.displayName}${ANSI.reset} (${a.clientId}) — ${status}`);
+    lines.push(`      Config: ${sanitizeTerminalText(a.configPath)}`);
+    lines.push(`      Skill:  ${sanitizeTerminalText(a.skillPath)}`);
+    lines.push(`      MCP:    ${sanitizeTerminalText(a.mcpCommand)} ${sanitizeTerminalText(a.mcpArgs.join(" "))}`);
+    if (a.error) lines.push(`      Error:  ${sanitizeTerminalText(a.error)}`);
   }
 
   return lines.join("\n");
@@ -232,9 +338,28 @@ export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string 
     "",
     `${ANSI.bold}${ANSI.blue}⚡ BLA One-Click Counter-REA Defense Hardening Complete!${ANSI.reset}`,
     "",
-    `  ${ANSI.bold}Input Target:${ANSI.reset}      ${rep.inputPath}`,
-    `  ${ANSI.bold}Hardened Output:${ANSI.reset}   ${ANSI.cyan}${rep.outputPath}${ANSI.reset}`,
+    `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(rep.inputPath)}`,
+    `  ${ANSI.bold}Hardened Output:${ANSI.reset}   ${ANSI.cyan}${sanitizeTerminalText(rep.outputPath)}${ANSI.reset}`,
     `  ${ANSI.bold}Intensity Preset:${ANSI.reset}  ${ANSI.magenta}${rep.intensity.toUpperCase()}${ANSI.reset} (Defense Score: ${ANSI.green}${ANSI.bold}${rep.verification.defenseScore}/100${ANSI.reset})`,
+    `  ${ANSI.dim}${rep.verification.defenseScoreDisclaimer ?? "Score scope: Counter-REA gates + exposure drop — not a preimage-hardness claim (see issue #40)."}${ANSI.reset}`,
+    `  ${ANSI.bold}Overall success scope:${ANSI.reset} Hardening + Counter-REA structural gates only`,
+    `  ${ANSI.bold}Runtime equivalence:${ANSI.reset} NOT VERIFIED (no original-versus-protected execution evidence)`,
+    ...(rep.verification.defenseScoreRaw !== undefined &&
+    rep.verification.defenseScoreRaw !== rep.verification.defenseScore
+      ? [
+          `  ${ANSI.yellow}Honesty cap:${ANSI.reset}        raw ${rep.verification.defenseScoreRaw}/100 → reported ${rep.verification.defenseScore}/100`,
+        ]
+      : []),
+    ...(rep.verification.defenseScoreGaps !== undefined &&
+    rep.verification.defenseScoreGaps.length > 0
+      ? [
+          `  ${ANSI.bold}Known gaps (score honesty):${ANSI.reset}`,
+          ...rep.verification.defenseScoreGaps.map(
+            (gap) =>
+              `  • ${ANSI.yellow}${gap.id}${ANSI.reset} (cap ≤${gap.scoreCap}): ${sanitizeTerminalText(gap.summary)}`,
+          ),
+        ]
+      : []),
     "",
     `${ANSI.bold}${ANSI.blue}── 5-Stage Automated Counter-REA Pipeline ──────────────────────────────────────${ANSI.reset}`,
   ];
@@ -244,7 +369,7 @@ export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string 
       st.status === "passed"
         ? `${ANSI.green}✓ PASS${ANSI.reset}`
         : `${ANSI.yellow}! WARN${ANSI.reset}`;
-    lines.push(`  [${badge}] ${ANSI.bold}${st.stage}${ANSI.reset}: ${st.headline}`);
+    lines.push(`  [${badge}] ${ANSI.bold}${st.stage}${ANSI.reset}: ${sanitizeTerminalText(st.headline)}`);
   }
 
   lines.push(
@@ -264,7 +389,12 @@ export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string 
   if (rep.manifestPath) {
     lines.push(
       "",
-      `  ${ANSI.bold}Signed Manifest:${ANSI.reset}   ${ANSI.green}${rep.manifestPath}${ANSI.reset}`,
+      `  ${ANSI.bold}Manifest:${ANSI.reset}   ${ANSI.green}${sanitizeTerminalText(rep.manifestPath)}${ANSI.reset}`,
+      ...(rep.manifestSigned
+        ? [
+            `  ${ANSI.bold}Signature:${ANSI.reset}   ${ANSI.green}ed25519${ANSI.reset}`,
+          ]
+        : []),
     );
   }
 

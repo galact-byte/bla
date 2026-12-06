@@ -1,9 +1,27 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import {
   realisticIdentifier,
   type IdentifierStyle,
   type RealisticIdentifierOptions,
 } from "./identifiers.js";
+
+/**
+ * Derive an independent, deterministic sub-seed from a root seed + label via
+ * HMAC-SHA256. Same (root, label) → same child seed; different labels do not
+ * share PRNG state. Prefer this over string-concat (`${seed}:${name}`) so
+ * substreams stay cryptographically independent.
+ */
+export function deriveSeedLabel(
+  rootSeed: string | number,
+  label: string,
+): string {
+  if (typeof label !== "string" || label.length === 0) {
+    throw new Error("deriveSeedLabel: label must be a non-empty string");
+  }
+  return createHmac("sha256", String(rootSeed))
+    .update(label, "utf8")
+    .digest("hex");
+}
 
 /**
  * Deterministic seeded PRNG (SplitMix32 / Mulberry32) so BLA builds can be
@@ -21,8 +39,17 @@ export class SeededPrng {
     if (this.#state === 0) this.#state = 0x6d2b79f5;
   }
 
+  /**
+   * Fork an independent substream keyed by `label` (HMAC-SHA256 of root seed).
+   * Drawing from the child does not advance this instance's state.
+   */
+  derive(label: string): SeededPrng {
+    return new SeededPrng(deriveSeedLabel(this.seedString, label));
+  }
+
   nextUint32(): number {
-    let t = (this.#state += 0x6d2b79f5);
+    this.#state = (this.#state + 0x6d2b79f5) >>> 0;
+    let t = this.#state;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return (t ^ (t >>> 14)) >>> 0;

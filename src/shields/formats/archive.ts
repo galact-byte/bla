@@ -1,10 +1,16 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { posix } from "node:path";
 import { SeededPrng } from "../../core/prng.js";
 import type { ProtectionIntensity } from "../../core/types.js";
 import { generateChaffPayloads } from "../chaff/chaff-generator.js";
 import { buildCanaryAndDiagnosticPayloads } from "../deception/format-payloads.js";
 import { protectAndroidDexBuffer, protectIl2cppMetadataBuffer } from "./mobile-game.js";
 import { generateAndroidR8Counter } from "./android-r8.js";
+import { generateAndroidManifestCounter } from "./android-manifest.js";
+import {
+  generateAndroidDexXrefCounter,
+  nextMultidexName,
+} from "./android-dex-xref.js";
 
 export interface ZipEntryInfo {
   readonly name: string;
@@ -12,6 +18,29 @@ export interface ZipEntryInfo {
   readonly uncompressedSize: number;
   readonly compressionMethod: number;
   readonly data: Buffer;
+}
+
+interface ZipOutputEntry {
+  readonly name: string;
+  readonly data: Buffer;
+  readonly storeOnly?: boolean;
+  readonly compressionMethod?: 0 | 8;
+}
+
+function normalizeZipMemberName(name: string): string {
+  const normalized = posix.normalize(name).replace(/\/$/, "");
+  if (
+    posix.isAbsolute(name) ||
+    normalized.startsWith("../") ||
+    normalized === ".." ||
+    normalized === "." ||
+    name.includes("\\") ||
+    /^[a-z]:/i.test(name) ||
+    /^[a-z]:/i.test(normalized)
+  ) {
+    throw new UnsupportedArchiveError(`entry name resolves outside the archive root: ${name}`);
+  }
+  return normalized;
 }
 
 const CRC32_TABLE = (() => {
@@ -94,8 +123,9 @@ export function readZipEntries(bytes: Buffer): readonly ZipEntryInfo[] {
     if (!nameBytes.equals(bytes.subarray(central + 46, central + 46 + nameLen)) ||
         nameBytes.length === 0 || nameBytes.some((v) => v < 32 || v > 126)) reject("unsupported or inconsistent filenames");
     const name = nameBytes.toString("ascii");
-    if (names.has(name)) reject("duplicate filenames");
-    names.add(name);
+    const normalizedName = normalizeZipMemberName(name);
+    if (names.has(normalizedName)) reject("duplicate filenames after path normalization");
+    names.add(normalizedName);
     decodedTotal += uncompressedSize;
     if (uncompressedSize > 64 * 1024 * 1024 || decodedTotal > 256 * 1024 * 1024) reject("decoded size exceeds admission limits");
     const compressed = bytes.subarray(dataStart, dataEnd);
@@ -127,7 +157,7 @@ export function readZipEntries(bytes: Buffer): readonly ZipEntryInfo[] {
  * Writes a minimal ZIP archive from a list of named file buffers.
  */
 export function writeZipArchive(
-  files: readonly { readonly name: string; readonly data: Buffer; readonly storeOnly?: boolean }[],
+  files: readonly ZipOutputEntry[],
 ): Buffer {
   const localHeaders: Buffer[] = [];
   const centralHeaders: Buffer[] = [];
@@ -137,7 +167,9 @@ export function writeZipArchive(
     const nameBuf = Buffer.from(file.name, "utf8");
     const uncompressedSize = file.data.length;
     const crc = crc32(file.data);
-    const useStore = file.storeOnly === true || uncompressedSize < 64;
+    const useStore = file.compressionMethod === undefined
+      ? file.storeOnly === true || uncompressedSize < 64
+      : file.compressionMethod === 0;
     const compressedData = useStore ? file.data : deflateRawSync(file.data);
     const method = useStore ? 0 : 8;
 
@@ -206,10 +238,9 @@ export function validateZipProtectionInput(
   if (existingEntries.length > 0xfffe - 16) {
     throw new UnsupportedArchiveError("insufficient classic ZIP entry-count capacity for output");
   }
-  const isSigned = existingEntries.some((e) =>
-    /^META-INF\/.*\.(SF|RSA|DSA|EC)$/i.test(e.name),
-  );
-  const hasManifest = existingEntries.some((e) => e.name === "AndroidManifest.xml");
+  const normalizedNames = existingEntries.map((e) => normalizeZipMemberName(e.name));
+  const isSigned = normalizedNames.some((name) => /^META-INF\/.*\.(SF|RSA|DSA|EC)$/i.test(name));
+  const hasManifest = normalizedNames.includes("AndroidManifest.xml");
   if (isSigned) {
     throw new UnsupportedArchiveError("APK or signed archive requires a signing-aware pipeline");
   }
@@ -222,14 +253,17 @@ export function validateZipProtectionInput(
   const reservedExact = options.allowUnsignedApk
     ? ["lib/arm64-v8a/libbla_enclave_jni.so"]
     : [];
+  // Normalize every entry name before the reserved-prefix check so a
+  // traversal (`../evil`) or an aliased name (`./assets/bla-shield/x`) cannot
+  // escape the archive root or collide with the reserved output namespace.
   if (
-    existingEntries.some(
-      (e) =>
-        reservedPrefixes.includes(e.name) ||
-        reservedExact.includes(e.name) ||
-        e.name.startsWith("assets/bla-shield/") ||
+    normalizedNames.some(
+      (name) =>
+        reservedPrefixes.includes(name) ||
+        reservedExact.includes(name) ||
+        name.startsWith("assets/bla-shield/") ||
         (!options.allowUnsignedApk &&
-          (e.name.startsWith("assets/enclave/") || e.name.startsWith("enclave/"))),
+          (name.startsWith("assets/enclave/") || name.startsWith("enclave/"))),
     )
   ) {
     throw new UnsupportedArchiveError("existing entries overlap the reserved output namespace");
@@ -259,10 +293,16 @@ export function protectZipOrApkBuffer(
   /** Non-zero when unsigned APK path planted R8 mapping + JNI decoy .so (REA #7456/#7472). */
   readonly androidR8MappingBytes: number;
   readonly androidJniExportsPlanted: number;
+  /** Non-zero when unsigned APK path planted decoy AndroidManifest.xml (REA #7379/#7818). */
+  readonly androidManifestDecoyBytes: number;
+  readonly androidManifestNamedComponents: number;
+  /** Non-zero when unsigned APK path planted decoy classesN.dex for REA #8154. */
+  readonly androidDexXrefBytes: number;
+  readonly androidDexXrefCallers: number;
 } {
-  const preview = readZipEntries(bytes);
-  const isSigned = preview.some((e) => /^META-INF\/.*\.(SF|RSA|DSA|EC)$/i.test(e.name));
-  const hasManifest = preview.some((e) => e.name === "AndroidManifest.xml");
+  const preview = readZipEntries(bytes).map((e) => normalizeZipMemberName(e.name));
+  const isSigned = preview.some((name) => /^META-INF\/.*\.(SF|RSA|DSA|EC)$/i.test(name));
+  const hasManifest = preview.includes("AndroidManifest.xml");
   const treatAsApk = Boolean(options.isApk) || hasManifest;
 
   if (treatAsApk && isSigned) {
@@ -278,19 +318,20 @@ export function protectZipOrApkBuffer(
   const deception = buildCanaryAndDiagnosticPayloads(prng, intensity);
 
   let membersHardened = 0;
-  const outputFiles: { name: string; data: Buffer; storeOnly?: boolean }[] = existingEntries.map((e) => {
+  const outputFiles: ZipOutputEntry[] = existingEntries.map((e) => {
     const lower = e.name.toLowerCase();
-    if (lower.endsWith(".dex") || lower === "classes.dex" || /(?:^|\/)classes\d*\.dex$/.test(lower)) {
+    const compressionMethod = e.compressionMethod === 0 ? 0 : 8;
+    if (lower.endsWith(".dex")) {
       const protectedDex = protectAndroidDexBuffer(e.data, { intensity, seed: options.seed });
       membersHardened += 1;
-      return { name: e.name, data: protectedDex.buffer };
+      return { name: e.name, data: protectedDex.buffer, compressionMethod };
     }
-    if (lower.endsWith("global-metadata.dat") || lower === "global-metadata.dat") {
+    if (lower.endsWith("global-metadata.dat")) {
       const protectedMeta = protectIl2cppMetadataBuffer(e.data, { intensity, seed: options.seed });
       membersHardened += 1;
-      return { name: e.name, data: protectedMeta.buffer };
+      return { name: e.name, data: protectedMeta.buffer, compressionMethod };
     }
-    return { name: e.name, data: e.data };
+    return { name: e.name, data: e.data, compressionMethod };
   });
 
   const decoyRoot = treatAsApk ? "assets/bla-shield" : "assets/enclave";
@@ -344,6 +385,10 @@ export function protectZipOrApkBuffer(
   // exports. Only on unsigned APK-shaped archives; never rewrite the developer's own .so.
   let androidR8MappingBytes = 0;
   let androidJniExportsPlanted = 0;
+  let androidManifestDecoyBytes = 0;
+  let androidManifestNamedComponents = 0;
+  let androidDexXrefBytes = 0;
+  let androidDexXrefCallers = 0;
   let r8ExtraEntries = 0;
   if (treatAsApk) {
     const r8 = generateAndroidR8Counter(prng, intensity);
@@ -363,6 +408,34 @@ export function protectZipOrApkBuffer(
     androidR8MappingBytes = mappingBuf.length;
     androidJniExportsPlanted = r8.jniExportNames.length;
     r8ExtraEntries = 3;
+
+    // Counter REA #7379 / #7818: plant a well-formed decoy AndroidManifest.xml
+    // under assets/bla-shield/. Never rewrite the developer's root manifest
+    // (red line — real component / export surface stays intact).
+    const mf = generateAndroidManifestCounter(prng, intensity);
+    const mfBuf = Buffer.from(mf.manifestXml, "utf8");
+    outputFiles.push({
+      name: `${decoyRoot}/AndroidManifest.xml`,
+      data: mfBuf,
+    });
+    outputFiles.push({
+      name: `${decoyRoot}/AndroidManifest-decoy.xml`,
+      data: Buffer.from(mf.manifestXml, "utf8"),
+    });
+    androidManifestDecoyBytes = mfBuf.length;
+    androidManifestNamedComponents = mf.namedComponentsEmitted;
+    r8ExtraEntries += 2;
+
+    // Counter REA #8154: plant a standalone multidex classesN.dex whose decoy
+    // caller classes each invoke-static android.util.Log.d — saturating
+    // MAX_EXTERNAL_XREF_BYTES caller inventory. Never rewrite the developer's
+    // own classes.dex beyond the existing trailer shield above.
+    const xref = generateAndroidDexXrefCounter(prng, intensity);
+    const xrefName = nextMultidexName(outputFiles.map((f) => normalizeZipMemberName(f.name)));
+    outputFiles.push({ name: xrefName, data: xref.dexBuffer });
+    androidDexXrefBytes = xref.dexBuffer.length;
+    androidDexXrefCallers = xref.callerClassesEmitted;
+    r8ExtraEntries += 1;
   }
 
   return {
@@ -374,5 +447,9 @@ export function protectZipOrApkBuffer(
     membersHardened,
     androidR8MappingBytes,
     androidJniExportsPlanted,
+    androidManifestDecoyBytes,
+    androidManifestNamedComponents,
+    androidDexXrefBytes,
+    androidDexXrefCallers,
   };
 }

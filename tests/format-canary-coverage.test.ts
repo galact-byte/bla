@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { protectAndroidDexBuffer, protectIl2cppMetadataBuffer } from "../src/shields/formats/mobile-game.js";
-import { protectApplePlistBuffer, REA_MAX_BINARY_PLIST_NESTING_DEPTH } from "../src/shields/formats/apple-plist.js";
+import { protectApplePlistBuffer } from "../src/shields/formats/apple-plist.js";
 import {
   protectDotnetManagedBuffer,
   REA_MAX_MANAGED_METADATA_REPRESENTATION_BYTES,
 } from "../src/shields/formats/dotnet-managed.js";
 import { protectJvmClassBuffer } from "../src/shields/formats/jvm-bytecode.js";
 import { protectZipOrApkBuffer, readZipEntries, writeZipArchive } from "../src/shields/formats/archive.js";
+import { buildPeFixture } from "./helpers/managed-pe.js";
 
 describe("Canary + system-diagnostic coverage on remaining formats", () => {
   it("embeds canary/diagnostic text in Android DEX string-pool trailer and keeps checksums valid", () => {
@@ -34,26 +35,19 @@ describe("Canary + system-diagnostic coverage on remaining formats", () => {
     expect(res.buffer.toString("latin1")).toContain("PROTECTED_CANARY_CREDENTIAL=");
   });
 
-  it(`claims bplist nesting past REA_MAX_BINARY_PLIST_NESTING_DEPTH (${REA_MAX_BINARY_PLIST_NESTING_DEPTH}) with canaries`, () => {
-    const bplist = Buffer.concat([
-      Buffer.from("bplist00", "latin1"),
-      Buffer.alloc(32, 0),
-    ]);
+  it("embeds canaries and diagnostics as binary plist entries", () => {
+    const bplist = Buffer.from("YnBsaXN0MDDQCAAAAAAAAAEBAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAJ", "base64");
     const res = protectApplePlistBuffer(bplist, { intensity: "balanced", seed: "bplist-canary" });
-    expect(res.exceedsBinaryPlistNestingDepth).toBe(true);
+    expect(res.exceedsBinaryPlistNestingDepth).toBe(false);
     expect(res.canaryTokensEmbedded).toBeGreaterThan(0);
     expect(res.diagnosticsEmbedded).toBeGreaterThan(0);
     expect(res.buffer.subarray(0, 6).toString("latin1")).toBe("bplist");
-    expect(res.buffer.toString("latin1")).toContain(`BLA_BPLIST_DEPTH_GUARD_${REA_MAX_BINARY_PLIST_NESTING_DEPTH + 4}`);
+    expect(res.buffer.toString("latin1")).toContain("BLACanaryCredential_0");
+    expect(res.buffer.toString("latin1")).toContain("BLASystemDiagnostic_0");
   });
 
   it(`embeds canary/diagnostic into .NET managed assemblies under ${REA_MAX_MANAGED_METADATA_REPRESENTATION_BYTES} cap`, () => {
-    const pe = Buffer.concat([
-      Buffer.from("MZ", "ascii"),
-      Buffer.alloc(64, 0),
-      Buffer.from("BSJB", "ascii"),
-      Buffer.alloc(32, 0),
-    ]);
+    const pe = buildPeFixture({ managed: true });
     const res = protectDotnetManagedBuffer(pe, { intensity: "balanced", seed: "dotnet-canary" });
     expect(res.canaryTokensEmbedded).toBeGreaterThan(0);
     expect(res.diagnosticsEmbedded).toBeGreaterThan(0);
@@ -64,14 +58,12 @@ describe("Canary + system-diagnostic coverage on remaining formats", () => {
     expect(res.buffer.toString("latin1")).toContain(`maxRepresentationBytes:${REA_MAX_MANAGED_METADATA_REPRESENTATION_BYTES}`);
   });
 
-  it("embeds canary/diagnostic UTF-8 into JVM .class constant-pool / trailer", () => {
-    // Minimal CAFEBABE header (not a full valid class — falls back to trailer path)
-    const cls = Buffer.alloc(24, 0);
-    cls.writeUInt32BE(0xcafebabe, 0);
-    cls.writeUInt16BE(0, 4); // minor
-    cls.writeUInt16BE(55, 6); // major
-    cls.writeUInt16BE(1, 8); // cp count
+  it("embeds canary/diagnostic text in a framed JVM constant pool", () => {
+    const cls = Buffer.from("cafebabe000000370003010001410700010021000200000000000000000000", "hex");
     const res = protectJvmClassBuffer(cls, { intensity: "balanced", seed: "jvm-canary" });
+    expect(res.mode).toBe("structural");
+    expect(res.constantPoolEntriesAdded).toBeGreaterThan(0);
+    expect(res.customAttributesAdded).toBe(1);
     expect(res.canaryTokensEmbedded).toBeGreaterThan(0);
     expect(res.diagnosticsEmbedded).toBeGreaterThan(0);
     expect(res.buffer.toString("latin1")).toContain("PROTECTED_CANARY_CREDENTIAL=");
