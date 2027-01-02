@@ -64,6 +64,16 @@ export function inspectAndroidDex(bytes: Buffer): {
   const decoyClassesCount = decoyMatches ? decoyMatches.length : 0;
   const headerConsistent =
     fileSize === bytes.length && storedAdler === computedAdler;
+  // Composition floor: the shield trailer always carries the SGX bridge
+  // and TPM key-unsealer descriptors plus a serial run of tarpit state
+  // nodes from index 0 (12 at stealth, the minimum). Eight lookalike
+  // descriptors planted in trailing bytes do not qualify.
+  const tarpitSerials = new Set<number>();
+  for (const m of textLatin1.matchAll(/Lcom\/enclave\/tarpit\/EnclaveStateNode_[0-9a-f]{6}_(\d+);/g)) {
+    tarpitSerials.add(Number(m[1]));
+  }
+  let tarpitRun = 0;
+  while (tarpitSerials.has(tarpitRun)) tarpitRun++;
   return {
     validDex: true,
     version,
@@ -72,7 +82,9 @@ export function inspectAndroidDex(bytes: Buffer): {
     blaProtected:
       headerConsistent &&
       decoyClassesCount >= 8 &&
-      textLatin1.includes("Lcom/enclave/sgx/TeeAttestationBridge;"),
+      tarpitRun >= 12 &&
+      textLatin1.includes("Lcom/enclave/sgx/TeeAttestationBridge;") &&
+      textLatin1.includes("Lcom/enclave/tpm2/KeyUnsealerStub;"),
   };
 }
 
@@ -116,16 +128,26 @@ export function protectAndroidDexBuffer(
   // Trailer doubles as a string-pool pollution region for JADX/JEB string scanners
   // and plants JNI-mangled Java_* names that match the decoy .so exports (REA #7472).
   const jniNames = buildJniExportNames(prng, intensity === "stealth" ? 8 : intensity === "balanced" ? 16 : 48);
-  const trailerText = [
-    "\0[BLA-DEX-SHIELD-V1]",
+  // No fixed self-marker here: a stable `[BLA-…-SHIELD]` literal is a static
+  // fingerprint an REA-class agent greps to drop the whole injected frame, and
+  // `inspectAndroidDex` recognizes the shield structurally (decoy class
+  // descriptors) instead.
+  const trailerText = `\0${[
     ...decoyClasses,
     ...jniNames,
     ...chaffPayloads.map((p) => p.rawText),
     ...deception.textRecords,
-  ].join("\0") + "\0";
+  ].join("\0")}\0`;
 
   const outDex = Buffer.concat([bytes, Buffer.from(trailerText, "utf8")]);
-  // Update file_size at offset 32
+  // Update file_size at offset 32 only. The decoy trailer intentionally
+  // lives OUTSIDE the declared data region (data_off@108 + data_size@104):
+  // parseDexLayout defines `trailer` as exactly the bytes past that
+  // region and rebuildDex re-appends them after the structured end, so
+  // extending data_size to EOF would swallow the trailer into the
+  // structured pool and destroy that round-trip. What admission must
+  // guarantee instead is that the *input* declared region itself is
+  // sane — dexHeaderError already bounds-checks the @104 pair.
   outDex.writeUInt32LE(outDex.length, 32);
   return {
     buffer: recomputeDexChecksums(outDex),
@@ -152,6 +174,8 @@ export function protectIl2cppMetadataBuffer(
   readonly chaffPayloadsEmbedded: number;
   readonly canaryTokensEmbedded: number;
   readonly diagnosticsEmbedded: number;
+  /** Decoy entries the appended trailer actually carries (literals + records). */
+  readonly decoyEntriesEmitted: number;
 } {
   const intensity = options.intensity ?? "balanced";
   const prng = new SeededPrng(options.seed ?? "bla-il2cpp-shield-v1");
@@ -162,6 +186,21 @@ export function protectIl2cppMetadataBuffer(
     throw new Error(
       "Invalid Unity IL2CPP metadata: expected the 0xFAB11BAF magic with at least 256 bytes; refusing to synthesize a replacement container.",
     );
+  }
+  // Header sanity (v29 layout: version@4, then offset/size pairs from @8):
+  // a section whose declared extent runs past EOF means the input is
+  // truncated or corrupt — appending a trailer would launder it into a
+  // longer corrupt file reported as protected. Zeroed pairs (the
+  // historical header-only fixtures) declare no extent and stay admitted.
+  for (let at = 8; at + 8 <= 256; at += 8) {
+    const sectionOffset = bytes.readUInt32LE(at);
+    const sectionSize = bytes.readUInt32LE(at + 4);
+    if (sectionSize === 0) continue;
+    if (sectionOffset > bytes.length || sectionSize > bytes.length - sectionOffset) {
+      throw new Error(
+        "Invalid Unity IL2CPP metadata: a declared section extent runs past the end of the file; refusing to append a trailer to a truncated container.",
+      );
+    }
   }
   const header = Buffer.from(bytes);
 
@@ -175,10 +214,7 @@ export function protectIl2cppMetadataBuffer(
     literals.push(rec);
   }
 
-  const trailer = Buffer.from(
-    `\0[BLA-IL2CPP-SHIELD]\0${literals.join("\0")}\0`,
-    "utf8",
-  );
+  const trailer = Buffer.from(`\0${literals.join("\0")}\0`, "utf8");
 
   return {
     buffer: Buffer.concat([header, trailer]),
@@ -186,5 +222,6 @@ export function protectIl2cppMetadataBuffer(
     chaffPayloadsEmbedded: chaffPayloads.length,
     canaryTokensEmbedded: deception.canary.syntheticCanaryTokens.length,
     diagnosticsEmbedded: deception.diagnostics.diagnosticsInjected.length,
+    decoyEntriesEmitted: literals.length,
   };
 }

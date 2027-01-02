@@ -58,10 +58,19 @@ export function estimateAgentReverseEngineeringCosts(
   sim: ReaSemanticSimulationResult,
   byteSize: number,
 ): readonly AgentCostEstimate[] {
+  // "Examination is limited" or a single resource-limit trigger is not by
+  // itself evidence of a shield: ordinary code can trip one lint heuristic.
+  // Apply the shielded cost model when decoy mass is backed by friction
+  // evidence (limited examination or a triggered limit), or when a lighter
+  // shield run (e.g. stealth archive, below the >=5-decoy BLA_PROTECTED floor)
+  // pairs limited examination with at least one decoy and real chaff.
   const isShielded =
-    sim.examinationStatus === "limited" ||
-    sim.decoyFunctionsDetectedAsReal >= 5 ||
-    sim.triggeredResourceLimits.length > 0;
+    (sim.decoyFunctionsDetectedAsReal >= 5 &&
+      (sim.examinationStatus === "limited" ||
+        sim.triggeredResourceLimits.length > 0)) ||
+    (sim.examinationStatus === "limited" &&
+      sim.decoyFunctionsDetectedAsReal >= 1 &&
+      sim.architecturalChaffPayloads >= 2);
 
   const baseSourceTokens = Math.max(350, Math.min(25_000, Math.ceil(byteSize / 3.8)));
   const obligationNodes = Math.max(1, sim.obligationLedgerNodes);

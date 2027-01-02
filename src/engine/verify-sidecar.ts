@@ -1,9 +1,16 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { detectArtifactFormat } from "../core/detector.js";
+import { readBoundedRegularFile } from "../core/bounded-read.js";
+import { unpackAsarBuffer } from "../shields/formats/asar.js";
+import { hasAsarSidecarRuntimePreamble } from "../shields/runtime/sidecar-loaders/asar.js";
 import {
   BUN_SIDECAR_COMPANION_SUFFIX,
   MAX_SIDECAR_VERIFY_PART_BYTES,
+  isGgufSidecarLoaderHookWired,
+  isPycSidecarLoaderHookWired,
+  isSafetensorsSidecarLoaderHookWired,
+  isSqliteSidecarLoaderHookWired,
+  isWasmSidecarLoaderHookWired,
   verifyAsarSidecarArchiveNote,
   verifyBunSidecarCompanionNote,
   verifyGgufSidecarMetadataNote,
@@ -40,12 +47,24 @@ export type SidecarVerifierKind =
   | "entry-missing"
   | "entry-not-regular";
 
+export type SidecarEnforcement =
+  | "runtime-fail-closed"
+  | "host-verify-only"
+  | "not-applicable";
+
 export interface SidecarVerifyReport {
   readonly ok: boolean;
   readonly entryPath: string;
   readonly format: string;
   readonly verifier: SidecarVerifierKind;
   readonly reason: string;
+  /**
+   * Whether the verified binding fails closed at runtime, is only checked by
+   * this host verifier, or has no applicable binding to enforce.
+   */
+  readonly enforcement: SidecarEnforcement;
+  /** True when a same-directory / in-archive runtime loader hook was detected. */
+  readonly loaderHookApplied?: boolean;
   readonly expectedHex?: string;
   readonly measuredHex?: string;
 }
@@ -56,7 +75,8 @@ function report(
   format: string,
   verifier: SidecarVerifierKind,
   reason: string,
-  extra: { expectedHex?: string; measuredHex?: string } = {},
+  enforcement: SidecarEnforcement,
+  extra: { expectedHex?: string; measuredHex?: string; loaderHookApplied?: boolean } = {},
 ): SidecarVerifyReport {
   return {
     ok,
@@ -64,57 +84,25 @@ function report(
     format,
     verifier,
     reason,
+    enforcement,
+    ...(extra.loaderHookApplied !== undefined
+      ? { loaderHookApplied: extra.loaderHookApplied }
+      : {}),
     ...(extra.expectedHex !== undefined ? { expectedHex: extra.expectedHex } : {}),
     ...(extra.measuredHex !== undefined ? { measuredHex: extra.measuredHex } : {}),
   };
 }
 
-/**
- * Reads a path that must be a regular file no larger than `ceiling`, through one
- * descriptor.
- *
- * A `statSync` size check is not a guard: it follows a final-component symlink,
- * and a FIFO reports size 0, so a FIFO passed the ceiling and then blocked the
- * whole-file read forever. `lstat` refuses a link, FIFO, device or directory
- * before anything is read, `O_NOFOLLOW | O_NONBLOCK` closes the swap after that
- * check, and the descriptor's own `fstat` is the size that is enforced.
- */
-function readBoundedRegularFile(
-  path: string,
-  ceiling: number,
-):
-  | { readonly kind: "missing" }
-  | { readonly kind: "not-regular"; readonly detail: string }
-  | { readonly kind: "too-large"; readonly bytes: number }
-  | { readonly kind: "ok"; readonly bytes: Buffer } {
-  let linkStats;
+function asarHasRuntimePreamble(bytes: Buffer): boolean {
   try {
-    linkStats = lstatSync(path);
+    return unpackAsarBuffer(bytes).some(
+      (member) =>
+        member.link === undefined &&
+        /\.(?:[cm]?js)$/i.test(member.relativePath) &&
+        hasAsarSidecarRuntimePreamble(Buffer.from(member.content).toString("utf8")),
+    );
   } catch {
-    return { kind: "missing" };
-  }
-  if (!linkStats.isFile()) {
-    return {
-      kind: "not-regular",
-      detail: "path is not a regular file; a link, FIFO, device or directory is never read through",
-    };
-  }
-  const fd = openSync(
-    path,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile()) {
-      return {
-        kind: "not-regular",
-        detail: "path changed to a non-regular file while it was being opened",
-      };
-    }
-    if (stats.size > ceiling) return { kind: "too-large", bytes: stats.size };
-    return { kind: "ok", bytes: readFileSync(fd) };
-  } finally {
-    closeSync(fd);
+    return false;
   }
 }
 
@@ -131,10 +119,10 @@ export function verifySidecarTarget(
   const abs = resolve(entryPath);
   const entry = readBoundedRegularFile(abs, MAX_SIDECAR_ENTRY_BYTES);
   if (entry.kind === "missing") {
-    return report(false, abs, "unknown", "entry-missing", "entry path not found");
+    return report(false, abs, "unknown", "entry-missing", "entry path not found", "not-applicable");
   }
   if (entry.kind === "not-regular") {
-    return report(false, abs, "unknown", "entry-not-regular", entry.detail);
+    return report(false, abs, "unknown", "entry-not-regular", entry.detail, "not-applicable");
   }
   const format = detectArtifactFormat(abs);
   if (entry.kind === "too-large") {
@@ -144,6 +132,7 @@ export function verifySidecarTarget(
       format,
       "entry-too-large",
       `entry is ${entry.bytes} bytes, above the ${MAX_SIDECAR_ENTRY_BYTES}-byte offline-verify ceiling; refusing to read it whole`,
+      "not-applicable",
     );
   }
   const bytes = entry.bytes;
@@ -152,6 +141,7 @@ export function verifySidecarTarget(
   switch (format) {
     case "wasm": {
       const result = verifyWasmSidecarCustomSection({ wasmBytes: bytes, baseDir: dir });
+      const loaderHookApplied = isWasmSidecarLoaderHookWired({ wasmBytes: bytes, wasmPath: abs });
       return report(
         result.ok,
         abs,
@@ -160,11 +150,13 @@ export function verifySidecarTarget(
         result.ok
           ? "wasm sidecar custom section intact"
           : (result.reason ?? "wasm sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "electron-asar": {
       const result = verifyAsarSidecarArchiveNote({ asarBytes: bytes });
+      const loaderHookApplied = asarHasRuntimePreamble(bytes);
       return report(
         result.ok,
         abs,
@@ -173,11 +165,13 @@ export function verifySidecarTarget(
         result.ok
           ? "asar archive note intact"
           : (result.reason ?? "asar sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "python-pyc": {
       const result = verifyPycSidecarMarshalNote({ entryBytes: bytes, baseDir: dir });
+      const loaderHookApplied = isPycSidecarLoaderHookWired({ pycBytes: bytes, pycPath: abs });
       return report(
         result.ok,
         abs,
@@ -186,11 +180,13 @@ export function verifySidecarTarget(
         result.ok
           ? "pyc marshal note intact"
           : (result.reason ?? "pyc sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "model-gguf": {
       const result = verifyGgufSidecarMetadataNote({ entryBytes: bytes, baseDir: dir });
+      const loaderHookApplied = isGgufSidecarLoaderHookWired({ ggufBytes: bytes, ggufPath: abs });
       return report(
         result.ok,
         abs,
@@ -199,13 +195,18 @@ export function verifySidecarTarget(
         result.ok
           ? "gguf metadata note intact"
           : (result.reason ?? "gguf sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "model-safetensors": {
       const result = verifySafetensorsSidecarMetadataNote({
         entryBytes: bytes,
         baseDir: dir,
+      });
+      const loaderHookApplied = isSafetensorsSidecarLoaderHookWired({
+        safetensorsBytes: bytes,
+        safetensorsPath: abs,
       });
       return report(
         result.ok,
@@ -215,7 +216,8 @@ export function verifySidecarTarget(
         result.ok
           ? "safetensors metadata note intact"
           : (result.reason ?? "safetensors sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "android-dex": {
@@ -231,6 +233,7 @@ export function verifySidecarTarget(
         result.ok
           ? "dex string-pool note intact"
           : (result.reason ?? "dex sidecar verification failed"),
+        "host-verify-only",
         { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
       );
     }
@@ -238,6 +241,10 @@ export function verifySidecarTarget(
       const result = verifySqliteSidecarSchemaComment({
         entryBytes: bytes,
         baseDir: dir,
+      });
+      const loaderHookApplied = isSqliteSidecarLoaderHookWired({
+        sqliteBytes: bytes,
+        sqlitePath: abs,
       });
       return report(
         result.ok,
@@ -247,7 +254,8 @@ export function verifySidecarTarget(
         result.ok
           ? "sqlite schema-comment note intact"
           : (result.reason ?? "sqlite sidecar verification failed"),
-        { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+        loaderHookApplied ? "runtime-fail-closed" : "host-verify-only",
+        { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied },
       );
     }
     case "native-elf":
@@ -263,6 +271,7 @@ export function verifySidecarTarget(
           format,
           "bun-companion-note",
           `companion note is ${companion.bytes} bytes, above the ${MAX_SIDECAR_COMPANION_BYTES}-byte ceiling; refusing to read it whole`,
+          "host-verify-only",
         );
       }
       if (companion.kind === "not-regular") {
@@ -272,6 +281,7 @@ export function verifySidecarTarget(
           format,
           "bun-companion-note",
           `companion note ${companion.detail}`,
+          "host-verify-only",
         );
       }
       {
@@ -287,17 +297,26 @@ export function verifySidecarTarget(
           result.ok
             ? "bun companion note intact"
             : (result.reason ?? "bun companion note verification failed"),
-          { expectedHex: result.expectedHex, measuredHex: result.measuredHex },
+          "host-verify-only",
+          { expectedHex: result.expectedHex, measuredHex: result.measuredHex, loaderHookApplied: false },
         );
       }
       break;
     }
   }
+  const runtimeEnforced =
+    format === "javascript" ||
+    format === "typescript" ||
+    format === "html-bundle" ||
+    format === "python-source";
   return report(
     false,
     abs,
     format,
     "runtime-only",
-    `no offline sidecar verifier for ${format}; strip⇒fail binding is checked at runtime`,
+    runtimeEnforced
+      ? `no offline sidecar verifier for ${format}; strip⇒fail binding is checked at runtime`
+      : `no offline sidecar verifier for ${format} and no runtime loader hook was detected`,
+    runtimeEnforced ? "runtime-fail-closed" : "not-applicable",
   );
 }

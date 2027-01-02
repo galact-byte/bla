@@ -148,20 +148,20 @@ npx bla-agents benchmark
 | **4. Jądro kryptograficzne WebAssembly (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ Zaliczone |
 | **5. Natywny plik binarny ELF64 Rust/Go/Electron/Dart** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ Zaliczone |
 | **6. Lokalna baza licencji SQLite (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ Zaliczone |
-| **7. Własny model AI brzegowego (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ Zaliczone |
+| **7. Własny model AI brzegowego (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ Zaliczone |
 | **8. Bajtkod Android Dalvik (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ Zaliczone |
 | **9. Apple Bundle PropertyList (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ Zaliczone |
-| **10. Zarządzana biblioteka CLR .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ Zaliczone |
+| **10. Zarządzana biblioteka CLR .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ Zaliczone |
 | **11. Moduł BEAM Erlang/OTP (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ Zaliczone |
 | **12. Bajtkod kontraktu EVM (metadane Solidity)** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ Zaliczone |
 | **13. Przechwytywanie sieci libpcap (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ Zaliczone |
-| **14. Tekstowy moduł NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ Zaliczone |
+| **14. Tekstowy moduł NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ Zaliczone |
 | **15. Tabela ciągów licencji JavaScript (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ Zaliczone |
-| **16. Metadane modelu GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ Zaliczone |
+| **16. Metadane modelu GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ Zaliczone |
 
 ### Narzut inżynieryjny (zmierzony)
 
-Na fiksturze JS z 21 modułami (61,142 B kodu źródłowego) przeplatany benchmark A/B (PR #344) skrócił medianę (p50) czasu zegarowego kompilacji o 36,3% w trybie `bankrupt` (2,169.73 → 1,381.48 ms) i o 35,9% w trybie `balanced` (981.79 → 628.92 ms) przy identycznym bajt po bajcie wyniku. Uruchomienie procesu + wykonanie zmierzono na 52.5 ms bez ochrony wobec 64.6 ms w `balanced` (iloraz parowany 1.16×) i 63.9 ms w `bankrupt` (1.32×) — około 11–12 ms jednorazowego kosztu preambuły na krótkotrwały proces CLI. Rozmiar wygenerowanego artefaktu wyniósł 5,000,060 B (81.8×). CI uruchamia 249 plików testowych (ponad 1,725 testów) na Ubuntu (Node 22.23.4 i 24), macOS (Node 24) i Windows (Node 24). Odtwórz wyniki kompilacji za pomocą:
+Na fiksturze JS z 21 modułami (61,142 B kodu źródłowego) przeplatany benchmark A/B (PR #344) skrócił medianę (p50) czasu zegarowego kompilacji o 36,3% w trybie `bankrupt` (2,169.73 → 1,381.48 ms) i o 35,9% w trybie `balanced` (981.79 → 628.92 ms) przy identycznym bajt po bajcie wyniku. Uruchomienie procesu + wykonanie zmierzono na 52.5 ms bez ochrony wobec 64.6 ms w `balanced` (iloraz parowany 1.16×) i 63.9 ms w `bankrupt` (1.32×) — około 11–12 ms jednorazowego kosztu preambuły na krótkotrwały proces CLI. Rozmiar wygenerowanego artefaktu wyniósł 5,000,060 B (81.8×). Odtwórz wyniki kompilacji za pomocą:
 
 ```bash
 node scripts/bench-harden.mjs --intensity=bankrupt --runs=5
@@ -219,7 +219,7 @@ Nigdy. Wszystkie operacje działają w 100% lokalnie na Twoim komputerze.
 ## Dokumentacja
 
 - [Instalacja i konfiguracja agenta](../installation.md)
-- [CLI i katalog 31 narzędzi MCP](../cli-and-mcp.md)
+- [CLI i katalog 32 narzędzi MCP](../cli-and-mcp.md)
 - [Macierz obrony technicznej Counter-REA](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [Raport empiryczny REA i Red-Blue](../redteam/empirical-rea-validation.md)
 - [Zastrzeżenie](../../DISCLAIMER.md) · [Licencja MIT](../../LICENSE)

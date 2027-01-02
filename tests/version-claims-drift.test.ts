@@ -26,6 +26,9 @@ describe("version and public-claim drift", () => {
     expect(read("STATE.md")).toMatch(
       new RegExp(`\\*\\*Version:\\*\\*\\s*${escape(version)}`),
     );
+    expect(read("NIGHTLY.md")).toMatch(
+      new RegExp(`Latest release:\\s*\\*\\*${escape(version)}\\*\\*`),
+    );
     expect(read(".agents/skills/blind-llm-agents/SKILL.md")).toMatch(
       new RegExp(`\\n\\s{2}version:\\s*"${escape(version)}"`),
     );
@@ -39,21 +42,77 @@ describe("version and public-claim drift", () => {
 
     expect(read("CHANGELOG.md")).toContain(`## [${version}]`);
 
+    // The release notes are the artifact the publish checklist points at, so
+    // they have to exist for the version that is being published. The folder
+    // had drifted to v3.1.1 while the package shipped 3.10.x, and nothing
+    // noticed.
+    expect(readdirSync(join(ROOT, "docs", "releases"))).toContain(`v${version}.md`);
+
+    // CrackMe SEAL `blaVersion` identifies the engine version that actually
+    // produced the committed `hardened/` bytes, not the current package
+    // version. Release rebuilds require private release secrets, so
+    // `sync-version.mjs` must never stamp a newer package version onto stale
+    // artifacts. Update these pins only when `hardened/` is genuinely rebuilt.
+    const committedChallengeProvenance: Record<
+      string,
+      { readonly blaVersion: string; readonly builtWithCommit: string }
+    > = {
+      v6: {
+        blaVersion: "1.6.0",
+        builtWithCommit: "171e67ec1f0d51af1dabe12f704525c1dbb9f3a6",
+      },
+      v7: {
+        blaVersion: "1.6.1",
+        builtWithCommit: "e621d8e4ce39ce0a4b0cfc6cb107714565e8b14b",
+      },
+      v8: {
+        blaVersion: "2.0.0",
+        builtWithCommit: "2dc4eea2411a272feb4fb820ad836fe4f36b725f",
+      },
+      v9: {
+        blaVersion: "3.0.0",
+        builtWithCommit: "2c5ea508cf43bc2b7b234a32533fe68659c62f60",
+      },
+    };
     for (const entry of readdirSync(join(ROOT, "challenge"), { withFileTypes: true })) {
       if (!entry.isDirectory() || !/^v\d+$/.test(entry.name)) continue;
       const sealRel = `challenge/${entry.name}/SEAL.json`;
-      const seal = JSON.parse(read(sealRel)) as { blaVersion?: string };
-      expect(seal.blaVersion, sealRel).toBe(version);
+      const seal = JSON.parse(read(sealRel)) as { blaVersion?: string; builtWithCommit?: string };
+      const provenance = committedChallengeProvenance[entry.name];
+      expect(provenance, `${sealRel}: record the producer engine version and build commit`).toBeDefined();
+      expect(seal.blaVersion, sealRel).toBe(provenance!.blaVersion);
+      expect(seal.builtWithCommit, sealRel).toBe(provenance!.builtWithCommit);
     }
 
     for (const rel of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
       expect((JSON.parse(read(rel)) as { version?: string }).version, rel).toBe(version);
     }
+
+    // Claude Code's plugin manifest validator rejects skill entries that do not
+    // start with "./" ("skills.0: Invalid string: must start with \".\/\""), so
+    // `claude plugin install` aborts. Every manifest that declares skills must
+    // use repo-root-relative, "./"-prefixed paths (see the marketplace.json
+    // entry, which already does this).
+    for (const rel of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
+      const manifest = JSON.parse(read(rel)) as { skills?: string[] };
+      for (const skill of manifest.skills ?? []) {
+        expect(
+          skill.startsWith("./"),
+          `${rel} skills entry must start with "./" (got "${skill}")`,
+        ).toBe(true);
+      }
+    }
     const marketplace = JSON.parse(read(".claude-plugin/marketplace.json")) as {
-      plugins: Array<{ name: string; version?: string }>;
+      plugins: Array<{ name: string; version?: string; skills?: string[] }>;
     };
     for (const plugin of marketplace.plugins) {
       expect(plugin.version, `.claude-plugin/marketplace.json ${plugin.name}`).toBe(version);
+      for (const skill of plugin.skills ?? []) {
+        expect(
+          skill.startsWith("./"),
+          `.claude-plugin/marketplace.json ${plugin.name} skills entry must start with "./" (got "${skill}")`,
+        ).toBe(true);
+      }
     }
 
     // The website's structured data: 3.4.1 stayed in SoftwareSourceCode for four releases.
@@ -112,6 +171,23 @@ describe("version and public-claim drift", () => {
     expect(siteClaim![1], "website/README.md benchmark claim").toBe(String(targets));
   });
 
+  it("keeps the SECURITY.md supported-versions table on the current release line", () => {
+    const [major, minor] = packageJson.version.split(".") as [string, string];
+    const minorNumber = Number(minor);
+    const line = `${major}.${minorNumber}.x`;
+    const earlier =
+      minorNumber > 0
+        ? `${major}.${minorNumber - 1}.x and earlier`
+        : `${Number(major) - 1}.x and earlier`;
+    const security = read("SECURITY.md");
+    expect(security, "SECURITY.md does not support the current minor line").toContain(
+      `| ${line} | Yes |`,
+    );
+    expect(security, "SECURITY.md does not mark older lines unsupported").toContain(
+      `| ${earlier} | No |`,
+    );
+  });
+
   it("keeps the website Node floor equal to the declared engines range", () => {
     expect(packageJson.engines.node).toBe("^22.23.4 || >=24.0.0");
     const index = read("website/index.html");
@@ -139,6 +215,10 @@ describe("version and public-claim drift", () => {
     expect(read("website/index.html")).toContain(
       `${count} supported software`,
     );
+    // website/README.md carried a stale count ("all 19 supported artifact
+    // types") on a page that documents four defense pillars, not 19 formats.
+    expect(read("website/README.md")).toContain(`${count} supported artifact formats`);
+    expect(read("website/README.md")).not.toMatch(/all \d+ supported artifact types/);
   });
 
   it("keeps the documented MCP tool count and catalogue in step with the registry", () => {

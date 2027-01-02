@@ -13,8 +13,18 @@
  * DEFENSIVE ONLY — no inversion / crack advice.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { walkBounded } from "../core/walk.js";
 
 export const SEAL_COMMITMENT_SCHEMA = "bla-seal-commitment-lint/v1" as const;
@@ -22,10 +32,13 @@ export const SEAL_COMMITMENT_SCHEMA = "bla-seal-commitment-lint/v1" as const;
 export type SealCommitmentFindingId =
   | "plaintext-seal-sidecar"
   | "reversible-public-commitment"
+  | "declared-one-way-with-arx-params"
   | "seal-offline-oracle-package"
   | "public-materialization-seed"
   | "public-key-digest-oracle"
-  | "seal-oversized-sidecar";
+  | "seal-oversized-sidecar"
+  | "seal-walk-truncated"
+  | "seal-unparseable";
 
 export type SealCommitmentSeverity = "warning" | "error";
 
@@ -228,6 +241,28 @@ export function lintSealCommitmentSource(
   try {
     parsed = JSON.parse(source);
   } catch {
+    // A seal-named sidecar that does not parse is the case this gate exists
+    // for: a truncated or hand-edited commitment could not be evaluated, and
+    // an empty finding list would read as a clean scan. Report it as a
+    // warning (not a refusal) so the packaging gate names it without turning
+    // a JSON5/JSONC seal into a false-positive bankrupt block.
+    if (looksLikeSealFileName(pathLabel)) {
+      return {
+        schema: SEAL_COMMITMENT_SCHEMA,
+        path: pathLabel,
+        findings: [
+          finding(
+            "seal-unparseable",
+            "warning",
+            `Seal sidecar "${pathLabel}" is not valid JSON, so its commitments were not checked.`,
+            "JSON.parse failed",
+          ),
+        ],
+        looksExposed: true,
+        shouldRefuseBankrupt: false,
+        oneLineAdvice: `Seal-commitment lint could not parse "${pathLabel}"; fix or remove the corrupt seal sidecar before releasing.`,
+      };
+    }
     return {
       schema: SEAL_COMMITMENT_SCHEMA,
       path: pathLabel,
@@ -303,6 +338,21 @@ export function lintSealCommitmentSource(
     );
   }
 
+  // A declared one-way algorithm used to silence the ARX check entirely, but
+  // `oneWay` is read from the seal's own algorithm string. When the numeric
+  // salt + rounds are still present, surface that mismatch as an advisory
+  // finding rather than letting a self-declared field hide it.
+  if (revision && invertible && oneWay) {
+    findings.push(
+      finding(
+        "declared-one-way-with-arx-params",
+        "warning",
+        "Seal declares a one-way algorithm but also carries numeric scheduleSalt+rounds — verify the public revision is a real hash, not a reversible ARX digest.",
+        `algorithm=${algorithm ?? "none"} rounds/salt present`,
+      ),
+    );
+  }
+
   if (cipher && revision && (invertible || !oneWay)) {
     findings.push(
       finding(
@@ -369,6 +419,39 @@ export function lintSealCommitmentSource(
   };
 }
 
+type PinnedTextRead =
+  | { readonly kind: "ok"; readonly source: string }
+  | { readonly kind: "too-large"; readonly bytes: number }
+  | { readonly kind: "changed" };
+
+/**
+ * Read a UTF-8 target through one pinned, non-blocking descriptor. The caller
+ * already rejected non-regular targets with `statSync`; `O_NONBLOCK` keeps a
+ * swap to a FIFO from blocking, and the descriptor's `fstat` must match the
+ * stat'ed file and is the size actually read, so a file that grows after the
+ * check cannot exceed the ceiling.
+ */
+function readPinnedText(abs: string, expected: Stats, ceiling: number): PinnedTextRead {
+  const fd = openSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.dev !== expected.dev || stats.ino !== expected.ino) {
+      return { kind: "changed" };
+    }
+    if (stats.size > ceiling) return { kind: "too-large", bytes: stats.size };
+    const bytes = Buffer.allocUnsafe(stats.size);
+    let read = 0;
+    while (read < stats.size) {
+      const chunk = readSync(fd, bytes, read, stats.size - read, read);
+      if (chunk <= 0) break;
+      read += chunk;
+    }
+    return { kind: "ok", source: bytes.subarray(0, read).toString("utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Read a path and lint it as a seal/commitment sidecar.
  */
@@ -378,21 +461,62 @@ export function lintSealCommitmentFile(filePath: string): SealCommitmentReport {
     throw new Error(`seal-commitment target not found: ${abs}`);
   }
   const st = statSync(abs);
+  if (!st.isFile()) {
+    throw new Error(`seal-commitment target is not a regular file: ${abs}`);
+  }
   if (st.size > MAX_JSON_BYTES) {
     return buildOversizedSealReport(abs, st.size);
   }
-  const source = readFileSync(abs, "utf8");
-  return lintSealCommitmentSource(source, { path: abs });
+  const read = readPinnedText(abs, st, MAX_JSON_BYTES);
+  if (read.kind === "too-large") return buildOversizedSealReport(abs, read.bytes);
+  if (read.kind === "changed") {
+    throw new Error(`seal-commitment target changed while it was being read: ${abs}`);
+  }
+  return lintSealCommitmentSource(read.source, { path: abs });
 }
 
-function walkSealCandidates(dir: string): string[] {
-  return walkBounded(dir, {
+function walkSealCandidates(dir: string): {
+  readonly files: readonly string[];
+  readonly gaps: readonly string[];
+} {
+  const gaps: string[] = [];
+  const files = walkBounded(dir, {
     maxDepth: MAX_WALK_DEPTH,
     maxFiles: MAX_SEAL_FILES,
     skipDirs: SKIP_DIR_NAMES,
     skipHiddenDirs: true,
+    // A directory the walk cannot enter, one past the depth budget, or a tree
+    // with more seal sidecars than `MAX_SEAL_FILES` hides every sidecar beyond
+    // the cutoff. Without these collectors the gate answers "no seal findings"
+    // for a subtree it never finished linting.
+    onError: (gapPath) => {
+      gaps.push(gapPath);
+    },
+    onTruncated: (gapPath) => {
+      gaps.push(`${gapPath} (file cap ${MAX_SEAL_FILES})`);
+    },
     accept: (_full, name) => looksLikeSealFileName(name),
   });
+  return { files, gaps };
+}
+
+/** A clean tree and an unfinished walk must not look the same in the report. */
+function buildWalkGapReport(dir: string, gaps: readonly string[]): SealCommitmentReport {
+  return {
+    schema: SEAL_COMMITMENT_SCHEMA,
+    path: dir,
+    findings: [
+      finding(
+        "seal-walk-truncated",
+        "warning",
+        `Seal-sidecar discovery did not finish (${gaps.length} cut-off(s): unreadable, over depth, or past the ${MAX_SEAL_FILES}-file cap), so a plaintext or reversible seal beyond that point would go unreported`,
+        gaps.slice(0, 4).join(", "),
+      ),
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    oneLineAdvice: `WARNING: Seal-sidecar discovery is incomplete (${gaps.length} cut-off(s)); lint the remaining directories directly before treating the artifact as clean.`,
+  };
 }
 
 /**
@@ -409,10 +533,22 @@ export function discoverAndLintSealSidecars(
   if (st.isFile()) {
     return [lintSealCommitmentFile(abs)];
   }
-  const candidates = walkSealCandidates(abs);
+  const { files: candidates, gaps: walkGaps } = walkSealCandidates(abs);
+  const gaps = [...walkGaps];
   // Also check common build output folder names one level down even if skipped
   // as deep roots — seal.json often sits next to dist artifacts at project root.
-  return candidates.map((p) => lintSealCommitmentFile(p));
+  // A candidate that cannot be read is a gap, not a reason to lose the whole
+  // report: the walk already names unreadable directories, and a file that
+  // fails its own read must land in the same gap list.
+  const reports: SealCommitmentReport[] = [];
+  for (const p of candidates) {
+    try {
+      reports.push(lintSealCommitmentFile(p));
+    } catch (error) {
+      gaps.push(`${relative(abs, p) || p}: ${(error as Error).message}`);
+    }
+  }
+  return gaps.length > 0 ? [...reports, buildWalkGapReport(abs, gaps)] : reports;
 }
 
 /**

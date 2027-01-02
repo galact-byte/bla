@@ -5,7 +5,7 @@ export const BLA_IDENTITY = Object.freeze({
   packageAlias: "bla-shield",
   cliBinary: "bla",
   cliAlias: "bla-agents",
-  version: "3.8.0",
+  version: "3.17.0",
   slogan: "Poison -> Exhaust -> Hallucinate. Make Reverse Engineering Bankrupt Again.",
   counterpart: {
     name: "REA",
@@ -17,6 +17,22 @@ export const BLA_IDENTITY = Object.freeze({
   mcpServerName: "bla",
   skillName: "blind-llm-agents",
 });
+
+/**
+ * Version of the `--json` report envelope the CLI prints.
+ *
+ * Agents and CI gates parse these reports; naming the shape lets a consumer
+ * detect a breaking field change instead of silently reading the wrong
+ * contract.
+ */
+export const BLA_REPORT_SCHEMA_VERSION = "bla-agents-report/v1" as const;
+
+/** Attach the versioned report-envelope marker to a JSON object report. */
+export function withReportSchemaVersion<T extends object>(
+  report: T,
+): T & { schemaVersion: string } {
+  return { ...report, schemaVersion: BLA_REPORT_SCHEMA_VERSION };
+}
 
 /**
  * Exact internal resource limits & sentinels extracted from REA (`morluto/rea`):
@@ -67,7 +83,12 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
   RUST_MAX_COMMIT_HASHES: 64,
   /** Compressed `.dep-v0` section limit in `RustAuditableReader.ts` (`RUST_SECTION_BYTES`). */
   RUST_DEP_V0_SECTION_BYTES: 1_048_576,
-  /** Maximum distinct Dart AOT snapshot hashes in `FlutterPayloadScan.ts` (`MAX_SNAPSHOT_HASH_CANDIDATES`). */
+  /**
+   * Maximum distinct Dart AOT snapshot hashes in `FlutterPayloadScan.ts`.
+   * REA #14623 (7.0.0) replaced `MAX_SNAPSHOT_HASH_CANDIDATES` with the
+   * per-call `apk_limits.snapshot_hash_candidates` budget
+   * (`FLUTTER_APK_LIMIT_BOUNDS.snapshot_hash_candidates.default_value` = 64).
+   */
   DART_MAX_SNAPSHOT_HASH_CANDIDATES: 64,
   /** Maximum toolchain lines in `FlutterPayloadScan.ts` (`MAX_TOOLCHAIN_LINES`). */
   DART_MAX_TOOLCHAIN_LINES: 4,
@@ -123,7 +144,12 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
   EVM_OUTPUT_BYTES: 16_777_216,
   /** EVM interface diagnostic capture ceiling (`EVM_INTERFACE_LIMITS.diagnosticBytes` = 1 MiB). */
   EVM_DIAGNOSTIC_BYTES: 1_048_576,
-  /** tshark JSON decode ceiling (`TSHARK_JSON_MAX_BYTES` = 8 MiB in `src/pcap/PcapOutput.ts`). */
+  /**
+   * tshark JSON decode ceiling. REA #14280 (7.0.0) replaced the fixed
+   * `TSHARK_JSON_MAX_BYTES` in `src/pcap/PcapOutput.ts` with the per-call
+   * `producer_limits.output_bytes` default (`PCAP_PRODUCER_LIMITS.output_bytes`
+   * = 8 MiB in `src/domain/pcap/pcapAnalysis.ts`, raisable to 128 MiB).
+   */
   PCAP_TSHARK_JSON_MAX_BYTES: 8_388_608,
   /** GPU retained report budget (`GPU_REPORT_BYTES` = 16 MiB in `src/gpu/GpuSource.ts`). */
   GPU_REPORT_BYTES: 16_777_216,
@@ -151,7 +177,11 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
   ANDROID_JNI_FACTS_BYTES: 16_777_216,
   ANDROID_JNI_LIBRARY_ENTRIES: 100_000,
   ANDROID_JNI_LIBRARIES: 2_048,
-  /** Native export inventory row ceiling (`MAX_NATIVE_EXPORT_ROWS` in `nativeExports.ts`). */
+  /**
+   * Native export inventory row ceiling (`nativeExports.ts`). REA #14658 (7.0.0)
+   * renamed `MAX_NATIVE_EXPORT_ROWS` to `DEFAULT_NATIVE_EXPORT_ROWS` and exposed
+   * it as the per-call `max_entries` budget (default 262,144).
+   */
   MAX_NATIVE_EXPORT_ROWS: 262_144,
   /**
    * AndroidManifest component inventory bounds (`ANDROID_MANIFEST_LIMITS` in
@@ -177,7 +207,10 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
   ANDROID_XREF_TEXT_BYTES: 8_387_584,
   /**
    * Bun standalone module-graph reader (`BunModuleGraphLayout.ts` /
-   * `BunStandaloneArtifactReader.ts`, REA #6998).
+   * `BunStandaloneArtifactReader.ts`, REA #6998). Since REA #14620 (7.0.0) the
+   * logical-path caps live in `DEFAULT_BUN_READER_LIMITS.path_parts` /
+   * `path_nodes` (Deno carries the same two values in
+   * `DEFAULT_DENO_READER_LIMITS`), which `verify:rea` asserts.
    */
   BUN_RECORD_BYTES_1_3_3: 36,
   BUN_RECORD_BYTES_1_3_9: 52,
@@ -271,9 +304,24 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
    * exceed the default 524,288 allowance would bloat and risk perturbing
    * real member-mutation behavior of the protected program, and the caller
    * can raise the cap to 8,388,608.
+   *
+   * REA #14153 (merged 2026-11-23, shipped in REA 7.0.0) added a *per-query*
+   * state budget on top of this unchanged per-source allowance:
+   * `queryStateBudget = alias_selections * QUERY_STATES_PER_ALIAS_SELECTION`
+   * (`javascriptSemanticMemberMutations.ts`), i.e. `512 × 8 = 4,096` at the
+   * default `semantic_precision.alias_selections`. A single dense alias query
+   * that outgrows that budget is no longer refused: REA re-runs it as a
+   * site-less whole-object escape, records the `alias-selections` resource
+   * limit (coverage `partial`), and shares the collapsed answer with later
+   * queries. Dense alias clusters therefore degrade to `partial` instead of
+   * exhausting the per-source allowance and refusing the source.
    */
   JAVASCRIPT_MEMBER_MUTATION_ALIAS_STATES: 524_288,
   JAVASCRIPT_MEMBER_MUTATION_ALIAS_STATES_MAX: 8_388_608,
+  /** Per-query multiplier (`QUERY_STATES_PER_ALIAS_SELECTION`, REA #14153 / 7.0.0). */
+  JAVASCRIPT_MEMBER_MUTATION_QUERY_STATES_PER_ALIAS_SELECTION: 8,
+  /** Default per-query budget (`512 alias_selections × 8`), after which REA escapes whole objects. */
+  JAVASCRIPT_MEMBER_MUTATION_QUERY_STATE_BUDGET_DEFAULT: 4_096,
   /**
    * SQLite owned-worker JS heap ceiling (`SqliteDatabaseLimits.ts`,
    * advertised as `SQLITE_WORKER_HEAP_BYTES` / `workerHeapMiB` on tip
@@ -424,4 +472,45 @@ export const REA_INTERNAL_LIMITS = Object.freeze({
   UEFI_FIRMWARE_SCAN_RECORDS: 100_000,
   UEFI_FIRMWARE_DECODED_BYTES: 128 * 1024 * 1024,
   ZSTD_MAX_FRAMES: 4_096,
+  /**
+   * REA 7.0.0–7.2.0 honesty catalog (verified read-only against upstream tip
+   * `dc5ba7664eaccba1a75c2e1e3402f5a32ade885a`, 2026-12-24; latest release
+   * `rea-agents-7.2.0`, 2026-12-17). That commit is also `REA_PINNED_REVISION`
+   * in `.github/workflows/rea-drift.yml`, so the scheduled drift gate checks
+   * this catalog against the exact tree it was reconciled on.
+   *
+   * None of these is a plantable densify trip target:
+   *
+   * - `artifact.member_count` (`artifactReaderLimits.ts` /
+   *   `config/artifactMemberCount.ts`, REA #14650, merged 2026-11-26, shipped
+   *   in 7.0.0) is a session-settable archive member budget (runtime setting
+   *   `artifact.member_count` via `update_analysis_settings`, env
+   *   `REA_ARTIFACT_MEMBER_COUNT`, default 100,000, range 1..2,147,483,647).
+   *   On tip `dc5ba7664` it backs eight per-call `artifact_limits` fields:
+   *   `bun.module_count`, `dotnet_bundle.entry_count`, `node_sea.asset_count`,
+   *   `deno.vfs_entries`, `zip.member_count`, `ar.header_count`,
+   *   `dotnet_resources.resource_count`, and `dotnet_assembly.resource_count`.
+   *   Padding an archive past 100,000 members would bloat or break the
+   *   container, and the caller raises the setting in one call.
+   * - Generic printable-strings lister (`src/domain/native/fileStrings.ts`,
+   *   REA #17010, shipped in 7.2.0): scans any local file as UTF-8 /
+   *   UTF-16LE / UTF-16BE with a caller-selected `min_length` (default 4,
+   *   range 1..4,096), retaining up to 32,768 strings per window and 256
+   *   characters per value. It is an inspection surface, not a budget to
+   *   trip — it makes any fixed `[BLA-*]` marker or fixed internal stem
+   *   trivially greppable inside REA itself, which is why BLA seed-derives
+   *   emitted identifiers instead of trying to exhaust the lister.
+   * - Upstream scope notes (verified via `gh api` on 2026-12-24): REA
+   *   declined `#9317` ("[Design] Add bypass for BLA", closed not_planned
+   *   2026-11-15) and closed `#9484` (tensor facts past opaque metadata
+   *   nesting) unmerged on 2026-12-14, so REA core does not ship a BLA
+   *   bypass; `#9337` (primitive-candidate stride sampling), `#9307`
+   *   (obligation over-generation retire disposition), and `#10558`
+   *   (`antidote` / `canonicalize_artifact`) remain open watch-items.
+   */
+  ARTIFACT_MEMBER_COUNT_DEFAULT: 100_000,
+  ARTIFACT_MEMBER_COUNT_MAX: 2_147_483_647,
+  FILE_STRINGS_MIN_LENGTH_DEFAULT: 4,
+  FILE_STRINGS_MAX_RESULTS: 32_768,
+  FILE_STRINGS_MAX_VALUE_CHARS: 256,
 });

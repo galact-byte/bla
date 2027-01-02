@@ -144,20 +144,20 @@ BLA modeled projections ko live measurements se alag rakhta hai. Neeche `main` (
 | **4. WebAssembly Crypto Kernel (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ Pass |
 | **5. Native ELF64 Rust/Go/Electron/Dart Binary** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ Pass |
 | **6. Local SQLite Entitlement Database (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ Pass |
-| **7. Proprietary Edge AI Model (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ Pass |
+| **7. Proprietary Edge AI Model (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ Pass |
 | **8. Android Dalvik Bytecode (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ Pass |
 | **9. Apple Bundle PropertyList (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ Pass |
-| **10. .NET Managed CLR Assembly (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ Pass |
+| **10. .NET Managed CLR Assembly (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ Pass |
 | **11. Erlang/OTP BEAM Module (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ Pass |
 | **12. EVM Contract Bytecode (Solidity metadata)** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ Pass |
 | **13. libpcap Network Capture (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ Pass |
-| **14. NVIDIA PTX Text Module (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ Pass |
+| **14. NVIDIA PTX Text Module (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ Pass |
 | **15. JavaScript Entitlement String Table (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ Pass |
-| **16. GGUF Model Metadata (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ Pass |
+| **16. GGUF Model Metadata (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ Pass |
 
 ### Engineering Overhead (Measured)
 
-21-module JS fixture (61,142 B source) par interleaved A/B benchmarking (PR #344) ne `bankrupt` par build p50 wall time ko 36.3% (2,169.73 → 1,381.48 ms) aur `balanced` par 35.9% (981.79 → 628.92 ms) kam kar diya, jabke output byte-identical tha. Process startup + execution unhardened par 52.5 ms measure hua, jabke `balanced` par 64.6 ms (paired ratio 1.16×) aur `bankrupt` par 63.9 ms (1.32×) raha — yaani har short-lived CLI process ke liye taqreeban 11–12 ms ka one-time preamble cost. Emitted artifact size 5,000,060 B (81.8×) tha. CI Ubuntu (Node 22.23.4 aur 24), macOS (Node 24) aur Windows (Node 24) par 249 test files (1,725+ tests) chalata hai. Build numbers reproduce karne ke liye: `node scripts/bench-harden.mjs --intensity=bankrupt --runs=5`.
+21-module JS fixture (61,142 B source) par interleaved A/B benchmarking (PR #344) ne `bankrupt` par build p50 wall time ko 36.3% (2,169.73 → 1,381.48 ms) aur `balanced` par 35.9% (981.79 → 628.92 ms) kam kar diya, jabke output byte-identical tha. Process startup + execution unhardened par 52.5 ms measure hua, jabke `balanced` par 64.6 ms (paired ratio 1.16×) aur `bankrupt` par 63.9 ms (1.32×) raha — yaani har short-lived CLI process ke liye taqreeban 11–12 ms ka one-time preamble cost. Emitted artifact size 5,000,060 B (81.8×) tha. Build numbers reproduce karne ke liye: `node scripts/bench-harden.mjs --intensity=bankrupt --runs=5`.
 
 ### Black-Box Agent Red-Blue Evaluation aur Real-Agent Baseline
 
@@ -211,7 +211,7 @@ Kabhi nahi. Tamam operations 100% locally aap ki machine par run hote hain.
 ## Documentation
 
 - [Installation aur agent setup](../installation.md)
-- [CLI aur 31-tool MCP catalog](../cli-and-mcp.md)
+- [CLI aur 32-tool MCP catalog](../cli-and-mcp.md)
 - [Counter-REA technical defense matrix](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [Empirical REA aur red-blue report](../redteam/empirical-rea-validation.md)
 - [Disclaimer](../../DISCLAIMER.md) · [MIT License](../../LICENSE)

@@ -148,20 +148,20 @@ npx bla-agents benchmark
 | **4. WebAssembly kripto çekirdeği (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ Geçti |
 | **5. Yerel ELF64 Rust/Go/Electron/Dart ikilisi** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ Geçti |
 | **6. Yerel SQLite yetki veritabanı (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ Geçti |
-| **7. Tescilli uç yapay zeka modeli (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ Geçti |
+| **7. Tescilli uç yapay zeka modeli (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ Geçti |
 | **8. Android Dalvik bayt kodu (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ Geçti |
 | **9. Apple paket PropertyList'i (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ Geçti |
-| **10. .NET yönetilen CLR derlemesi (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ Geçti |
+| **10. .NET yönetilen CLR derlemesi (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ Geçti |
 | **11. Erlang/OTP BEAM modülü (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ Geçti |
 | **12. EVM sözleşme bayt kodu (Solidity meta verileri)** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ Geçti |
 | **13. libpcap ağ yakalama (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ Geçti |
-| **14. NVIDIA PTX metin modülü (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ Geçti |
+| **14. NVIDIA PTX metin modülü (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ Geçti |
 | **15. JavaScript yetki dize tablosu (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ Geçti |
-| **16. GGUF model meta verileri (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ Geçti |
+| **16. GGUF model meta verileri (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ Geçti |
 
 ### Mühendislik ek yükü (ölçülen)
 
-21 modüllü bir JS fikstüründe (61,142 B kaynak kod), aralıklı A/B kıyaslaması (PR #344), bayt baytına özdeş çıktıyla derleme p50 duvar süresini `bankrupt` modunda %36,3 (2,169.73 → 1,381.48 ms) ve `balanced` modunda %35,9 (981.79 → 628.92 ms) oranında azalttı. Süreç başlatma + yürütme, korumasız 52.5 ms'ye karşılık `balanced` modunda 64.6 ms (eşleştirilmiş oran 1.16×) ve `bankrupt` modunda 63.9 ms (1.32×) ölçüldü — kısa ömürlü CLI süreci başına yaklaşık 11–12 ms tek seferlik ön ek maliyeti. Üretilen çıktı boyutu 5,000,060 B (81.8×) oldu. CI; Ubuntu (Node 22.23.4 ve 24), macOS (Node 24) ve Windows (Node 24) üzerinde 249 test dosyasını (1,725+ test) çalıştırır. Derleme sayılarını şununla yeniden üretin:
+21 modüllü bir JS fikstüründe (61,142 B kaynak kod), aralıklı A/B kıyaslaması (PR #344), bayt baytına özdeş çıktıyla derleme p50 duvar süresini `bankrupt` modunda %36,3 (2,169.73 → 1,381.48 ms) ve `balanced` modunda %35,9 (981.79 → 628.92 ms) oranında azalttı. Süreç başlatma + yürütme, korumasız 52.5 ms'ye karşılık `balanced` modunda 64.6 ms (eşleştirilmiş oran 1.16×) ve `bankrupt` modunda 63.9 ms (1.32×) ölçüldü — kısa ömürlü CLI süreci başına yaklaşık 11–12 ms tek seferlik ön ek maliyeti. Üretilen çıktı boyutu 5,000,060 B (81.8×) oldu. Derleme sayılarını şununla yeniden üretin:
 
 ```bash
 node scripts/bench-harden.mjs --intensity=bankrupt --runs=5
@@ -219,7 +219,7 @@ Asla. Tüm işlemler makinenizde %100 yerel olarak çalışır.
 ## Dokümantasyon
 
 - [Kurulum ve ajan yapılandırması](../installation.md)
-- [CLI ve 31 araçlı MCP kataloğu](../cli-and-mcp.md)
+- [CLI ve 32 araçlı MCP kataloğu](../cli-and-mcp.md)
 - [Counter-REA teknik savunma matrisi](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [Ampirik REA ve Red-Blue raporu](../redteam/empirical-rea-validation.md)
 - [Sorumluluk reddi](../../DISCLAIMER.md) · [MIT Lisansı](../../LICENSE)

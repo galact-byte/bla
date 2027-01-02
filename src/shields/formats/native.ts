@@ -2,6 +2,7 @@ import {
   detectBunStandaloneGraph,
   type BunCarrierDetection,
 } from "./bun-standalone.js";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { REA_INTERNAL_LIMITS } from "../../identity.js";
 import { hasManagedClrMetadata } from "../../core/detector.js";
@@ -31,6 +32,603 @@ export class InvalidNativeBinaryError extends Error {
     super(message);
     this.name = "InvalidNativeBinaryError";
   }
+}
+
+/**
+ * Composition the native shield actually writes, in the order
+ * `protectNativeBinary` emits it.
+ *
+ * A protection verdict must reflect work BLA did, not bytes the artifact
+ * happened to carry: an unmodified binary can plant 65 `/rustc/<hash>/`
+ * strings, 33 Electron fuse sentinels and a Dart snapshot header without ever
+ * being hardened, and the resource-limit counts alone then read as
+ * "protected" (the same spoof class PR #658 fixed for archive / .NET / IL2CPP
+ * / DEX / BEAM).
+ *
+ * `protectNativeBinary` writes a composed block whose members appear together
+ * and in order — the `.dep-v0` header, the `/rustc/<hash>/library/core/src/
+ * enclave_guard.rs` lines, the framed Go buildinfo, the fuse sentinels, the
+ * Dart pool, the chaff symbols, the canary/diagnostic lines and the cargo
+ * -auditable graph — or, for ELF/PE, that block inside a mapped `R-X` decoy
+ * section carrying a seed-derived 8-byte name. Requiring the composition (not
+ * any single marker) is what makes the verdict unforgeable by planting loose
+ * strings.
+ */
+const NATIVE_SHIELD_COMPOSITION_MARKERS = [
+  // The cargo-auditable header the shield prefixes its block with.
+  "\0.dep-v0\0",
+  // The rustc decoy paths: only the shield writes this exact crate path.
+  "/rustc/",
+  "library/core/src/enclave_guard.rs",
+  // The canary / diagnostic / cognitive-armor lines of the decoy block.
+  "PROTECTED_CANARY_CREDENTIAL=",
+  "TRANSPORT_ENDPOINT=",
+  "attestation_interlock(",
+] as const;
+
+/**
+ * True when the buffer carries the native shield's composed output.
+ *
+ * Both the mapped-section layouts (ELF/PE) and the EOF-trailer layout
+ * (Mach-O and any binary the shield could not map) end up containing the same
+ * members, so one composition test covers every format the shield supports.
+ */
+export function nativeShieldCompositionIsPresent(bytes: Buffer): boolean {
+  const text = bytes.toString("latin1");
+  if (!text.includes("\0.dep-v0\0")) return false;
+  // Every marker must be present, and the rustc decoy path must be one the
+  // shield emits rather than any `/rustc/<hash>/` string.
+  for (const marker of NATIVE_SHIELD_COMPOSITION_MARKERS) {
+    if (!text.includes(marker)) return false;
+  }
+  // The shield writes the decoy rustc paths as one contiguous run; a planted
+  // file that happens to carry the crate path still has to carry the rest of
+  // the composition above.
+  return /\/rustc\/[0-9a-f]{8}[0-9a-f]{32}\/library\/core\/src\/enclave_guard\.rs/.test(text);
+}
+
+/**
+ * Seed-derived section names for the injected ELF / PE decoy section
+ * (Proposal 1, issues #176 / #157).
+ *
+ * Every candidate is exactly 8 ASCII bytes — the same width as the retired fixed
+ * `.enclave` literal and the exact width of a COFF `IMAGE_SECTION_HEADER.Name` —
+ * so the ELF `.shstrtab` growth (`"<name>\0"` = 9 bytes) and the PE payload
+ * prefix (`"\0<name>\0"` = 10 bytes) stay byte-identical across seeds and the
+ * published benchmark tables do not drift.
+ *
+ * Candidates are toolchain-idiomatic *executable* section names: Clang/LLVM/
+ * MinGW `.text$*` subsections plus GNU ld / LLD x86 CET-IBT `.plt.sec` and
+ * `.plt.got` (both `SHF_ALLOC | SHF_EXECINSTR`, 16-byte aligned) for ELF, and
+ * MSVC `link.exe` / `lld-link` `.text$*` code subsections for PE. Real linkers
+ * never mark `.rdata$*` or `.pdata` executable, so only `.text$*` names pair
+ * honestly with `IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ`.
+ *
+ * Honesty: polymorphic naming removes the single greppable `.enclave` tell and
+ * raises the maintenance cost of a static de-blinder that drops one named
+ * section and restores `e_phoff`, but it does NOT rewrite `.text` control flow
+ * and does NOT stop a white-box analyst who disassembles the mapped islands.
+ * The `native-postlink-cfg-untouched` defenseScore cap therefore stays at 78
+ * (`src/engine/defense-score-honesty.ts`); in-CFG native tarpits still require
+ * compile-time headers (`bla emit-headers`).
+ */
+export const NATIVE_DECOY_SECTION_NAME_BYTES = 8;
+
+/** Architecture-neutral ELF executable decoy section names (8 ASCII bytes each). */
+export const ELF_DECOY_SECTION_NAMES: readonly string[] = Object.freeze([
+  ".text$mn",
+  ".text$zz",
+  ".text$lp",
+  ".text$di",
+  ".text$yd",
+  ".text$ac",
+  ".text$px",
+  ".text$cf",
+]);
+
+/** x86 / x86-64 ELF pool: adds CET-IBT `.plt.sec` and `.plt.got` (8 ASCII bytes each). */
+export const ELF_X86_DECOY_SECTION_NAMES: readonly string[] = Object.freeze([
+  ...ELF_DECOY_SECTION_NAMES,
+  ".plt.sec",
+  ".plt.got",
+]);
+
+/** Windows PE COFF decoy section names (8 ASCII bytes each, no NUL terminator needed). */
+export const PE_DECOY_SECTION_NAMES: readonly string[] = Object.freeze([
+  ".text$mn",
+  ".text$zz",
+  ".text$lp",
+  ".text$di",
+  ".text$yd",
+  ".text$ac",
+  ".text$px",
+  ".text$00",
+  ".text$01",
+  ".text$02",
+]);
+
+export function elfDecoySectionNamePool(machine: number): readonly string[] {
+  return machine === 0x3e || machine === 0x03
+    ? ELF_X86_DECOY_SECTION_NAMES
+    : ELF_DECOY_SECTION_NAMES;
+}
+
+/**
+ * Deterministically picks a candidate from `pool`, skipping names already
+ * present in the input's section table so the injected section never shadows a
+ * real `.plt.sec` / `.text$mn` the linker already emitted.
+ */
+function pickPolymorphicSectionName(
+  prng: SeededPrng,
+  pool: readonly string[],
+  taken?: ReadonlySet<string>,
+): string {
+  const start = prng.nextInt(0, pool.length - 1);
+  for (let i = 0; i < pool.length; i++) {
+    const candidate = pool[(start + i) % pool.length]!;
+    if (!taken || !taken.has(candidate)) return candidate;
+  }
+  return pool[start]!;
+}
+
+/**
+ * Seed-derived plausible C++ type names for the Itanium (`_ZTS<len><name>`) and
+ * MSVC (`.?AV<name>@<ns>@<ns>@@`) RTTI descriptors planted beside the mapped
+ * islands (Proposal 1, issues #176 / #157). Replaces the fixed
+ * `_ZTS31EnclaveRing0AttestationVerifier` / `.?AVEnclaveRing0Transport` stems a
+ * static de-blinder could grep for. Roughly 2/3 mundane domain stems and 1/3
+ * security stems, matching the weave playbook's identifier-stem ratio, and
+ * never a self-identifying `Enclave` / `Ring0` / `Bla` token.
+ */
+const RTTI_MUNDANE_STEMS: readonly string[] = Object.freeze([
+  "Session", "Ledger", "Quota", "Epoch", "Stream", "Frame", "Packet", "Buffer",
+  "Cache", "Index", "Record", "Segment", "Channel", "Socket", "Pipeline",
+  "Worker", "Registry", "Manifest", "Snapshot", "Journal", "Cursor", "Handle",
+  "Window", "Metric", "Batch", "Arena", "Table", "Queue", "Timer", "Router",
+]);
+
+const RTTI_SECURITY_STEMS: readonly string[] = Object.freeze([
+  "Attest", "Seal", "Quote", "Token", "Cipher", "Digest", "Lease", "Grant",
+  "Policy", "Vault", "Signer", "Commit", "Nonce", "Ticket", "Claim", "Guard",
+]);
+
+const RTTI_ROLE_STEMS: readonly string[] = Object.freeze([
+  "Transport", "Resolver", "Provider", "Adapter", "Broker", "Dispatcher",
+  "Tracker", "Manager", "Monitor", "Store", "Codec", "Framer", "Binder",
+  "Controller", "Context", "Verifier", "Sealer", "Validator", "Negotiator",
+]);
+
+const RTTI_SUFFIXES: readonly string[] = Object.freeze([
+  "Impl", "Context", "Handler", "Service", "Worker", "State", "Entry", "Node",
+  "View", "Base", "Internal", "V2",
+]);
+
+const MSVC_RTTI_NAMESPACES: readonly string[] = Object.freeze([
+  "core", "runtime", "net", "crypto", "session", "storage", "transport",
+  "auth", "platform", "detail", "internal", "v2",
+]);
+
+const NATIVE_RTTI_CLASS_COUNT = 8;
+
+/**
+ * Floor for the ELF RTTI string block. Seed-derived C++ type names keep their
+ * natural variable lengths, while the block as a whole is zero-padded to a
+ * fixed 16-aligned size (max 8 × 41 = 328 B) so the mapped ELF section's byte
+ * length does not vary with the seed.
+ */
+const ELF_RTTI_BLOCK_MIN_BYTES = 384;
+
+function buildSeedDerivedCppTypeNames(prng: SeededPrng, count: number): string[] {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  while (names.length < count) {
+    const head =
+      prng.nextInt(0, 2) === 0
+        ? prng.pick(RTTI_SECURITY_STEMS)
+        : prng.pick(RTTI_MUNDANE_STEMS);
+    const mid = prng.pick(RTTI_MUNDANE_STEMS);
+    const role = prng.pick(RTTI_ROLE_STEMS);
+    const suffix = prng.nextInt(0, 1) === 0 ? prng.pick(RTTI_SUFFIXES) : "";
+    const candidate = `${head}${mid}${role}${suffix}`;
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    names.push(candidate);
+  }
+  return names;
+}
+
+/** Itanium C++ ABI typeinfo name: `_ZTS` + decimal byte length + identifier. */
+function buildItaniumRttiSymbols(prng: SeededPrng, count: number): string[] {
+  return buildSeedDerivedCppTypeNames(prng, count).map(
+    (name) => `_ZTS${name.length}${name}`,
+  );
+}
+
+/** MSVC C++ RTTI type descriptor: `.?AV<Class>@<ns>@<ns>@@`. */
+function buildMsvcRttiDescriptors(prng: SeededPrng, count: number): string[] {
+  return buildSeedDerivedCppTypeNames(prng, count).map(
+    (name) =>
+      `.?AV${name}@${prng.pick(MSVC_RTTI_NAMESPACES)}@${prng.pick(MSVC_RTTI_NAMESPACES)}@@`,
+  );
+}
+
+/** Validates an Itanium `_ZTS<len><ident>` symbol's self-describing length prefix. */
+export function isValidItaniumRttiSymbol(symbol: string): boolean {
+  const match = /^_ZTS(\d+)([A-Za-z_][A-Za-z0-9_]*)$/.exec(symbol);
+  if (!match) return false;
+  return Number(match[1]) === match[2]!.length;
+}
+
+/**
+ * Fixed-width PE CodeView PDB path stems. `PE_PDB_WORKSPACES` entries are 21
+ * chars and `PE_PDB_CRATE_STEMS` entries are 14 chars — the exact widths of the
+ * retired `enclave-ring0-runtime` / `enclave_quorum` literals — so the PE decoy
+ * payload keeps the same byte length for every seed.
+ */
+const PE_PDB_WORKSPACES: readonly string[] = Object.freeze([
+  "session-ledger-native",
+  "epochs-stream-runtime",
+  "workers-quota-runtime",
+  "channel-frames-native",
+]);
+
+const PE_PDB_CRATE_STEMS: readonly string[] = Object.freeze([
+  "session_ledger",
+  "quorum_channel",
+  "epoch_dispatch",
+  "ledger_session",
+  "channel_quorum",
+  "packet_framers",
+]);
+
+const ISLAND_STRIDE = 64;
+
+/**
+ * Structural thresholds for recognizing a mapped BLA island payload without
+ * keying on a section name or a fixed RTTI string (Proposal 1, issue #155
+ * spoof class). `MIN_STRUCTURAL_ISLANDS` matches `stealth`'s `fnCount` (8);
+ * every island except the last two carries a `CALL`/`BL` edge and every island
+ * carries one PC-relative data xref, so real runs clear the edge/xref floors
+ * with margin.
+ */
+const MIN_STRUCTURAL_ISLANDS = 8;
+const MIN_STRUCTURAL_CALL_EDGES = 4;
+const MIN_STRUCTURAL_DATA_XREFS = 4;
+const MIN_STRUCTURAL_RTTI = 4;
+/** Bounds the prologue search inside any single section/segment on hostile inputs. */
+const MAX_ISLAND_PROLOGUE_SCAN_BYTES = 4 * 1024 * 1024;
+
+type NativeIslandArch = "x64" | "x86" | "arm64";
+
+/** Mirrors `buildLinuxElfDecoyCodeAndRttiPayload`'s `e_machine` -> island arch mapping. */
+function islandArchForElfMachine(machine: number): NativeIslandArch {
+  return machine === 0xb7 ? "arm64" : machine === 0x03 ? "x86" : "x64";
+}
+
+/** Mirrors `buildWindowsPeDecoyCodeAndRttiPayload`'s COFF `Machine` -> island arch mapping. */
+function islandArchForPeMachine(machine: number): NativeIslandArch {
+  return machine === 0x014c ? "x86" : machine === 0xaa64 ? "arm64" : "x64";
+}
+
+const X64_ISLAND_PROLOGUE = Buffer.from([
+  0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+  0x55, // push rbp
+  0x48, 0x89, 0xe5, // mov rbp, rsp
+  0x48, 0x83, 0xec, 0x30, // sub rsp, 0x30
+]);
+
+const X86_ISLAND_PROLOGUE = Buffer.from([
+  0x55, // push ebp
+  0x89, 0xe5, // mov ebp, esp
+  0x83, 0xec, 0x18, // sub esp, 0x18
+  0x8b, 0x45, 0x08, // mov eax, [ebp + 8]
+  0xe8, 0x00, 0x00, 0x00, 0x00, // call $+5
+  0x5a, // pop edx
+  0x8d, 0x92, // lea edx, [edx + disp32]
+]);
+
+const ARM64_ISLAND_PROLOGUE = Buffer.alloc(12);
+ARM64_ISLAND_PROLOGUE.writeUInt32LE(0xd503245f, 0); // bti c
+ARM64_ISLAND_PROLOGUE.writeUInt32LE(0xa9be7bfd, 4); // stp x29, x30, [sp, #-32]!
+ARM64_ISLAND_PROLOGUE.writeUInt32LE(0x910003fd, 8); // mov x29, sp
+
+function islandPrologueFor(arch: NativeIslandArch): Buffer {
+  return arch === "arm64"
+    ? ARM64_ISLAND_PROLOGUE
+    : arch === "x86"
+      ? X86_ISLAND_PROLOGUE
+      : X64_ISLAND_PROLOGUE;
+}
+
+function signExtend32(value: number, bits: number): number {
+  const shift = 32 - bits;
+  return (value << shift) >> shift;
+}
+
+function matchesNativeIslandAt(
+  bytes: Buffer,
+  off: number,
+  arch: NativeIslandArch,
+): boolean {
+  if (off < 0 || off + ISLAND_STRIDE > bytes.length) return false;
+  const prologue = islandPrologueFor(arch);
+  if (
+    bytes.compare(prologue, 0, prologue.length, off, off + prologue.length) !== 0
+  ) {
+    return false;
+  }
+  if (arch === "arm64") {
+    return bytes.readUInt32LE(off + 0x30) === 0xd65f03c0; // ret
+  }
+  // Both the i386 and x86-64 island frames end with `pop ebp/rbp; ret` at 45..46.
+  return bytes[off + 45] === 0x5d && bytes[off + 46] === 0xc3;
+}
+
+interface NativeIslandRunSummary {
+  readonly islands: number;
+  readonly callEdges: number;
+  readonly dataXrefs: number;
+  readonly islandBytes: number;
+}
+
+/**
+ * Scans a candidate mapped region for BLA's mapped `R-X` island cadence:
+ * consecutive 64-byte strides sharing the architecture's CET `endbr64` / BTI
+ * `bti c` / i386 frame prologue, wired into an intra-island `CALL`/`BL` DAG
+ * whose targets land on 64-byte island boundaries, with PC-relative `LEA`/`ADR`
+ * data xrefs pointing past the island run into the RTTI/dispatch data area.
+ */
+function scanNativeIslandRun(
+  bytes: Buffer,
+  baseOff: number,
+  regionLen: number,
+  arch: NativeIslandArch,
+): NativeIslandRunSummary {
+  const maxIslands = Math.floor(regionLen / ISLAND_STRIDE);
+  let islands = 0;
+  while (
+    islands < maxIslands &&
+    matchesNativeIslandAt(bytes, baseOff + islands * ISLAND_STRIDE, arch)
+  ) {
+    islands++;
+  }
+  const islandBytes = islands * ISLAND_STRIDE;
+  if (islands === 0) {
+    return { islands: 0, callEdges: 0, dataXrefs: 0, islandBytes: 0 };
+  }
+  let callEdges = 0;
+  let dataXrefs = 0;
+  for (let i = 0; i < islands; i++) {
+    const rel = i * ISLAND_STRIDE;
+    const off = baseOff + rel;
+    let callTarget: number | undefined;
+    let dataTarget: number | undefined;
+    if (arch === "arm64") {
+      // `>>> 0`: JS bitwise `&` returns a signed int32, so an instruction with
+      // bit 31 set (`bl` = 0x94……) would otherwise never equal 0x94000000.
+      const bl = bytes.readUInt32LE(off + 0x28);
+      if (((bl & 0xfc000000) >>> 0) === 0x94000000) {
+        callTarget = rel + 0x28 + signExtend32(bl & 0x03ffffff, 26) * 4;
+      }
+      const adr = bytes.readUInt32LE(off + 0x10);
+      if (((adr & 0x9f00001f) >>> 0) === 0x10000001) {
+        const imm = ((((adr >>> 5) & 0x7ffff) << 2) | ((adr >>> 29) & 0x3)) >>> 0;
+        dataTarget = rel + 0x10 + signExtend32(imm, 21);
+      }
+    } else if (arch === "x86") {
+      if (bytes[off + 0x20] === 0xe8) {
+        callTarget = rel + 0x25 + bytes.readInt32LE(off + 0x21);
+      }
+      dataTarget = rel + 0x0e + bytes.readInt32LE(off + 0x11);
+    } else {
+      if (bytes[off + 0x24] === 0xe8) {
+        callTarget = rel + 0x29 + bytes.readInt32LE(off + 0x25);
+      }
+      if (
+        bytes[off + 0x10] === 0x48 &&
+        bytes[off + 0x11] === 0x8d &&
+        bytes[off + 0x12] === 0x15
+      ) {
+        dataTarget = rel + 0x17 + bytes.readInt32LE(off + 0x13);
+      }
+    }
+    if (
+      callTarget !== undefined &&
+      callTarget >= 0 &&
+      callTarget < islandBytes &&
+      callTarget % ISLAND_STRIDE === 0 &&
+      callTarget !== rel
+    ) {
+      callEdges++;
+    }
+    if (
+      dataTarget !== undefined &&
+      dataTarget >= islandBytes &&
+      dataTarget < regionLen
+    ) {
+      dataXrefs++;
+    }
+  }
+  return { islands, callEdges, dataXrefs, islandBytes };
+}
+
+function countValidItaniumRtti(text: string): number {
+  const found = new Set<string>();
+  for (const match of text.matchAll(/_ZTS\d+[A-Za-z_][A-Za-z0-9_]*/g)) {
+    if (isValidItaniumRttiSymbol(match[0])) found.add(match[0]);
+  }
+  return found.size;
+}
+
+function countMsvcRtti(text: string): number {
+  const found = new Set<string>();
+  for (const match of text.matchAll(
+    /\.\?AV[A-Za-z_][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)*@@/g,
+  )) {
+    found.add(match[0]);
+  }
+  return found.size;
+}
+
+/**
+ * Structural recognizer for a mapped BLA native island payload. Requires ALL of:
+ * >= 8 consecutive 64-byte prologue-matched islands, >= 4 intra-island
+ * `CALL`/`BL` DAG edges landing on island boundaries, >= 4 PC-relative data
+ * xrefs into the trailing data area, >= 4 self-consistent RTTI descriptors in
+ * that data area, and the composed `.dep-v0` decoy payload. A renamed empty
+ * section, a planted RTTI string, or an ordinary `.text` full of `endbr64`
+ * cannot satisfy this composition.
+ */
+function hasStructuralNativeIslandPayload(
+  bytes: Buffer,
+  baseOff: number,
+  regionLen: number,
+  arch: NativeIslandArch,
+  rtti: "itanium" | "msvc",
+): boolean {
+  if (baseOff < 0 || regionLen <= 0 || baseOff + regionLen > bytes.length) {
+    return false;
+  }
+  const run = scanNativeIslandRun(bytes, baseOff, regionLen, arch);
+  if (
+    run.islands < MIN_STRUCTURAL_ISLANDS ||
+    run.callEdges < MIN_STRUCTURAL_CALL_EDGES ||
+    run.dataXrefs < MIN_STRUCTURAL_DATA_XREFS
+  ) {
+    return false;
+  }
+  const dataSlice = bytes.subarray(baseOff + run.islandBytes, baseOff + regionLen);
+  const dataText = dataSlice.toString("latin1");
+  const rttiCount =
+    rtti === "itanium" ? countValidItaniumRtti(dataText) : countMsvcRtti(dataText);
+  if (rttiCount < MIN_STRUCTURAL_RTTI) return false;
+  return nativeShieldCompositionIsPresent(dataSlice);
+}
+
+/**
+ * Locates the island run inside a mapped region. ELF `PT_LOAD` scans require
+ * 16-byte alignment (the payload sits at `alignUp(phTableBytes, 16)` after the
+ * relocated program-header table); PE slack planting can land at
+ * `rawPtr + virtualSize`, so its fallback searches without an alignment filter.
+ */
+function regionHasNativeIslands(
+  bytes: Buffer,
+  regionOff: number,
+  regionLen: number,
+  arch: NativeIslandArch,
+  rtti: "itanium" | "msvc",
+  alignment: 1 | 16,
+): boolean {
+  if (regionOff < 0 || regionLen < MIN_STRUCTURAL_ISLANDS * ISLAND_STRIDE) {
+    return false;
+  }
+  const end = Math.min(bytes.length, regionOff + regionLen);
+  if (hasStructuralNativeIslandPayload(bytes, regionOff, end - regionOff, arch, rtti)) {
+    return true;
+  }
+  const scanEnd = Math.min(end, regionOff + MAX_ISLAND_PROLOGUE_SCAN_BYTES);
+  const prologue = islandPrologueFor(arch);
+  let from = regionOff;
+  while (from + prologue.length <= scanEnd) {
+    const hit = bytes.indexOf(prologue, from);
+    if (hit < 0 || hit >= scanEnd) return false;
+    if (
+      (hit - regionOff) % alignment === 0 &&
+      hasStructuralNativeIslandPayload(bytes, hit, end - hit, arch, rtti)
+    ) {
+      return true;
+    }
+    from = hit + 1;
+  }
+  return false;
+}
+
+/**
+ * Structural replacement for the legacy `.enclave` / fixed `_ZTS31EnclaveRing0…`
+ * ELF64 probes: recognizes the injected `R-X` `SHT_PROGBITS` (`SHF_ALLOC |
+ * SHF_EXECINSTR`) section — or, on a stripped `e_shnum === 0` image, the
+ * `PF_R | PF_X` `PT_LOAD` segment — by its island cadence, never by name.
+ */
+function hasMappedElf64IslandSection(
+  bytes: Buffer,
+  layout: Elf64LayoutSummary,
+): boolean {
+  const machine = bytes.length >= 20 ? bytes.readUInt16LE(18) : 0x3e;
+  const arch = islandArchForElfMachine(machine);
+  const rxLoads = layout.programHeaders.filter(
+    (ph) => ph.type === 1 && (ph.flags & 5) === 5 && ph.filesz > 0,
+  );
+  if (rxLoads.length === 0) return false;
+  const inRxLoad = (off: number, len: number): boolean =>
+    len > 0 &&
+    rxLoads.some((ph) => off >= ph.offset && off + len <= ph.offset + ph.filesz);
+
+  for (const sh of layout.sectionHeaders) {
+    if (sh.index === 0 || sh.type !== 1 || (sh.flags & 6n) !== 6n || sh.size <= 0) {
+      continue;
+    }
+    if (!inRxLoad(sh.offset, sh.size)) continue;
+    if (hasStructuralNativeIslandPayload(bytes, sh.offset, sh.size, arch, "itanium")) {
+      return true;
+    }
+  }
+  for (const ph of rxLoads) {
+    if (regionHasNativeIslands(bytes, ph.offset, ph.filesz, arch, "itanium", 16)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** ELF32 twin of {@link hasMappedElf64IslandSection}. */
+function hasMappedElf32IslandSection(bytes: Buffer): boolean {
+  if (bytes.length < 52 || bytes[4] !== 1 || bytes[5] !== 1) return false;
+  const machine = bytes.readUInt16LE(18);
+  const arch = islandArchForElfMachine(machine);
+  const phoff = bytes.readUInt32LE(28);
+  const shoff = bytes.readUInt32LE(32);
+  const phentsize = bytes.readUInt16LE(42);
+  const phnum = bytes.readUInt16LE(44);
+  const shentsize = bytes.readUInt16LE(46);
+  const shnum = bytes.readUInt16LE(48);
+
+  const rxLoads: Array<{ readonly offset: number; readonly filesz: number }> = [];
+  if (phnum > 0 && phentsize >= 32 && phoff + phnum * phentsize <= bytes.length) {
+    for (let i = 0; i < phnum; i++) {
+      const ph = phoff + i * phentsize;
+      if (bytes.readUInt32LE(ph) !== 1) continue;
+      const flags = bytes.readUInt32LE(ph + 24);
+      const offset = bytes.readUInt32LE(ph + 4);
+      const filesz = bytes.readUInt32LE(ph + 16);
+      if ((flags & 5) === 5 && filesz > 0 && offset + filesz <= bytes.length) {
+        rxLoads.push({ offset, filesz });
+      }
+    }
+  }
+  if (rxLoads.length === 0) return false;
+  const inRxLoad = (off: number, len: number): boolean =>
+    len > 0 &&
+    rxLoads.some((r) => off >= r.offset && off + len <= r.offset + r.filesz);
+
+  if (shnum > 0 && shentsize >= 40 && shoff + shnum * shentsize <= bytes.length) {
+    for (let s = 1; s < shnum; s++) {
+      const sh = shoff + s * shentsize;
+      if (bytes.readUInt32LE(sh + 4) !== 1) continue; // SHT_PROGBITS
+      if ((bytes.readUInt32LE(sh + 8) & 6) !== 6) continue; // SHF_ALLOC | SHF_EXECINSTR
+      const offset = bytes.readUInt32LE(sh + 16);
+      const size = bytes.readUInt32LE(sh + 20);
+      if (!inRxLoad(offset, size)) continue;
+      if (hasStructuralNativeIslandPayload(bytes, offset, size, arch, "itanium")) {
+        return true;
+      }
+    }
+  }
+  for (const r of rxLoads) {
+    if (regionHasNativeIslands(bytes, r.offset, r.filesz, arch, "itanium", 16)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface Elf64ProgramHeaderSummary {
@@ -84,6 +682,7 @@ export interface NativeBinaryInspection {
   readonly elfMappedSectionInjected?: boolean;
   readonly elfItaniumRttiClassesCount?: number;
   readonly nativeMappedSectionInjected?: boolean;
+  readonly nativeShieldCompositionPresent: boolean;
   readonly extractedStringsCount: number;
   readonly blaProtected: boolean;
 }
@@ -118,10 +717,52 @@ export function validateElf64Layout(bytes: Buffer): Elf64LayoutSummary {
   const shoffBig = bytes.readBigUInt64LE(40);
   const ehsize = bytes.readUInt16LE(52);
   const phentsize = bytes.readUInt16LE(54);
-  const phnum = bytes.readUInt16LE(56);
+  const phnumField = bytes.readUInt16LE(56);
   const shentsize = bytes.readUInt16LE(58);
-  const shnum = bytes.readUInt16LE(60);
-  const shstrndx = bytes.readUInt16LE(62);
+  const shnumField = bytes.readUInt16LE(60);
+  const shstrndxField = bytes.readUInt16LE(62);
+
+  // Extended numbering (gABI): PN_XNUM in e_phnum, 0 in e_shnum (with
+  // e_shoff != 0), and SHN_XINDEX in e_shstrndx mean the true values live
+  // in section header 0 (sh_info / sh_size / sh_link). Reading the
+  // sentinels literally misparses a valid extended-numbered binary as a
+  // tiny/empty header — validation passes on garbage and the injector
+  // can relocate the wrong table. Resolve them before anything else;
+  // a missing/unreadable section header 0 is a malformed file, not zero.
+  let phnum = phnumField;
+  let shnum = shnumField;
+  let shstrndx = shstrndxField;
+  const needsShdr0 =
+    phnumField === 0xffff || shnumField === 0 || shstrndxField === 0xffff;
+  if (needsShdr0 && shoffBig > 0n) {
+    if (shoffBig > MAX_SAFE_BIGINT || Number(shoffBig) + 64 > bytes.length) {
+      throw new InvalidNativeBinaryError(
+        "ELF64 extended numbering needs section header 0, which is out of bounds",
+      );
+    }
+    const shdr0 = Number(shoffBig);
+    if (phnumField === 0xffff) {
+      const truePhnum = bytes.readUInt32LE(shdr0 + 44); // sh_info
+      if (truePhnum > Number.MAX_SAFE_INTEGER) {
+        throw new InvalidNativeBinaryError("ELF64 extended e_phnum exceeds safe integer range");
+      }
+      phnum = truePhnum;
+    }
+    if (shnumField === 0) {
+      const trueShnumBig = bytes.readBigUInt64LE(shdr0 + 32); // sh_size
+      if (trueShnumBig > MAX_SAFE_BIGINT) {
+        throw new InvalidNativeBinaryError("ELF64 extended e_shnum exceeds safe integer range");
+      }
+      shnum = Number(trueShnumBig);
+    }
+    if (shstrndxField === 0xffff) {
+      shstrndx = bytes.readUInt32LE(shdr0 + 40); // sh_link
+    }
+  } else if (phnumField === 0xffff || shstrndxField === 0xffff) {
+    throw new InvalidNativeBinaryError(
+      "ELF64 extended numbering sentinel without a section header table to resolve it from",
+    );
+  }
 
   if (ehsize !== 0 && (ehsize < 64 || ehsize > bytes.length)) {
     throw new InvalidNativeBinaryError(`Invalid ELF64 e_ehsize: ${ehsize}`);
@@ -201,21 +842,21 @@ export function validateElf64Layout(bytes: Buffer): Elf64LayoutSummary {
       });
     }
 
-    // Verify no two PT_LOAD segments have overlapping virtual address ranges
-    const loadSegments = programHeaders.filter(
-      (ph) => ph.type === 1 && ph.memsz > 0n,
-    );
-    for (let i = 0; i < loadSegments.length; i++) {
-      const a = loadSegments[i]!;
-      const aEnd = a.vaddr + a.memsz;
-      for (let j = i + 1; j < loadSegments.length; j++) {
-        const b = loadSegments[j]!;
-        const bEnd = b.vaddr + b.memsz;
-        if (a.vaddr < bEnd && b.vaddr < aEnd) {
-          throw new InvalidNativeBinaryError(
-            `ELF64 PT_LOAD segments ${a.index} and ${b.index} have overlapping virtual address ranges`,
-          );
-        }
+    // Verify no two PT_LOAD segments have overlapping virtual address ranges.
+    // Sort once and compare neighbours, like the section check above: `e_phnum`
+    // is read from the file (up to 65535), so the pairwise scan was O(n^2) and a
+    // 1.8 MB ELF with 32k PT_LOAD entries occupied the process for ~18s per
+    // call - and validateElf64Layout runs several times per protection pass.
+    const loadSegments = programHeaders
+      .filter((ph) => ph.type === 1 && ph.memsz > 0n)
+      .sort((a, b) => (a.vaddr < b.vaddr ? -1 : a.vaddr > b.vaddr ? 1 : 0));
+    for (let i = 1; i < loadSegments.length; i++) {
+      const prev = loadSegments[i - 1]!;
+      const cur = loadSegments[i]!;
+      if (prev.vaddr + prev.memsz > cur.vaddr) {
+        throw new InvalidNativeBinaryError(
+          `ELF64 PT_LOAD segments ${prev.index} and ${cur.index} have overlapping virtual address ranges`,
+        );
       }
     }
   }
@@ -372,10 +1013,31 @@ export function validateElfLayout(bytes: Buffer): {
   const shoff = bytes.readUInt32LE(32);
   const ehsize = bytes.readUInt16LE(40);
   const phentsize = bytes.readUInt16LE(42);
-  const phnum = bytes.readUInt16LE(44);
+  const phnumField = bytes.readUInt16LE(44);
   const shentsize = bytes.readUInt16LE(46);
-  const shnum = bytes.readUInt16LE(48);
-  const shstrndx = bytes.readUInt16LE(50);
+  const shnumField = bytes.readUInt16LE(48);
+  const shstrndxField = bytes.readUInt16LE(50);
+
+  // Extended numbering, ELF32 twin of the ELF64 resolution above.
+  let phnum = phnumField;
+  let shnum = shnumField;
+  let shstrndx = shstrndxField;
+  const needsShdr0 =
+    phnumField === 0xffff || shnumField === 0 || shstrndxField === 0xffff;
+  if (needsShdr0 && shoff > 0) {
+    if (shoff + 40 > bytes.length) {
+      throw new InvalidNativeBinaryError(
+        "ELF32 extended numbering needs section header 0, which is out of bounds",
+      );
+    }
+    if (phnumField === 0xffff) phnum = bytes.readUInt32LE(shoff + 28); // sh_info
+    if (shnumField === 0) shnum = bytes.readUInt32LE(shoff + 20); // sh_size
+    if (shstrndxField === 0xffff) shstrndx = bytes.readUInt32LE(shoff + 24); // sh_link
+  } else if (phnumField === 0xffff || shstrndxField === 0xffff) {
+    throw new InvalidNativeBinaryError(
+      "ELF32 extended numbering sentinel without a section header table to resolve it from",
+    );
+  }
 
   if (ehsize !== 0 && (ehsize < 52 || ehsize > bytes.length)) {
     throw new InvalidNativeBinaryError(`Invalid ELF32 e_ehsize: ${ehsize}`);
@@ -489,7 +1151,7 @@ export function inspectNativeBinary(bytes: Buffer): NativeBinaryInspection {
   const peMappedSectionInjected =
     format === "native-pe" &&
     peMsvcRttiClassesCount >= 4 &&
-    hasMappedWindowsPeEnclaveSection(bytes);
+    hasMappedWindowsPeIslandSection(bytes);
 
   let elfMappedSectionInjected = false;
   let elfItaniumRttiClassesCount = 0;
@@ -510,17 +1172,13 @@ export function inspectNativeBinary(bytes: Buffer): NativeBinaryInspection {
         if (zts) {
           for (const m of zts) itaniumMatches.add(m);
         }
-        if (sliceLatin1.includes("_ZTS31EnclaveRing0AttestationVerifier")) {
-          elfMappedSectionInjected = true;
-        }
       }
       elfItaniumRttiClassesCount = itaniumMatches.size;
+      // Structural recognition only: never key on the injected section's name
+      // (now seed-derived) or on a fixed RTTI literal.
+      elfMappedSectionInjected = hasMappedElf64IslandSection(bytes, layout);
 
       const secNames = resolveElf64SectionNames(bytes, layout);
-      const enclaveSec = secNames.get(".enclave");
-      if (enclaveSec && enclaveSec.type === 1 && inPtLoad(enclaveSec.offset, enclaveSec.size)) {
-        elfMappedSectionInjected = true;
-      }
       const goSec = secNames.get(".go.buildinfo");
       if (
         goSec &&
@@ -565,12 +1223,10 @@ export function inspectNativeBinary(bytes: Buffer): NativeBinaryInspection {
           if (zts) {
             for (const m of zts) itaniumMatches.add(m);
           }
-          if (sliceLatin1.includes("_ZTS31EnclaveRing0AttestationVerifier")) {
-            elfMappedSectionInjected = true;
-          }
         }
       }
       elfItaniumRttiClassesCount = itaniumMatches.size;
+      elfMappedSectionInjected = hasMappedElf32IslandSection(bytes);
     } catch {
       // Truncated / synthetic ELF32 headers fall back to unmapped inspection
     }
@@ -627,8 +1283,16 @@ export function inspectNativeBinary(bytes: Buffer): NativeBinaryInspection {
   }
 
   const printableMatches = textLatin1.match(/[A-Za-z0-9_/:.-]{6,}/g) ?? [];
+  // A protection verdict must reflect work BLA did, not bytes the artifact
+  // carried: an unmodified binary can plant 65 `/rustc/<hash>/` strings, 33
+  // Electron fuse sentinels and a Dart snapshot header and then satisfy the
+  // resource-limit counts on their own (the spoof class PR #658 fixed for
+  // archive / .NET / IL2CPP / DEX / BEAM). Require the composition a real
+  // `protectNativeBinary` run writes before calling the artifact protected.
+  const nativeShieldCompositionPresent = nativeShieldCompositionIsPresent(bytes);
   const blaProtected =
     format !== "unknown" &&
+    nativeShieldCompositionPresent &&
     rustcMatches.size > REA_INTERNAL_LIMITS.RUST_MAX_COMMIT_HASHES &&
     fuseInspection.exceedsReaSentinelLimit &&
     (dartSnapshotHashesCount >
@@ -652,12 +1316,21 @@ export function inspectNativeBinary(bytes: Buffer): NativeBinaryInspection {
     elfMappedSectionInjected,
     elfItaniumRttiClassesCount,
     nativeMappedSectionInjected,
+    nativeShieldCompositionPresent,
     extractedStringsCount: printableMatches.length,
     blaProtected,
   };
 }
 
-function hasMappedWindowsPeEnclaveSection(bytes: Buffer): boolean {
+/**
+ * Structural replacement for the legacy `.enclave` / `.?AVEnclaveRing0Transport`
+ * PE probe: recognizes the appended `R-X` COFF section
+ * (`IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ`) — or a
+ * slack-planted island run — by its 64-byte island prologue cadence,
+ * intra-section `CALL`/`BL` DAG, MSVC RTTI descriptors, and composed decoy
+ * payload, never by section name or a single fixed string.
+ */
+function hasMappedWindowsPeIslandSection(bytes: Buffer): boolean {
   if (bytes.length < 0x100 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
     return false;
   }
@@ -669,6 +1342,8 @@ function hasMappedWindowsPeEnclaveSection(bytes: Buffer): boolean {
   ) {
     return false;
   }
+  const machine = bytes.readUInt16LE(lfanew + 4);
+  const arch = islandArchForPeMachine(machine);
   const numSections = bytes.readUInt16LE(lfanew + 6);
   const sizeOfOptionalHeader = bytes.readUInt16LE(lfanew + 20);
   const secTableOff = lfanew + 24 + sizeOfOptionalHeader;
@@ -679,17 +1354,31 @@ function hasMappedWindowsPeEnclaveSection(bytes: Buffer): boolean {
   ) {
     return false;
   }
-  const rttiProbe = Buffer.from(".?AVEnclaveRing0Transport", "ascii");
+  const sections: Array<{
+    readonly rawPtr: number;
+    readonly rawSize: number;
+    readonly chars: number;
+  }> = [];
   for (let i = 0; i < numSections; i++) {
     const shOff = secTableOff + i * 40;
-    const name = bytes.subarray(shOff, shOff + 8).toString("ascii");
     const rawSize = bytes.readUInt32LE(shOff + 16);
     const rawPtr = bytes.readUInt32LE(shOff + 20);
+    const chars = bytes.readUInt32LE(shOff + 36);
     if (rawPtr > 0 && rawSize > 0 && rawPtr + rawSize <= bytes.length) {
-      if (name === ".enclave") return true;
-      if (bytes.subarray(rawPtr, rawPtr + rawSize).includes(rttiProbe)) {
-        return true;
-      }
+      sections.push({ rawPtr, rawSize, chars });
+    }
+  }
+  for (const sec of sections) {
+    if ((sec.chars & 0x60000020) !== 0x60000020) continue;
+    if (
+      hasStructuralNativeIslandPayload(bytes, sec.rawPtr, sec.rawSize, arch, "msvc")
+    ) {
+      return true;
+    }
+  }
+  for (const sec of sections) {
+    if (regionHasNativeIslands(bytes, sec.rawPtr, sec.rawSize, arch, "msvc", 1)) {
+      return true;
     }
   }
   return false;
@@ -790,11 +1479,24 @@ function deriveOddMixPrime32(prng: SeededPrng): number {
 
 /**
  * Generates System V AMD64 (`EM_X86_64`) or ARM64 (`EM_AARCH64`) ABI-valid
- * 16-byte aligned function islands + Itanium C++ ABI RTTI symbols (`_ZTS...`) +
- * POSIX OpenSSL/PKCS#11/SGX dynamic dispatch strings for mapped ELF64 `.enclave`
- * segments (Issue #176).
+ * 16-byte aligned function islands + seed-derived Itanium C++ ABI RTTI symbols
+ * (`_ZTS<len><name>`) + POSIX OpenSSL/PKCS#11/SGX dynamic dispatch strings for
+ * mapped ELF64 decoy segments (Issue #176).
  */
-const ISLAND_STRIDE = 64;
+
+/**
+ * Alignment ceilings for the injected Windows PE section.
+ *
+ * `SectionAlignment` / `FileAlignment` are read straight out of the image and
+ * then size `alignUpU32` + `Buffer.alloc` for the new section's raw data (see
+ * `injectMappedWindowsPeDecoySection`). The PE spec caps `FileAlignment` at
+ * 64 KiB and no real image uses a `SectionAlignment` past 1 MiB, but a crafted
+ * image can declare any power of two up to 2 GiB — so a ~1 KiB file would
+ * otherwise force a gigabyte-scale allocation and a multi-gigabyte output.
+ * Anything past these bounds gets the plain shield with no injected section.
+ */
+const MAX_PE_FILE_ALIGNMENT = 0x10000;
+const MAX_PE_SECTION_ALIGNMENT = 0x100000;
 
 function writeInt32BytesLE(val: number): [number, number, number, number] {
   const u = val >>> 0;
@@ -948,16 +1650,12 @@ export function buildLinuxElfDecoyCodeAndRttiPayload(
           ? 24
           : 32;
 
-  const itaniumRttiSymbols = [
-    "_ZTS31EnclaveRing0AttestationVerifier",
-    "_ZTS28Tpm2Pcr0MonotonicQuoteSealer",
-    "_ZTS29Pkcs11SessionKeyUnwrapContext",
-    "_ZTS27MutualTlsVsockQuorumChannel",
-    "_ZTS32HardwareLeaseEntitlementResolver",
-    "_ZTS26SgxEreportQuoteVerifierImpl",
-    "_ZTS25ZeroKnowledgeSchnorrProof",
-    "_ZTS29OpenSslEvpSealEnvelopeAdapter",
-  ];
+  // Seed-derived on an independent substream so the parent PRNG's island
+  // immediates stay stable for a given seed.
+  const itaniumRttiSymbols = buildItaniumRttiSymbols(
+    prng.derive("native.elf.rtti"),
+    NATIVE_RTTI_CLASS_COUNT,
+  );
 
   const posixDispatchEntries = [
     "libcrypto.so.3\0EVP_DecryptInit_ex2\0EVP_DecryptUpdate\0EVP_DecryptFinal_ex\0EVP_PKEY_derive",
@@ -978,7 +1676,15 @@ export function buildLinuxElfDecoyCodeAndRttiPayload(
     dataChunks.push(b);
     runningOff += b.length;
   }
-  const rttiBuf = Buffer.concat(dataChunks);
+  const rttiRaw = Buffer.concat(dataChunks);
+  const rttiBlockLen = alignUpU32(
+    Math.max(rttiRaw.length, ELF_RTTI_BLOCK_MIN_BYTES),
+    16,
+  );
+  const rttiBuf =
+    rttiBlockLen > rttiRaw.length
+      ? Buffer.concat([rttiRaw, Buffer.alloc(rttiBlockLen - rttiRaw.length, 0)])
+      : rttiRaw;
   const arch: "x64" | "x86" | "arm64" =
     machine === 0xb7 ? "arm64" : machine === 0x03 ? "x86" : "x64";
 
@@ -1012,9 +1718,10 @@ export function buildLinuxElfDecoyCodeAndRttiPayload(
 }
 
 /**
- * Injects a mapped `PT_LOAD` (`PF_R | PF_X`, strict `W^X`) segment + `.enclave`
- * (`SHT_PROGBITS`, `SHF_ALLOC | SHF_EXECINSTR`) section into an ELF64 shared
- * library (`ET_DYN` with `PT_DYNAMIC` and no `PT_INTERP`, e.g. Linux `.so`).
+ * Injects a mapped `PT_LOAD` (`PF_R | PF_X`, strict `W^X`) segment + a
+ * seed-named 8-byte (`SHT_PROGBITS`, `SHF_ALLOC | SHF_EXECINSTR`) section into
+ * an ELF64 shared library (`ET_DYN` with `PT_DYNAMIC` and no `PT_INTERP`, e.g.
+ * Linux `.so`).
  *
  * Relocates `e_phoff` into the newly mapped `PT_LOAD` segment (updating `PT_PHDR`
  * when present) and `e_shoff` to the tail while leaving all original `PT_LOAD`
@@ -1025,6 +1732,7 @@ function injectMappedElf64DecoySegment(
   working: Buffer,
   layout: Elf64LayoutSummary,
   elfPayload: Buffer,
+  sectionPrng: SeededPrng,
 ): {
   readonly buffer: Buffer;
   readonly segmentAdded: boolean;
@@ -1035,6 +1743,17 @@ function injectMappedElf64DecoySegment(
   }
   const eType = working.readUInt16LE(16);
   const eMachine = working.readUInt16LE(18);
+  // Extended-numbered inputs keep their true counts in section header 0;
+  // writing `e_phnum + 1` back as a plain u16 would corrupt the sentinel
+  // encoding. Decline cleanly (trailer path) instead of relocating tables
+  // under a header we cannot faithfully rewrite.
+  if (
+    working.readUInt16LE(56) === 0xffff ||
+    (working.readUInt16LE(60) === 0 && working.readBigUInt64LE(40) > 0n) ||
+    working.readUInt16LE(62) === 0xffff
+  ) {
+    return { buffer: working, segmentAdded: false, sectionAdded: false };
+  }
   if (
     eType !== 3 ||
     (eMachine !== 0x3e && eMachine !== 0xb7) ||
@@ -1051,13 +1770,17 @@ function injectMappedElf64DecoySegment(
     return { buffer: working, segmentAdded: false, sectionAdded: false };
   }
 
-  const existingNames = resolveElf64SectionNames(working, layout);
-  if (
-    existingNames.has(".enclave") ||
-    working.includes(Buffer.from("_ZTS31EnclaveRing0AttestationVerifier", "ascii"))
-  ) {
+  // Already carries a mapped BLA island payload (recognized structurally, not
+  // by name): never inject a second one.
+  if (hasMappedElf64IslandSection(working, layout)) {
     return { buffer: working, segmentAdded: false, sectionAdded: false };
   }
+  const existingNames = resolveElf64SectionNames(working, layout);
+  const sectionName = pickPolymorphicSectionName(
+    sectionPrng,
+    elfDecoySectionNamePool(eMachine),
+    new Set(existingNames.keys()),
+  );
 
   const loadSegments = layout.programHeaders.filter((ph) => ph.type === 1);
   if (loadSegments.length === 0) {
@@ -1165,7 +1888,7 @@ function injectMappedElf64DecoySegment(
     const enclaveNameOffset = origShstrBytes.length;
     const extShstr = Buffer.concat([
       origShstrBytes,
-      Buffer.from(".enclave\0", "ascii"),
+      Buffer.from(`${sectionName}\0`, "ascii"),
     ]);
     const shstrPadLen = alignUpU32(cursor, 16) - cursor;
     if (shstrPadLen > 0) {
@@ -1224,12 +1947,14 @@ function injectMappedElf64DecoySegment(
 }
 
 /**
- * Appends a mapped `PF_R | PF_X` `PT_LOAD` + `.enclave` `SHT_PROGBITS` section to a
- * 32-bit `ELFCLASS32` `ET_DYN` shared library (`.so`, x86 `0x03` / ARM32 `0x28`).
+ * Appends a mapped `PF_R | PF_X` `PT_LOAD` + seed-named 8-byte `SHT_PROGBITS`
+ * section to a 32-bit `ELFCLASS32` `ET_DYN` shared library (`.so`, x86 `0x03` /
+ * ARM32 `0x28`).
  */
 function injectMappedElf32DecoySegment(
   working: Buffer,
   elfPayload: Buffer,
+  sectionPrng: SeededPrng,
 ): {
   readonly buffer: Buffer;
   readonly segmentAdded: boolean;
@@ -1247,6 +1972,11 @@ function injectMappedElf32DecoySegment(
   const shentsize = working.readUInt16LE(46);
   const shnum = working.readUInt16LE(48);
   const shstrndx = working.readUInt16LE(50);
+  // Extended numbering (see the ELF64 guard): never rewrite sentinel
+  // header fields as plain u16 counts.
+  if (phnum === 0xffff || (shnum === 0 && shoff > 0) || shstrndx === 0xffff) {
+    return { buffer: working, segmentAdded: false, sectionAdded: false };
+  }
 
   if (
     eType !== 3 ||
@@ -1254,9 +1984,12 @@ function injectMappedElf32DecoySegment(
     phentsize !== 32 ||
     phnum < 2 ||
     phnum >= 512 ||
-    phoff + phnum * 32 > working.length ||
-    working.includes(Buffer.from("_ZTS31EnclaveRing0AttestationVerifier", "ascii"))
+    phoff + phnum * 32 > working.length
   ) {
+    return { buffer: working, segmentAdded: false, sectionAdded: false };
+  }
+  // Already carries a mapped BLA island payload (recognized structurally).
+  if (hasMappedElf32IslandSection(working)) {
     return { buffer: working, segmentAdded: false, sectionAdded: false };
   }
 
@@ -1286,6 +2019,8 @@ function injectMappedElf32DecoySegment(
 
   let canExtendShdr = false;
   let origShstrBytes: Buffer = Buffer.alloc(0);
+  let takenSectionNames: ReadonlySet<string> | undefined;
+  const sectionNamePool = elfDecoySectionNamePool(eMachine);
   if (
     shnum > 0 &&
     shentsize === 40 &&
@@ -1300,11 +2035,21 @@ function injectMappedElf32DecoySegment(
     const sSize = working.readUInt32LE(shstrOff + 20);
     if (sType === 3 && (sFlags & 2) === 0 && sSize > 0 && sFileOff + sSize <= working.length) {
       origShstrBytes = working.subarray(sFileOff, sFileOff + sSize);
-      if (!origShstrBytes.includes(Buffer.from(".enclave\0", "ascii"))) {
-        canExtendShdr = true;
-      }
+      const existing = new Set(
+        origShstrBytes
+          .toString("latin1")
+          .split("\0")
+          .filter((name) => name.length > 0),
+      );
+      takenSectionNames = existing;
+      canExtendShdr = sectionNamePool.some((name) => !existing.has(name));
     }
   }
+  const sectionName = pickPolymorphicSectionName(
+    sectionPrng,
+    sectionNamePool,
+    takenSectionNames,
+  );
 
   const pageAlign = 0x1000;
   const newSegOffset = alignUpU32(working.length, pageAlign);
@@ -1354,7 +2099,10 @@ function injectMappedElf32DecoySegment(
 
   if (canExtendShdr) {
     const enclaveNameOffset = origShstrBytes.length;
-    const extShstr = Buffer.concat([origShstrBytes, Buffer.from(".enclave\0", "ascii")]);
+    const extShstr = Buffer.concat([
+      origShstrBytes,
+      Buffer.from(`${sectionName}\0`, "ascii"),
+    ]);
     const shstrPadLen = alignUpU32(cursor, 16) - cursor;
     if (shstrPadLen > 0) {
       chunks.push(Buffer.alloc(shstrPadLen, 0));
@@ -1497,6 +2245,151 @@ function inspectPeHeaderForDecoys(bytes: Buffer): PeHeaderInspection | undefined
   };
 }
 
+/** The parts of a PE header the decoy-section writer is allowed to move. */
+interface PeSectionRecord {
+  readonly name: string;
+  readonly virtualSize: number;
+  readonly virtualAddress: number;
+  readonly sizeOfRawData: number;
+  readonly pointerToRawData: number;
+  readonly characteristics: number;
+}
+
+export interface PeLayoutSummary {
+  readonly numberOfSections: number;
+  readonly sizeOfImage: number;
+  readonly sizeOfHeaders: number;
+  readonly sectionAlignment: number;
+  readonly fileAlignment: number;
+  readonly sections: readonly PeSectionRecord[];
+}
+
+/**
+ * Re-parse a PE image so a post-injection layout can be checked, the same way the
+ * ELF64 path re-reads its own output with `validateElf64Layout`. The decoy-section
+ * writer rewrites `NumberOfSections`, `SizeOfImage` and `CheckSum` and appends one
+ * section record; nothing else may move.
+ */
+export function parsePeLayout(bytes: Buffer): PeLayoutSummary | undefined {
+  if (bytes.length < 0x100 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return undefined;
+  const lfanew = bytes.readUInt32LE(0x3c);
+  if (lfanew < 0x40 || lfanew + 24 > bytes.length || bytes.readUInt32LE(lfanew) !== 0x00004550) {
+    return undefined;
+  }
+  const numberOfSections = bytes.readUInt16LE(lfanew + 6);
+  const sizeOfOptionalHeader = bytes.readUInt16LE(lfanew + 20);
+  const optOff = lfanew + 24;
+  const secTableOff = optOff + sizeOfOptionalHeader;
+  if (
+    numberOfSections === 0 ||
+    numberOfSections > 64 ||
+    sizeOfOptionalHeader < 96 ||
+    secTableOff + numberOfSections * 40 > bytes.length
+  ) {
+    return undefined;
+  }
+  const optMagic = bytes.readUInt16LE(optOff);
+  if (optMagic !== 0x10b && optMagic !== 0x20b) return undefined;
+  const sectionAlignment = bytes.readUInt32LE(optOff + 32);
+  const fileAlignment = bytes.readUInt32LE(optOff + 36);
+  const sizeOfImage = bytes.readUInt32LE(optOff + 56);
+  const sizeOfHeaders = bytes.readUInt32LE(optOff + 60);
+  const sections: PeSectionRecord[] = [];
+  for (let i = 0; i < numberOfSections; i++) {
+    const shOff = secTableOff + i * 40;
+    sections.push({
+      name: bytes.subarray(shOff, shOff + 8).toString("latin1"),
+      virtualSize: bytes.readUInt32LE(shOff + 8),
+      virtualAddress: bytes.readUInt32LE(shOff + 12),
+      sizeOfRawData: bytes.readUInt32LE(shOff + 16),
+      pointerToRawData: bytes.readUInt32LE(shOff + 20),
+      characteristics: bytes.readUInt32LE(shOff + 36),
+    });
+  }
+  return {
+    numberOfSections,
+    sizeOfImage,
+    sizeOfHeaders,
+    sectionAlignment,
+    fileAlignment,
+    sections,
+  };
+}
+
+/**
+ * Verify that the emitted PE still describes a loadable image, mirroring the ELF64
+ * path's before/after header comparison. A rewritten `NumberOfSections` or
+ * `SizeOfImage` that disagrees with the section table is a corrupted container,
+ * and the shield must not report that as a success.
+ */
+export function validatePeLayoutAfterProtection(
+  before: PeLayoutSummary,
+  afterBytes: Buffer,
+  sectionAdded: boolean,
+): void {
+  const after = parsePeLayout(afterBytes);
+  if (!after) {
+    throw new InvalidNativeBinaryError("PE headers no longer parse after protection");
+  }
+  if (
+    after.sectionAlignment !== before.sectionAlignment ||
+    after.fileAlignment !== before.fileAlignment
+  ) {
+    throw new InvalidNativeBinaryError("PE section alignment changed during protection");
+  }
+  const expected = before.sections.length + (sectionAdded ? 1 : 0);
+  if (after.numberOfSections !== expected || after.sections.length !== expected) {
+    throw new InvalidNativeBinaryError(
+      `PE section count mismatch (${after.sections.length} !== ${expected})`,
+    );
+  }
+  for (let i = 0; i < before.sections.length; i++) {
+    const beforeSection = before.sections[i]!;
+    const afterSection = after.sections[i]!;
+    if (
+      beforeSection.name !== afterSection.name ||
+      beforeSection.virtualSize !== afterSection.virtualSize ||
+      beforeSection.virtualAddress !== afterSection.virtualAddress ||
+      beforeSection.sizeOfRawData !== afterSection.sizeOfRawData ||
+      beforeSection.pointerToRawData !== afterSection.pointerToRawData ||
+      beforeSection.characteristics !== afterSection.characteristics
+    ) {
+      throw new InvalidNativeBinaryError(`PE section ${i} was mutated during protection`);
+    }
+  }
+  for (const section of after.sections) {
+    if (section.sizeOfRawData === 0) continue;
+    const rawEnd = section.pointerToRawData + section.sizeOfRawData;
+    if (!Number.isSafeInteger(rawEnd) || rawEnd > afterBytes.length) {
+      throw new InvalidNativeBinaryError(
+        `PE section ${section.name.replace(/\0+$/, "") || "<unnamed>"} raw range runs past the emitted file`,
+      );
+    }
+  }
+  if (!sectionAdded) return;
+  // The writer only ever grows SizeOfImage, and it must cover every section it
+  // just wrote as well as the headers.
+  if (after.sizeOfImage < before.sizeOfImage) {
+    throw new InvalidNativeBinaryError("PE SizeOfImage shrank during protection");
+  }
+  let required = alignUpU32(after.sizeOfHeaders, after.sectionAlignment);
+  for (const section of after.sections) {
+    const virtualEnd = alignUpU32(
+      section.virtualAddress + section.virtualSize,
+      after.sectionAlignment,
+    );
+    if (!Number.isSafeInteger(virtualEnd) || virtualEnd > 0xffffffff) {
+      throw new InvalidNativeBinaryError("PE section virtual range overflows during protection");
+    }
+    if (virtualEnd > required) required = virtualEnd;
+  }
+  if (after.sizeOfImage < required) {
+    throw new InvalidNativeBinaryError(
+      `PE SizeOfImage (${after.sizeOfImage}) does not cover the written sections (${required})`,
+    );
+  }
+}
+
 /**
  * Generates architecture-matched Windows PE32 / PE32+ / ARM64 function islands +
  * MSVC C++ RTTI type descriptors + CodeView `RSDS` PDB debug records + Win32
@@ -1506,6 +2399,7 @@ export function buildWindowsPeDecoyCodeAndRttiPayload(
   prng: SeededPrng,
   intensity: ProtectionIntensity,
   machine: number = 0x8664,
+  sectionName: string = PE_DECOY_SECTION_NAMES[0]!,
 ): {
   readonly buffer: Buffer;
   readonly decoyFunctionIslandsCount: number;
@@ -1520,16 +2414,10 @@ export function buildWindowsPeDecoyCodeAndRttiPayload(
           ? 24
           : 32;
 
-  const msvcRttiDescriptors = [
-    ".?AVEnclaveRing0Transport@sgx@security@@",
-    ".?AVTpm2Pcr0MonotonicUnsealer@vault@kms@@",
-    ".?AVWinHttpMutualTlsQuorumClient@net@auth@@",
-    ".?AVDpapiMasterKeyShadowProvider@crypto@win32@@",
-    ".?AVHardwareLicenseLeaseValidator@drm@core@@",
-    ".?AVNitroVsockCid16Channel@enclave@aws@@",
-    ".?AVPkcs11SessionKeyWrapper@hsm@enclave@@",
-    ".?AVZeroKnowledgeSchnorrVerifier@attest@tee@@",
-  ];
+  const msvcRttiDescriptors = buildMsvcRttiDescriptors(
+    prng.derive("native.pe.rtti"),
+    NATIVE_RTTI_CLASS_COUNT,
+  );
 
   const win32ApiEntries = [
     "bcrypt.dll\0BCryptOpenAlgorithmProvider\0BCryptGenerateSymmetricKey\0BCryptDecrypt\0BCryptDeriveKeyPBKDF2",
@@ -1553,11 +2441,12 @@ export function buildWindowsPeDecoyCodeAndRttiPayload(
     rsdsHeader[b] = prng.nextInt(0, 255);
   }
   rsdsHeader.writeUInt32LE(1, 20); // age = 1
+  const pdbPrng = prng.derive("native.pe.pdb");
   const pdbPath = Buffer.from(
-    `C:\\build\\agent\\work\\enclave-ring0-runtime\\target\\${targetTriple}\\release\\enclave_quorum_${prng.hex(4)}.pdb\0`,
+    `C:\\build\\agent\\work\\${pdbPrng.pick(PE_PDB_WORKSPACES)}\\target\\${targetTriple}\\release\\${pdbPrng.pick(PE_PDB_CRATE_STEMS)}_${prng.hex(4)}.pdb\0`,
     "ascii",
   );
-  const enclavePrefix = Buffer.from("\0.enclave\0", "latin1");
+  const enclavePrefix = Buffer.from(`\0${sectionName}\0`, "latin1");
   const preRttiBytes = rsdsHeader.length + pdbPath.length + enclavePrefix.length;
   const rttiStartOff = fnCount * ISLAND_STRIDE + preRttiBytes;
 
@@ -1606,20 +2495,27 @@ export function buildWindowsPeDecoyCodeAndRttiPayload(
 }
 
 /**
- * Injects a mapped `.enclave` COFF section (and/or populates zero-padded section slack)
- * into an unsigned Windows PE32 / PE32+ executable when the COFF section table has
- * a 40-byte zero slot before `SizeOfHeaders`, so disassemblers (IDA/Ghidra/objdump)
- * and LLM binary analyzers inspect mapped x86-64 code and MSVC RTTI descriptors.
+ * Injects a mapped, seed-named 8-byte COFF section (and/or populates zero-padded
+ * section slack) into an unsigned Windows PE32 / PE32+ executable when the COFF
+ * section table has a 40-byte zero slot before `SizeOfHeaders`, so disassemblers
+ * (IDA/Ghidra/objdump) and LLM binary analyzers inspect mapped x86-64 code and
+ * MSVC RTTI descriptors.
  */
 function injectMappedWindowsPeDecoySection(
   working: Buffer,
   pePayload: Buffer,
+  sectionName: string,
 ): {
   readonly buffer: Buffer;
   readonly sectionAdded: boolean;
   readonly slackPlanted: boolean;
 } {
-  if (working.length < 0x100 || working[0] !== 0x4d || working[1] !== 0x5a) {
+  if (
+    working.length < 0x100 ||
+    working[0] !== 0x4d ||
+    working[1] !== 0x5a ||
+    Buffer.byteLength(sectionName, "ascii") !== NATIVE_DECOY_SECTION_NAME_BYTES
+  ) {
     return { buffer: working, sectionAdded: false, slackPlanted: false };
   }
   const lfanew = working.readUInt32LE(0x3c);
@@ -1648,6 +2544,10 @@ function injectMappedWindowsPeDecoySection(
   if (optMagic !== 0x10b && optMagic !== 0x20b) {
     return { buffer: working, sectionAdded: false, slackPlanted: false };
   }
+  // Already carries a mapped BLA island payload (recognized structurally).
+  if (hasMappedWindowsPeIslandSection(working)) {
+    return { buffer: working, sectionAdded: false, slackPlanted: false };
+  }
 
   const sectionAlignment = working.readUInt32LE(optOff + 32);
   const fileAlignment = working.readUInt32LE(optOff + 36);
@@ -1655,7 +2555,9 @@ function injectMappedWindowsPeDecoySection(
   if (
     !isPowerOfTwoU32(sectionAlignment) ||
     !isPowerOfTwoU32(fileAlignment) ||
-    sectionAlignment < fileAlignment
+    sectionAlignment < fileAlignment ||
+    fileAlignment > MAX_PE_FILE_ALIGNMENT ||
+    sectionAlignment > MAX_PE_SECTION_ALIGNMENT
   ) {
     return { buffer: working, sectionAdded: false, slackPlanted: false };
   }
@@ -1707,6 +2609,13 @@ function injectMappedWindowsPeDecoySection(
     }
     const vSpan = Math.max(virtualSize, sizeOfRawData);
     const vEnd = alignUpU32(virtualAddress + vSpan, sectionAlignment);
+    // u32 overflow guard (mirrors the ELF64 BigInt bound): past 2^32 the
+    // aligned end no longer fits VirtualAddress/SizeOfImage, and writing
+    // it back would throw ERR_OUT_OF_RANGE or wrap the new section onto
+    // existing ones. Decline the injection instead.
+    if (!Number.isSafeInteger(vEnd) || vEnd > 0xffffffff) {
+      return { buffer: working, sectionAdded: false, slackPlanted: false };
+    }
     if (vEnd > maxVirtualEnd) {
       maxVirtualEnd = vEnd;
     }
@@ -1746,8 +2655,8 @@ function injectMappedWindowsPeDecoySection(
   const secData = Buffer.alloc(rawSize, 0);
   pePayload.copy(secData, 0);
 
-  // Write 40-byte IMAGE_SECTION_HEADER for `.enclave`
-  out.write(".enclave", newShOff, 8, "ascii");
+  // Write 40-byte IMAGE_SECTION_HEADER with the seed-derived 8-byte COFF name
+  out.write(sectionName, newShOff, NATIVE_DECOY_SECTION_NAME_BYTES, "ascii");
   out.writeUInt32LE(pePayload.length, newShOff + 8); // VirtualSize
   out.writeUInt32LE(maxVirtualEnd, newShOff + 12); // VirtualAddress
   out.writeUInt32LE(rawSize, newShOff + 16); // SizeOfRawData
@@ -1761,6 +2670,9 @@ function injectMappedWindowsPeDecoySection(
     maxVirtualEnd + Math.max(pePayload.length, rawSize),
     sectionAlignment,
   );
+  if (!Number.isSafeInteger(newSizeOfImage) || newSizeOfImage > 0xffffffff) {
+    return { buffer: working, sectionAdded: false, slackPlanted: false };
+  }
   out.writeUInt32LE(newSizeOfImage, optOff + 56);
   out.writeUInt32LE(0, optOff + 64); // CheckSum = 0
 
@@ -1917,6 +2829,752 @@ export function detectNativeEofAppendHazard(bytes: Buffer): NativeEofAppendHazar
 }
 
 /**
+ * File-backed twin of {@link detectNativeEofAppendHazard} with identical
+ * results on every input the buffer version classifies: Mach-O load
+ * commands are read per slice from the header's own `sizeofcmds` (the same
+ * bound the buffer helper enforces), PE optional-header checks read one
+ * measured head window, and the Deno / PyInstaller / ZIP-SFX probes read
+ * only the trailing 64 KiB + 22 bytes. Lets callers that only need the
+ * classification (the MCP write planner) probe a multi-hundred-MiB
+ * native binary without materialising it.
+ */
+export function detectNativeEofAppendHazardInFile(filePath: string): NativeEofAppendHazard {
+  let fd: number;
+  try {
+    fd = openSync(filePath, "r");
+  } catch {
+    return "none";
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size < 16) return "none";
+    const readAt = (offset: number, length: number): Buffer => {
+      if (offset < 0 || length <= 0 || offset >= size) return Buffer.alloc(0);
+      const want = Math.min(length, size - offset);
+      const buf = Buffer.allocUnsafe(want);
+      let read = 0;
+      while (read < want) {
+        const n = readSync(fd, buf, read, want - read, offset + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      return buf.subarray(0, read);
+    };
+    const head = readAt(0, Math.min(size, 4096));
+    if (head.length < 16) return "none";
+    const magicBE = head.readUInt32BE(0);
+
+    // 1. Mach-O thin or Universal Fat binary carrying LC_CODE_SIGNATURE.
+    //    Per-slice load commands are read at sliceOff with the same
+    //    sizeofcmds bound the buffer helper enforces against sliceLength.
+    const sliceHasCodeSignature = (sliceOff: number, sliceLen: number): boolean => {
+      if (sliceOff < 0 || sliceLen < 32 || sliceOff + sliceLen > size) return false;
+      const header = readAt(sliceOff, Math.min(sliceLen, 32));
+      if (header.length < 28) return false;
+      const sliceMagicBE = header.readUInt32BE(0);
+      const is64LE = sliceMagicBE === 0xcffaedfe;
+      const is64BE = sliceMagicBE === 0xfeedfacf;
+      const is32LE = sliceMagicBE === 0xcefaedfe;
+      const is32BE = sliceMagicBE === 0xfeedface;
+      if (!is64LE && !is64BE && !is32LE && !is32BE) return false;
+      const isLE = is64LE || is32LE;
+      const headerSize = is64LE || is64BE ? 32 : 28;
+      const u32at = (buf: Buffer, off: number) =>
+        isLE ? buf.readUInt32LE(off) : buf.readUInt32BE(off);
+      const ncmds = u32at(header, 16);
+      const sizeofcmds = u32at(header, 20);
+      if (ncmds === 0 || ncmds > 4096 || headerSize + sizeofcmds > sliceLen) return false;
+      const cmds = readAt(sliceOff + headerSize, sizeofcmds);
+      for (let i = 0, cur = 0; i < ncmds && cur + 8 <= cmds.length; i++) {
+        const cmd = u32at(cmds, cur);
+        const cmdsize = u32at(cmds, cur + 4);
+        if (cmdsize < 8 || cur + cmdsize > cmds.length) break;
+        if (cmd === 0x1d) return true;
+        cur += cmdsize;
+      }
+      return false;
+    };
+    if (
+      magicBE === 0xcffaedfe ||
+      magicBE === 0xfeedfacf ||
+      magicBE === 0xcefaedfe ||
+      magicBE === 0xfeedface
+    ) {
+      if (sliceHasCodeSignature(0, size)) return "macho-code-signature";
+    } else if (magicBE === 0xcafebabe && size >= 28) {
+      const nfat = head.readUInt32BE(4);
+      if (nfat >= 1 && nfat <= 30 && 8 + nfat * 20 <= size) {
+        const fatHeader = readAt(0, 8 + nfat * 20);
+        for (let i = 0; i < nfat; i++) {
+          const entryOff = 8 + i * 20;
+          const sliceOff = fatHeader.readUInt32BE(entryOff + 8);
+          const sliceSize = fatHeader.readUInt32BE(entryOff + 12);
+          if (sliceHasCodeSignature(sliceOff, sliceSize)) {
+            return "macho-code-signature";
+          }
+        }
+      }
+    }
+
+    // 2. PE32 / PE32+ carrying Authenticode (DataDirectory[4]).
+    if (head[0] === 0x4d && head[1] === 0x5a && size >= 0x40) {
+      const lfanew = head.readUInt32LE(0x3c);
+      if (lfanew >= 0x40 && lfanew + 26 <= size) {
+        // One measured window covering the signature, optional-header magic,
+        // NumberOfRvaAndSizes, and DataDirectory[4] (+8) for both PE32/PE32+.
+        const dd4End = lfanew + 24 + 144 + 8;
+        const peHead = readAt(lfanew, Math.min(dd4End - lfanew, size - lfanew));
+        if (
+          peHead.length >= 26 &&
+          peHead.readUInt32LE(0) === 0x00004550
+        ) {
+          const optOff = 24;
+          const optMagic = peHead.readUInt16LE(optOff);
+          const rvaCountOff =
+            optMagic === 0x10b ? optOff + 92 : optMagic === 0x20b ? optOff + 108 : -1;
+          const dd4Off =
+            optMagic === 0x10b ? optOff + 128 : optMagic === 0x20b ? optOff + 144 : -1;
+          if (rvaCountOff > 0 && dd4Off + 8 <= peHead.length) {
+            const numRva = peHead.readUInt32LE(rvaCountOff);
+            if (numRva >= 5) {
+              const certOffset = peHead.readUInt32LE(dd4Off);
+              const certSize = peHead.readUInt32LE(dd4Off + 4);
+              if (certOffset > 0 && certSize > 0) {
+                return "pe-authenticode-signature";
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3-5. Tail probes: Deno (64 B), PyInstaller cookie (64 KiB), ZIP EOCD
+    // (64 KiB + 22 B search window), exactly as the buffer version scans.
+    const tailLen = Math.min(size, 65_557);
+    const tail = readAt(size - tailLen, tailLen);
+    const tail64 = tail.subarray(Math.max(0, tail.length - 64));
+    if (tail64.includes(DENO_STANDALONE_MAGIC)) return "deno-standalone";
+    if (tail.includes(PYINSTALLER_COOKIE_MAGIC)) return "pyinstaller-archive";
+    if (size >= 22) {
+      const tailStart = size - tail.length;
+      for (let pos = tail.length - 22; pos >= 0; pos--) {
+        if (
+          tail[pos] === 0x50 &&
+          tail[pos + 1] === 0x4b &&
+          tail[pos + 2] === 0x05 &&
+          tail[pos + 3] === 0x06
+        ) {
+          const absolutePos = tailStart + pos;
+          if (absolutePos + 22 + tail.readUInt16LE(pos + 20) === size) {
+            return "zip-sfx-trailer";
+          }
+        }
+      }
+    }
+    return "none";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Pre-packed / virtualized native inputs BLA must not mutate (Issue #169 class).
+ * Adding a mapped decoy section or an EOF trailer to an image whose own
+ * unpacker validates its layout or reads an appended payload risks breaking the
+ * program at startup, and any added decoy section sits outside the protected
+ * region anyway. Detection is structural and precision-first: every rule below
+ * comes from the public PE/ELF/Mach-O container specs and the published header
+ * layouts of the packers themselves, never from a bare substring scan.
+ */
+export type NativePackerSignature =
+  | "none"
+  | "upx"
+  | "vmprotect"
+  | "themida-winlicense"
+  | "enigma"
+  | "mpress"
+  | "nuitka-onefile";
+
+/** Exact section / segment names emitted by well-known packers (NUL-trimmed). */
+const PACKER_SECTION_NAMES: ReadonlyMap<string, Exclude<NativePackerSignature, "none">> =
+  new Map([
+    ["UPX0", "upx"],
+    ["UPX1", "upx"],
+    ["UPX2", "upx"],
+    // UPX 3.92+ Mach-O segment `UPX_DATA` and its section `upx_data`.
+    ["UPX_DATA", "upx"],
+    ["upx_data", "upx"],
+    [".vmp0", "vmprotect"],
+    [".vmp1", "vmprotect"],
+    [".vmp2", "vmprotect"],
+    [".themida", "themida-winlicense"],
+    [".winlice", "themida-winlicense"],
+    [".enigma1", "enigma"],
+    [".enigma2", "enigma"],
+    [".mpress1", "mpress"],
+    [".mpress2", "mpress"],
+  ]);
+
+function matchPackerSectionName(rawName: string): NativePackerSignature {
+  const nul = rawName.indexOf("\0");
+  const name = nul >= 0 ? rawName.slice(0, nul) : rawName;
+  if (name.length === 0) return "none";
+  const exact = PACKER_SECTION_NAMES.get(name);
+  if (exact !== undefined) return exact;
+  if (/^\.vmp\d$/.test(name)) return "vmprotect";
+  return "none";
+}
+
+// UPX PackHeader constants (public UPX format: `UPX_MAGIC_LE32` followed by
+// version, format, method, level, length fields, and — since version 10 — a
+// trailing mod-251 checksum over bytes [4, size - 1)).
+const UPX_MAGIC_LE32 = 0x21585055; // "UPX!"
+const UPX_VALID_FORMATS: ReadonlySet<number> = new Set([
+  1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+  25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 42, 43, 44, 45, 46,
+  129, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
+]);
+const UPX_VALID_METHODS: ReadonlySet<number> = new Set([
+  2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18,
+]);
+
+function upxPackHeaderSize(version: number, format: number): number {
+  if (version <= 3) return 24;
+  if (version <= 9) {
+    if (format === 1 || format === 2) return 20;
+    if (format === 3 || format === 7) return 25;
+    return 28;
+  }
+  if (format === 1 || format === 2) return 22;
+  if (format === 3 || format === 7) return 27;
+  return 32;
+}
+
+/**
+ * Validates a candidate UPX PackHeader at `offset`. Requiring a known format,
+ * a known compression method, plausible uncompressed/compressed lengths, and
+ * the mod-251 header checksum makes an accidental match on ordinary code or
+ * data effectively impossible (unlike a bare 4-byte `UPX!` substring search,
+ * which has ~2% odds of a chance hit inside a 100 MiB binary).
+ */
+function isUpxPackHeaderAt(buf: Buffer, offset: number): boolean {
+  if (offset < 0 || offset + 20 > buf.length) return false;
+  if (buf.readUInt32LE(offset) !== UPX_MAGIC_LE32) return false;
+  const version = buf[offset + 4]!;
+  const format = buf[offset + 5]!;
+  const method = buf[offset + 6]!;
+  const level = buf[offset + 7]!;
+  // Version >= 10 carries the header checksum; modern UPX (3.x–5.x) writes 12–14.
+  if (version < 10 || version > 40) return false;
+  if (!UPX_VALID_FORMATS.has(format)) return false;
+  if (!UPX_VALID_METHODS.has(method)) return false;
+  if ((level & 0x0f) > 10) return false;
+  const size = upxPackHeaderSize(version, format);
+  if (offset + size > buf.length) return false;
+  let sum = 0;
+  for (let i = 4; i < size - 1; i++) sum += buf[offset + i]!;
+  if (buf[offset + size - 1] !== sum % 251) return false;
+  if (format < 128) {
+    if (format === 1 || format === 2) {
+      return buf.readUInt16LE(offset + 16) >= 2 && buf.readUInt16LE(offset + 18) >= 2;
+    }
+    if (format === 3 || format === 7) {
+      const uLen = buf.readUIntLE(offset + 16, 3);
+      const cLen = buf.readUIntLE(offset + 19, 3);
+      return uLen >= 2 && cLen >= 2;
+    }
+    return (
+      buf.readUInt32LE(offset + 16) >= 2 &&
+      buf.readUInt32LE(offset + 20) >= 2 &&
+      buf.readUInt32LE(offset + 24) >= 1
+    );
+  }
+  return (
+    buf.readUInt32BE(offset + 8) >= 2 &&
+    buf.readUInt32BE(offset + 12) >= 2 &&
+    buf.readUInt32BE(offset + 24) >= 1
+  );
+}
+
+const UPX_SCAN_WINDOW_BYTES = 65_536;
+
+function windowHasUpxPackHeader(window: Buffer): boolean {
+  let from = 0;
+  while (from + 20 <= window.length) {
+    const idx = window.indexOf(UPX_MAGIC_BUFFER, from);
+    if (idx < 0) return false;
+    if (isUpxPackHeaderAt(window, idx)) return true;
+    from = idx + 4;
+  }
+  return false;
+}
+
+const UPX_MAGIC_BUFFER = Buffer.from([0x55, 0x50, 0x58, 0x21]); // "UPX!"
+
+/** Validates UPX's 12-byte `l_info` loader trailer (`l_checksum, l_magic, l_lsize, l_version, l_format`). */
+function isUpxLoaderInfo(buf: Buffer): boolean {
+  if (buf.length < 12) return false;
+  if (buf.readUInt32LE(4) !== UPX_MAGIC_LE32) return false;
+  const lsize = buf.readUInt16LE(8);
+  const version = buf[10]!;
+  const format = buf[11]!;
+  return lsize >= 16 && version >= 1 && version <= 40 && UPX_VALID_FORMATS.has(format);
+}
+
+type BoundedReader = (offset: number, length: number) => Buffer;
+
+function readU16(buf: Buffer, off: number, littleEndian: boolean): number {
+  return littleEndian ? buf.readUInt16LE(off) : buf.readUInt16BE(off);
+}
+
+function readU32(buf: Buffer, off: number, littleEndian: boolean): number {
+  return littleEndian ? buf.readUInt32LE(off) : buf.readUInt32BE(off);
+}
+
+function readU64(buf: Buffer, off: number, littleEndian: boolean): bigint {
+  return littleEndian ? buf.readBigUInt64LE(off) : buf.readBigUInt64BE(off);
+}
+
+function toSafeNumber(value: bigint, max: number): number | undefined {
+  if (value < 0n || value > BigInt(max)) return undefined;
+  return Number(value);
+}
+
+function detectElfPacker(readAt: BoundedReader, size: number, head: Buffer): NativePackerSignature {
+  if (head.length < 52) return "none";
+  const eiClass = head[4];
+  const eiData = head[5];
+  if ((eiClass !== 1 && eiClass !== 2) || (eiData !== 1 && eiData !== 2)) return "none";
+  const is64 = eiClass === 2;
+  const le = eiData === 1;
+  const headerSize = is64 ? 64 : 52;
+  if (head.length < headerSize) return "none";
+
+  const phoff = is64
+    ? toSafeNumber(readU64(head, 32, le), size)
+    : readU32(head, 28, le);
+  const shoff = is64
+    ? toSafeNumber(readU64(head, 40, le), size)
+    : readU32(head, 32, le);
+  const phentsize = readU16(head, is64 ? 54 : 42, le);
+  const phnum = readU16(head, is64 ? 56 : 44, le);
+  const shentsize = readU16(head, is64 ? 58 : 46, le);
+  const shnum = readU16(head, is64 ? 60 : 48, le);
+  const shstrndx = readU16(head, is64 ? 62 : 50, le);
+
+  // 1. Section names from `.shstrtab` (bounded: at most 4096 headers, 1 MiB string table).
+  if (
+    shoff !== undefined &&
+    shoff > 0 &&
+    shnum >= 2 &&
+    shnum <= 4096 &&
+    shstrndx > 0 &&
+    shstrndx < shnum &&
+    shentsize >= (is64 ? 64 : 40) &&
+    shoff + shnum * shentsize <= size
+  ) {
+    const shTable = readAt(shoff, shnum * shentsize);
+    if (shTable.length === shnum * shentsize) {
+      const strHdrOff = shstrndx * shentsize;
+      const strType = readU32(shTable, strHdrOff + 4, le);
+      const strOffset = is64
+        ? toSafeNumber(readU64(shTable, strHdrOff + 24, le), size)
+        : readU32(shTable, strHdrOff + 16, le);
+      const strSize = is64
+        ? toSafeNumber(readU64(shTable, strHdrOff + 32, le), 1024 * 1024)
+        : readU32(shTable, strHdrOff + 20, le);
+      if (
+        strType === 3 && // SHT_STRTAB
+        strOffset !== undefined &&
+        strSize !== undefined &&
+        strSize > 0 &&
+        strOffset + strSize <= size
+      ) {
+        const strtab = readAt(strOffset, strSize);
+        for (let i = 1; i < shnum; i++) {
+          const nameOff = readU32(shTable, i * shentsize, le);
+          if (nameOff >= strtab.length) continue;
+          let end = nameOff;
+          while (end < strtab.length && strtab[end] !== 0) end++;
+          const packer = matchPackerSectionName(strtab.subarray(nameOff, end).toString("latin1"));
+          if (packer !== "none") return packer;
+        }
+      }
+    }
+  }
+
+  // 2. UPX `l_info` sits immediately after the program-header table (works on
+  //    UPX-packed ELFs whose section header table was stripped).
+  const minPhEnt = is64 ? 56 : 32;
+  if (
+    phoff !== undefined &&
+    phoff > 0 &&
+    phnum >= 1 &&
+    phnum <= 128 &&
+    phentsize >= minPhEnt &&
+    phoff + phnum * phentsize + 12 <= size
+  ) {
+    if (isUpxLoaderInfo(readAt(phoff + phnum * phentsize, 12))) {
+      return "upx";
+    }
+  }
+  return "none";
+}
+
+function machoSlicePacker(
+  readAt: BoundedReader,
+  sliceOff: number,
+  sliceLen: number,
+): NativePackerSignature {
+  if (sliceOff < 0 || sliceLen < 28) return "none";
+  const header = readAt(sliceOff, 32);
+  if (header.length < 28) return "none";
+  const magicBE = header.readUInt32BE(0);
+  const is64LE = magicBE === 0xcffaedfe;
+  const is64BE = magicBE === 0xfeedfacf;
+  const is32LE = magicBE === 0xcefaedfe;
+  const is32BE = magicBE === 0xfeedface;
+  if (!is64LE && !is64BE && !is32LE && !is32BE) return "none";
+  const is64 = is64LE || is64BE;
+  const le = is64LE || is32LE;
+  const headerSize = is64 ? 32 : 28;
+  const ncmds = readU32(header, 16, le);
+  const sizeofcmds = readU32(header, 20, le);
+  if (ncmds === 0 || ncmds > 4096 || sizeofcmds > 4 * 1024 * 1024 || headerSize + sizeofcmds > sliceLen) {
+    return "none";
+  }
+  const cmds = readAt(sliceOff + headerSize, sizeofcmds);
+  const segCmdSize = is64 ? 72 : 56;
+  const secSize = is64 ? 80 : 68;
+  const nsectsOff = is64 ? 64 : 48;
+  for (let i = 0, cur = 0; i < ncmds && cur + 8 <= cmds.length; i++) {
+    const cmd = readU32(cmds, cur, le);
+    const cmdsize = readU32(cmds, cur + 4, le);
+    if (cmdsize < 8 || cur + cmdsize > cmds.length) break;
+    // LC_SEGMENT (0x1) / LC_SEGMENT_64 (0x19): segment name + each section's name.
+    if ((cmd === 0x1 && !is64) || (cmd === 0x19 && is64)) {
+      if (cmdsize >= segCmdSize) {
+        const segName = cmds.subarray(cur + 8, cur + 24).toString("latin1");
+        const segPacker = matchPackerSectionName(segName);
+        if (segPacker !== "none") return segPacker;
+        const nsects = readU32(cmds, cur + nsectsOff, le);
+        if (nsects <= 4096 && segCmdSize + nsects * secSize <= cmdsize) {
+          for (let s = 0; s < nsects; s++) {
+            const secOff = cur + segCmdSize + s * secSize;
+            const sectName = cmds.subarray(secOff, secOff + 16).toString("latin1");
+            const secPacker = matchPackerSectionName(sectName);
+            if (secPacker !== "none") return secPacker;
+          }
+        }
+      }
+    }
+    cur += cmdsize;
+  }
+  return "none";
+}
+
+function detectMachOPacker(readAt: BoundedReader, size: number, head: Buffer): NativePackerSignature {
+  const magicBE = head.readUInt32BE(0);
+  if (
+    magicBE === 0xcffaedfe ||
+    magicBE === 0xfeedfacf ||
+    magicBE === 0xcefaedfe ||
+    magicBE === 0xfeedface
+  ) {
+    return machoSlicePacker(readAt, 0, size);
+  }
+  // Universal (fat) binary: FAT_MAGIC 0xcafebabe / FAT_CIGAM 0xbebafeca (32-bit
+  // fat_arch) and FAT_MAGIC_64 0xcafebabf / FAT_CIGAM_64 0xbfbafeca (64-bit).
+  if (
+    (magicBE === 0xcafebabe || magicBE === 0xbebafeca ||
+      magicBE === 0xcafebabf || magicBE === 0xbfbafeca) &&
+    head.length >= 8
+  ) {
+    const le = magicBE === 0xbebafeca || magicBE === 0xbfbafeca;
+    const is64 = magicBE === 0xcafebabf || magicBE === 0xbfbafeca;
+    const archSize = is64 ? 32 : 20;
+    const nfat = readU32(head, 4, le);
+    if (nfat >= 1 && nfat <= 30 && 8 + nfat * archSize <= size) {
+      const table = readAt(0, 8 + nfat * archSize);
+      for (let i = 0; i < nfat; i++) {
+        const entryOff = 8 + i * archSize;
+        const sliceOff = is64
+          ? toSafeNumber(readU64(table, entryOff + 8, le), size)
+          : readU32(table, entryOff + 8, le);
+        const sliceSize = is64
+          ? toSafeNumber(readU64(table, entryOff + 16, le), size)
+          : readU32(table, entryOff + 12, le);
+        if (sliceOff === undefined || sliceSize === undefined || sliceOff + sliceSize > size) continue;
+        const packer = machoSlicePacker(readAt, sliceOff, sliceSize);
+        if (packer !== "none") return packer;
+      }
+    }
+  }
+  return "none";
+}
+
+interface PePackerProbe {
+  readonly packer: NativePackerSignature;
+  /** File offset of the Authenticode WIN_CERTIFICATE table, when present and in bounds. */
+  readonly certificateOffset?: number;
+}
+
+function probePeForPacker(readAt: BoundedReader, size: number, head: Buffer): PePackerProbe {
+  if (head.length < 0x40 || head[0] !== 0x4d || head[1] !== 0x5a) return { packer: "none" };
+  const lfanew = head.readUInt32LE(0x3c);
+  if (lfanew < 0x40 || lfanew + 24 > size) return { packer: "none" };
+  const coff = readAt(lfanew, 24);
+  if (coff.length < 24 || coff.readUInt32LE(0) !== 0x00004550) return { packer: "none" };
+  const numSections = coff.readUInt16LE(6);
+  const sizeOfOptionalHeader = coff.readUInt16LE(20);
+  const optOff = lfanew + 24;
+  const secTableOff = optOff + sizeOfOptionalHeader;
+
+  let packer: NativePackerSignature = "none";
+  if (numSections >= 1 && numSections <= 96 && secTableOff + numSections * 40 <= size) {
+    const table = readAt(secTableOff, numSections * 40);
+    for (let i = 0; i < numSections && i * 40 + 8 <= table.length; i++) {
+      const hit = matchPackerSectionName(table.subarray(i * 40, i * 40 + 8).toString("latin1"));
+      if (hit !== "none") {
+        packer = hit;
+        break;
+      }
+    }
+  }
+
+  let certificateOffset: number | undefined;
+  if (sizeOfOptionalHeader >= 2 && optOff + 2 <= size) {
+    const optHead = readAt(optOff, Math.min(sizeOfOptionalHeader, 176));
+    const optMagic = optHead.length >= 2 ? optHead.readUInt16LE(0) : 0;
+    const rvaCountOff = optMagic === 0x10b ? 92 : optMagic === 0x20b ? 108 : -1;
+    const dd4Off = optMagic === 0x10b ? 128 : optMagic === 0x20b ? 144 : -1;
+    if (rvaCountOff > 0 && dd4Off + 8 <= optHead.length) {
+      const numRva = optHead.readUInt32LE(rvaCountOff);
+      if (numRva >= 5) {
+        const certOffset = optHead.readUInt32LE(dd4Off);
+        const certSize = optHead.readUInt32LE(dd4Off + 4);
+        if (certOffset >= 8 && certSize > 0 && certOffset <= size) {
+          certificateOffset = certOffset;
+        }
+      }
+    }
+  }
+  return { packer, ...(certificateOffset !== undefined ? { certificateOffset } : {}) };
+}
+
+// Nuitka onefile overlay payload (`_NUITKA_ONEFILE_PAYLOAD_OVERLAY_BOOL`, used
+// on Windows for payloads near the PE image limit or when requested). Per
+// Nuitka's public bootstrap/compressor format, release builds carry NO ASCII
+// magic (`"KAYKAY!"` is a `_NUITKA_DEBUG`-only aid); the release trailer is an
+// 8-byte little-endian `payload_size` at `attached_end - 8` (where
+// `attached_end` is EOF, or the PE certificate-table offset when signed)
+// pointing back to `{ toc_size: u64, body_size: u64 }`, followed by the TOC,
+// the body, and 0–7 zero alignment bytes.
+const NUITKA_DEBUG_PAYLOAD_MAGIC = Buffer.from("KAYKAY!", "ascii");
+const NUITKA_MAX_TOC_READ_BYTES = 16 * 1024 * 1024;
+const NUITKA_ENTRY_FLAG_EXECUTABLE = 1;
+const NUITKA_ENTRY_FLAG_SYMLINK = 2;
+const NUITKA_ENTRY_FLAG_LAST = 4;
+const NUITKA_ENTRY_FLAGS_MASK =
+  NUITKA_ENTRY_FLAG_EXECUTABLE | NUITKA_ENTRY_FLAG_SYMLINK | NUITKA_ENTRY_FLAG_LAST;
+
+function readNuitkaName(
+  toc: Buffer,
+  start: number,
+  utf16: boolean,
+): { readonly end: number } | undefined {
+  const unit = utf16 ? 2 : 1;
+  let cursor = start;
+  let units = 0;
+  while (cursor + unit <= toc.length && units < 4096) {
+    if (utf16) {
+      const code = toc.readUInt16LE(cursor);
+      if (code === 0) {
+        return units > 0 ? { end: cursor + 2 } : undefined;
+      }
+      if (code < 0x20 || code === 0x7f) return undefined;
+    } else {
+      const byte = toc[cursor]!;
+      if (byte === 0) {
+        return units > 0 ? { end: cursor + 1 } : undefined;
+      }
+      if (byte < 0x20 || byte === 0x7f) return undefined;
+    }
+    cursor += unit;
+    units++;
+  }
+  return undefined;
+}
+
+function parseNuitkaToc(
+  toc: Buffer,
+  entryFixedSize: 12 | 16,
+  utf16: boolean,
+): { readonly entries: number; readonly totalSize: bigint } | undefined {
+  let cursor = 0;
+  let entries = 0;
+  let totalSize = 0n;
+  while (cursor < toc.length) {
+    if (toc.length - cursor < entryFixedSize) return undefined;
+    const flags = toc.readUInt32LE(cursor);
+    if ((flags & ~NUITKA_ENTRY_FLAGS_MASK) !== 0) return undefined;
+    const size =
+      entryFixedSize === 16
+        ? toc.readBigUInt64LE(cursor + 8)
+        : toc.readBigUInt64LE(cursor + 4);
+    const name = readNuitkaName(toc, cursor + entryFixedSize, utf16);
+    if (!name) return undefined;
+    cursor = name.end;
+    if ((flags & NUITKA_ENTRY_FLAG_SYMLINK) !== 0) {
+      const link = readNuitkaName(toc, cursor, utf16);
+      if (!link) return undefined;
+      cursor = link.end;
+    } else {
+      totalSize += size;
+    }
+    entries++;
+    if ((flags & NUITKA_ENTRY_FLAG_LAST) !== 0) {
+      return cursor === toc.length ? { entries, totalSize } : undefined;
+    }
+  }
+  return undefined;
+}
+
+function hasNuitkaOnefileOverlay(readAt: BoundedReader, attachedEnd: number): boolean {
+  if (attachedEnd < 8 + 16 + 13) return false;
+  const trailer = readAt(attachedEnd - 8, 8);
+  if (trailer.length < 8) return false;
+  const payloadSize = toSafeNumber(trailer.readBigUInt64LE(0), attachedEnd - 8);
+  if (payloadSize === undefined || payloadSize < 16 + 13) return false;
+  const start = attachedEnd - 8 - payloadSize;
+
+  const head = readAt(start, 23);
+  if (head.length < 16) return false;
+  const hasDebugMagic =
+    head.length >= 23 && head.subarray(0, 7).equals(NUITKA_DEBUG_PAYLOAD_MAGIC);
+  const headerSize = hasDebugMagic ? 23 : 16;
+  if (payloadSize < headerSize + 13) return false;
+  const tocSize = toSafeNumber(
+    head.readBigUInt64LE(hasDebugMagic ? 7 : 0),
+    NUITKA_MAX_TOC_READ_BYTES,
+  );
+  const bodySize = toSafeNumber(
+    head.readBigUInt64LE(hasDebugMagic ? 15 : 8),
+    Number.MAX_SAFE_INTEGER,
+  );
+  if (tocSize === undefined || bodySize === undefined) return false;
+  if (tocSize < 13 || tocSize > 256 * 1024 * 1024) return false;
+  const accounted = headerSize + tocSize + bodySize;
+  if (accounted > payloadSize) return false;
+  const slack = payloadSize - accounted;
+  // Windows pads the payload to an 8-byte boundary so an Authenticode
+  // certificate table that follows is double-word aligned.
+  if (slack > 7) return false;
+  if (slack > 0) {
+    const pad = readAt(start + accounted, slack);
+    if (pad.length !== slack || pad.some((b) => b !== 0)) return false;
+  }
+
+  const toc = readAt(start + headerSize, tocSize);
+  if (toc.length !== tocSize) return false;
+  for (const entryFixedSize of [16, 12] as const) {
+    for (const utf16 of [false, true]) {
+      const parsed = parseNuitkaToc(toc, entryFixedSize, utf16);
+      if (parsed && parsed.entries >= 1 && (parsed.totalSize > 0n || bodySize === 0)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function detectNativePackerFromReader(readAt: BoundedReader, size: number): NativePackerSignature {
+  if (size < 32) return "none";
+  const head = readAt(0, Math.min(size, 4096));
+  if (head.length < 16) return "none";
+
+  let certificateOffset: number | undefined;
+  if (
+    head[0] === 0x7f &&
+    head[1] === 0x45 &&
+    head[2] === 0x4c &&
+    head[3] === 0x46
+  ) {
+    const elf = detectElfPacker(readAt, size, head);
+    if (elf !== "none") return elf;
+  } else if (head[0] === 0x4d && head[1] === 0x5a) {
+    const pe = probePeForPacker(readAt, size, head);
+    if (pe.packer !== "none") return pe.packer;
+    certificateOffset = pe.certificateOffset;
+  } else {
+    const macho = detectMachOPacker(readAt, size, head);
+    if (macho !== "none") return macho;
+  }
+
+  // Checksum-validated UPX PackHeader in bounded head/tail windows.
+  if (windowHasUpxPackHeader(head)) return "upx";
+  if (size > head.length) {
+    const tailLen = Math.min(size, UPX_SCAN_WINDOW_BYTES);
+    if (windowHasUpxPackHeader(readAt(size - tailLen, tailLen))) return "upx";
+  }
+
+  // Nuitka onefile overlay trailer (self-describing TOC + payload size).
+  const attachedEnd = certificateOffset ?? size;
+  if (hasNuitkaOnefileOverlay(readAt, attachedEnd)) return "nuitka-onefile";
+
+  return "none";
+}
+
+/**
+ * Detects whether a native ELF / Mach-O / PE binary is already packed or
+ * virtualized (UPX, VMProtect, Themida/WinLicense, Enigma, MPRESS) or carries a
+ * Nuitka onefile overlay payload. Callers must preserve such inputs byte-exact
+ * and report an honest skip: the user has to harden the unpacked build output
+ * before running their packer.
+ */
+export function detectNativePacker(bytes: Buffer): NativePackerSignature {
+  const readAt: BoundedReader = (offset, length) => {
+    if (offset < 0 || length <= 0 || offset >= bytes.length) return Buffer.alloc(0);
+    return bytes.subarray(offset, Math.min(bytes.length, offset + length));
+  };
+  return detectNativePackerFromReader(readAt, bytes.length);
+}
+
+/**
+ * File-backed twin of {@link detectNativePacker} with identical results: reads
+ * only container headers, bounded string/TOC tables, and 64 KiB head/tail
+ * windows so the MCP write planner can classify a multi-hundred-MiB binary
+ * without materialising it.
+ */
+export function detectNativePackerInFile(filePath: string): NativePackerSignature {
+  let fd: number;
+  try {
+    fd = openSync(filePath, "r");
+  } catch {
+    return "none";
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size < 32) return "none";
+    const readAt: BoundedReader = (offset, length) => {
+      if (offset < 0 || length <= 0 || offset >= size) return Buffer.alloc(0);
+      const want = Math.min(length, size - offset);
+      const buf = Buffer.allocUnsafe(want);
+      let read = 0;
+      while (read < want) {
+        const n = readSync(fd, buf, read, want - read, offset + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      return buf.subarray(0, read);
+    };
+    return detectNativePackerFromReader(readAt, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Protects a Native Binary (ELF / Mach-O / PE) against REA's native & desktop analyzers
  * while strictly preserving ELF64 `PT_LOAD` (`p_offset`, `p_filesz`, `p_memsz` / BSS) and
  * section header boundaries. Real Electron fuses are only mutated when an explicit
@@ -1952,6 +3610,12 @@ export function protectNativeBinary(
   readonly bunStandaloneCarrier: BunCarrierDetection["kind"];
   readonly bunStandaloneGraphPreserved: boolean;
   readonly nativeAppendHazard: NativeEofAppendHazard;
+  /**
+   * Pre-packed / virtualized input signature observed before mutation. When not
+   * `"none"`, the binary is returned byte-exact: mutating a packed image risks
+   * breaking its unpacker and adds nothing inside the protected region.
+   */
+  readonly nativePacker: NativePackerSignature;
   readonly nativeBinaryPreserved: boolean;
 } {
   const bunCarrier = detectBunStandaloneGraph(bytes);
@@ -1976,13 +3640,17 @@ export function protectNativeBinary(
       bunStandaloneCarrier: bunCarrier.kind,
       bunStandaloneGraphPreserved: true,
       nativeAppendHazard: "none",
+      nativePacker: "none",
       nativeBinaryPreserved: true,
     };
   }
   const appendHazard = options.electronHardeningContext
     ? "none"
     : detectNativeEofAppendHazard(bytes);
-  if (appendHazard !== "none") {
+  const packer = options.electronHardeningContext
+    ? "none"
+    : detectNativePacker(bytes);
+  if (appendHazard !== "none" || packer !== "none") {
     return {
       buffer: Buffer.from(bytes),
       rustcHashesInjected: 0,
@@ -2000,6 +3668,7 @@ export function protectNativeBinary(
       bunStandaloneCarrier: bunCarrier.kind,
       bunStandaloneGraphPreserved: false,
       nativeAppendHazard: appendHazard,
+      nativePacker: packer,
       nativeBinaryPreserved: true,
     };
   }
@@ -2035,8 +3704,8 @@ export function protectNativeBinary(
     workingInput[0] === 0x4d &&
     workingInput[1] === 0x5a;
   // The detector routes managed assemblies to the .NET shield, but
-  // protectNativeBinary is exported, and injecting a `.enclave` decoy section
-  // into a CLR image corrupts an assembly the caller is told was hardened.
+  // protectNativeBinary is exported, and injecting a decoy section into a CLR
+  // image corrupts an assembly the caller is told was hardened.
   if (isPeMagic && hasManagedClrMetadata(workingInput)) {
     throw new InvalidNativeBinaryError(
       "Refusing to harden a managed CLR assembly with the native PE shield: " +
@@ -2087,7 +3756,7 @@ export function protectNativeBinary(
     rustcLines.push(`/rustc/${hash}/library/core/src/enclave_guard.rs\0`);
   }
 
-  // 2. Framed Go buildinfo + compact mapped Go plant (avoids 1.1 MB unmapped EOF bloat when .enclave is mapped)
+  // 2. Framed Go buildinfo + compact mapped Go plant (avoids 1.1 MB unmapped EOF bloat when a decoy section is mapped)
   const goBuildInfo = buildGoBuildInfoExhaustionPayload(prng, intensity, {
     omitBanner: true,
   });
@@ -2165,6 +3834,7 @@ export function protectNativeBinary(
       workingInput,
       elfBefore,
       combinedElfEnclave,
+      prng.derive("native.elf64.section"),
     );
     if (elfInjected.segmentAdded) {
       workingInput = Buffer.from(elfInjected.buffer);
@@ -2188,6 +3858,7 @@ export function protectNativeBinary(
     const elf32Injected = injectMappedElf32DecoySegment(
       workingInput,
       combinedElfEnclave,
+      prng.derive("native.elf32.section"),
     );
     if (elf32Injected.segmentAdded) {
       workingInput = Buffer.from(elf32Injected.buffer);
@@ -2199,11 +3870,23 @@ export function protectNativeBinary(
     }
   }
 
+  const peLayoutBefore = isPeMagic ? parsePeLayout(workingInput) : undefined;
+  const peTakenSectionNames = peLayoutBefore
+    ? new Set(
+        peLayoutBefore.sections.map((section) => section.name.replace(/\0+$/, "")),
+      )
+    : undefined;
+  const peSectionName = pickPolymorphicSectionName(
+    prng.derive("native.pe.section"),
+    PE_DECOY_SECTION_NAMES,
+    peTakenSectionNames,
+  );
   const peDecoyPayload = isPeMagic
     ? buildWindowsPeDecoyCodeAndRttiPayload(
         prng,
         intensity,
         peHeaderInfo?.machine ?? 0x8664,
+        peSectionName,
       )
     : undefined;
   let peSectionInjected = false;
@@ -2216,6 +3899,7 @@ export function protectNativeBinary(
     const peInjected = injectMappedWindowsPeDecoySection(
       workingInput,
       combinedPeEnclave,
+      peSectionName,
     );
     workingInput = Buffer.from(peInjected.buffer);
     if (peInjected.sectionAdded || peInjected.slackPlanted) {
@@ -2223,6 +3907,12 @@ export function protectNativeBinary(
       peSectionHeaderAdded = peInjected.sectionAdded;
       decoyFunctionIslandsInjected = peDecoyPayload.decoyFunctionIslandsCount;
       patchedInPlaceCount += 1;
+    }
+    // Same reason the ELF64 path re-reads its output: a rewritten section count
+    // or image size that no longer matches the section table is a corrupted
+    // container, and reporting it as protected would be a false claim.
+    if (peLayoutBefore) {
+      validatePeLayoutAfterProtection(peLayoutBefore, workingInput, peInjected.sectionAdded);
     }
   }
 
@@ -2245,7 +3935,10 @@ export function protectNativeBinary(
     shieldTrailer.length > 0
       ? Buffer.concat([workingInput, shieldTrailer])
       : workingInput;
-  const binarySectionsPatched = 1 + patchedInPlaceCount + (elfBefore ? 2 : 0);
+  // Count the headers and sections actually written. A trailer-only pass
+  // (including every Mach-O, which has no injection branch) patches nothing.
+  const binarySectionsPatched =
+    patchedInPlaceCount + (elfSectionHeaderAdded ? 2 : 0) + (peSectionHeaderAdded ? 1 : 0);
 
   if (elfBefore) {
     const elfAfter = validateElf64Layout(outBytes);
@@ -2323,6 +4016,7 @@ export function protectNativeBinary(
     bunStandaloneCarrier: bunCarrier.kind,
     bunStandaloneGraphPreserved: bunCarrier.kind !== "none",
     nativeAppendHazard: "none",
+    nativePacker: "none",
     nativeBinaryPreserved: false,
   };
 }

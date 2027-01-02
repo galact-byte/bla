@@ -148,20 +148,20 @@ npx bla-agents benchmark
 | **4. Kernel criptografic WebAssembly (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ Trecut |
 | **5. Fișier binar nativ ELF64 Rust/Go/Electron/Dart** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ Trecut |
 | **6. Bază de date locală de licențe SQLite (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ Trecut |
-| **7. Model AI de edge proprietar (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ Trecut |
+| **7. Model AI de edge proprietar (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ Trecut |
 | **8. Bytecode Android Dalvik (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ Trecut |
 | **9. PropertyList de bundle Apple (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ Trecut |
-| **10. Assembly CLR gestionat .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ Trecut |
+| **10. Assembly CLR gestionat .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ Trecut |
 | **11. Modul BEAM Erlang/OTP (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ Trecut |
 | **12. Bytecode de contract EVM (metadate Solidity)** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ Trecut |
 | **13. Captură de rețea libpcap (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ Trecut |
-| **14. Modul text NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ Trecut |
+| **14. Modul text NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ Trecut |
 | **15. Tabel de șiruri de licență JavaScript (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ Trecut |
-| **16. Metadate de model GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ Trecut |
+| **16. Metadate de model GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ Trecut |
 
 ### Cost suplimentar de inginerie (măsurat)
 
-Pe un fixture JS cu 21 de module (61,142 B cod sursă), benchmark-ul A/B intercalat (PR #344) a redus timpul median (p50) de compilare cu 36,3% în modul `bankrupt` (2,169.73 → 1,381.48 ms) și cu 35,9% în modul `balanced` (981.79 → 628.92 ms), cu ieșire identică octet cu octet. Pornirea procesului + execuția au măsurat 52.5 ms fără protecție față de 64.6 ms în `balanced` (raport împerecheat 1.16×) și 63.9 ms în `bankrupt` (1.32×) — aproximativ 11–12 ms cost unic de preambul per proces CLI de scurtă durată. Dimensiunea artefactului generat a fost de 5,000,060 B (81.8×). CI-ul rulează 249 de fișiere de test (peste 1,725 de teste) pe Ubuntu (Node 22.23.4 și 24), macOS (Node 24) și Windows (Node 24). Reproduce cifrele de compilare cu:
+Pe un fixture JS cu 21 de module (61,142 B cod sursă), benchmark-ul A/B intercalat (PR #344) a redus timpul median (p50) de compilare cu 36,3% în modul `bankrupt` (2,169.73 → 1,381.48 ms) și cu 35,9% în modul `balanced` (981.79 → 628.92 ms), cu ieșire identică octet cu octet. Pornirea procesului + execuția au măsurat 52.5 ms fără protecție față de 64.6 ms în `balanced` (raport împerecheat 1.16×) și 63.9 ms în `bankrupt` (1.32×) — aproximativ 11–12 ms cost unic de preambul per proces CLI de scurtă durată. Dimensiunea artefactului generat a fost de 5,000,060 B (81.8×). Reproduce cifrele de compilare cu:
 
 ```bash
 node scripts/bench-harden.mjs --intensity=bankrupt --runs=5
@@ -219,7 +219,7 @@ Niciodată. Toate operațiile rulează 100% local pe calculatorul tău.
 ## Documentație
 
 - [Instalare și configurare agent](../installation.md)
-- [Catalog CLI și MCP cu 31 de instrumente](../cli-and-mcp.md)
+- [Catalog CLI și MCP cu 32 de instrumente](../cli-and-mcp.md)
 - [Matrice tehnică de apărare Counter-REA](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [Raport empiric REA și Red-Blue](../redteam/empirical-rea-validation.md)
 - [Declinare de responsabilitate](../../DISCLAIMER.md) · [Licență MIT](../../LICENSE)

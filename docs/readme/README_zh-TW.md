@@ -144,20 +144,20 @@ BLA 明確區分模型估算與實機測量。以下是在 `main`（`37dddd4`，
 | **4. WebAssembly 密碼學核心 (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ 通過 |
 | **5. Native ELF64 Rust/Go/Electron/Dart 二進位檔** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ 通過 |
 | **6. 本地 SQLite 授權資料庫 (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ 通過 |
-| **7. 專有邊緣 AI 模型 (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ 通過 |
+| **7. 專有邊緣 AI 模型 (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ 通過 |
 | **8. Android Dalvik 位元組碼 (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ 通過 |
 | **9. Apple Bundle 屬性表 (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ 通過 |
-| **10. .NET 受控 CLR 組件 (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ 通過 |
+| **10. .NET 受控 CLR 組件 (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ 通過 |
 | **11. Erlang/OTP BEAM 模組 (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ 通過 |
 | **12. EVM 合約位元組碼（Solidity 中繼資料）** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ 通過 |
 | **13. libpcap 網路封包擷取 (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ 通過 |
-| **14. NVIDIA PTX 文字模組 (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ 通過 |
+| **14. NVIDIA PTX 文字模組 (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ 通過 |
 | **15. JavaScript 授權字串表 (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ 通過 |
-| **16. GGUF 模型中繼資料 (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ 通過 |
+| **16. GGUF 模型中繼資料 (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ 通過 |
 
 ### 工程開銷實測
 
-在 21 個模組的 JS 測試夾具（61,142 B 原始碼）上，交錯式 A/B 基準測試（PR #344）將建置 p50 牆鐘時間在 `bankrupt` 強度下縮短了 36.3%（2,169.73 → 1,381.48 ms），在 `balanced` 強度下縮短了 35.9%（981.79 → 628.92 ms），且產出位元組完全一致。行程啟動＋執行時間實測：未加固為 52.5 ms，`balanced` 為 64.6 ms（配對比值 1.16×），`bankrupt` 為 63.9 ms（1.32×）——相當於每個短生命週期 CLI 行程約 11–12 ms 的一次性序言開銷。加固後產物大小為 5,000,060 B（81.8×）。CI 涵蓋 249 個測試檔案（1,725+ 項測試），執行於 Ubuntu（Node 22.23.4 與 24）、macOS（Node 24）及 Windows（Node 24）。可使用 `node scripts/bench-harden.mjs --intensity=bankrupt --runs=5` 重現建置數據。
+在 21 個模組的 JS 測試夾具（61,142 B 原始碼）上，交錯式 A/B 基準測試（PR #344）將建置 p50 牆鐘時間在 `bankrupt` 強度下縮短了 36.3%（2,169.73 → 1,381.48 ms），在 `balanced` 強度下縮短了 35.9%（981.79 → 628.92 ms），且產出位元組完全一致。行程啟動＋執行時間實測：未加固為 52.5 ms，`balanced` 為 64.6 ms（配對比值 1.16×），`bankrupt` 為 63.9 ms（1.32×）——相當於每個短生命週期 CLI 行程約 11–12 ms 的一次性序言開銷。加固後產物大小為 5,000,060 B（81.8×）。可使用 `node scripts/bench-harden.mjs --intensity=bankrupt --runs=5` 重現建置數據。
 
 ### 黑盒 Agent 紅藍對抗評估與真實 Agent 基線
 
@@ -211,7 +211,7 @@ BLA 明確區分模型估算與實機測量。以下是在 `main`（`37dddd4`，
 ## 文件
 
 - [安裝與 Agent 設定](../installation.md)
-- [CLI 與 31 項 MCP 工具目錄](../cli-and-mcp.md)
+- [CLI 與 32 項 MCP 工具目錄](../cli-and-mcp.md)
 - [Counter-REA 技術防禦矩陣](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [實證 REA 與紅藍對抗報告](../redteam/empirical-rea-validation.md)
 - [免責聲明](../../DISCLAIMER.md) · [MIT 授權條款](../../LICENSE)

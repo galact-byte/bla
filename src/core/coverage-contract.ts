@@ -37,7 +37,9 @@ export function buildDefenseCoverageContract(options?: {
   readonly clientProtected?: boolean;
   readonly localServerFixtureVerified?: boolean;
 }): DefenseCoverageContract {
-  const clientProtected = options?.clientProtected ?? true;
+  // No assessment means no evidence of protection. Defaulting to true let a
+  // direct caller claim an "assessed" client artifact for an unexamined target.
+  const clientProtected = options?.clientProtected ?? false;
   const serverVerified = options?.localServerFixtureVerified ?? false;
 
   return {
@@ -175,7 +177,11 @@ export class ReferenceTenantAuthorizationService {
       revoked: false,
     };
     this.sessions.set(sessionId, record);
-    return record;
+    // Hand out a copy: the stored record drives handleRequest's role /
+    // revocation / expiry decisions, so returning it under aliasing would let
+    // any holder mutate those fields (e.g. role -> "admin") on the live
+    // session. Mirrors seedDocument's copy-in discipline.
+    return { ...record };
   }
 
   public revokeSession(sessionId: string): boolean {

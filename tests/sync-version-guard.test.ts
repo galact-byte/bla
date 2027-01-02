@@ -123,6 +123,26 @@ describe("sync-version.mjs semver guard", () => {
     expect(readme).not.toContain("3.7.0");
   });
 
+  it("keeps the SECURITY.md supported-versions table on the release line", () => {
+    const root = makeSandbox("9.9.9");
+    const securityPath = join(root, "SECURITY.md");
+    writeFileSync(
+      securityPath,
+      ["| Version | Supported |", "| --- | --- |", "| 3.10.x | Yes |", "| 3.9.x and earlier | No |", ""].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    const synced = readFileSync(securityPath, "utf8");
+    expect(synced).toContain("| 9.9.x | Yes |");
+    expect(synced).toContain("| 9.8.x and earlier | No |");
+    expect(synced).not.toContain("3.10.x");
+  });
+
   it("accepts prerelease and build-metadata versions", () => {
     const root = makeSandbox("4.0.0-nightly.2+sha.abc");
     const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
@@ -132,5 +152,78 @@ describe("sync-version.mjs semver guard", () => {
     expect(readFileSync(join(root, "src", "identity.ts"), "utf8")).toContain(
       'version: "4.0.0-nightly.2+sha.abc"',
     );
+  });
+
+  it("fails loudly when identity.ts version format stops matching the rewrite", () => {
+    const root = makeSandbox("9.9.9");
+    // Single-quoted literal: the double-quote regex cannot match, so the old
+    // behaviour logged "already at 9.9.9" and exited 0 with identity stale.
+    writeFileSync(
+      join(root, "src", "identity.ts"),
+      `export const BLA_IDENTITY = {\n  version: '0.0.0',\n};\n`,
+      "utf8",
+    );
+    const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(1);
+    expect(`${run.stderr}${run.stdout}`).toContain("src/identity.ts");
+  });
+
+  it("fails loudly when a version surface is present but cannot be updated", () => {
+    const root = makeSandbox("9.9.9");
+    // Present but unparseable: not a missing optional file, so it must not be
+    // reported the same way as a skip.
+    writeFileSync(join(root, "package-lock.json"), "{ not json", "utf8");
+    const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(1);
+    const output = `${run.stderr}${run.stdout}`;
+    expect(output).toContain("package-lock.json");
+    expect(output).toContain("present but were not updated");
+  });
+
+  it("still exits 0 when an optional version surface is simply absent", () => {
+    const root = makeSandbox("9.9.9");
+    const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    expect(`${run.stderr}${run.stdout}`).toContain("not present, skipped");
+  });
+
+  it("never stamps the package version onto unrebuilt CrackMe SEAL artifacts", () => {
+    const root = makeSandbox("9.9.9");
+    const sealDir = join(root, "challenge", "v9");
+    mkdirSync(sealDir, { recursive: true });
+    const sealPath = join(sealDir, "SEAL.json");
+    const originalSeal = `${JSON.stringify(
+      {
+        schema: "bla-crackme-v9-seal/v1",
+        blaVersion: "3.0.0",
+        builtWithCommit: "2c5ea508cf43bc2b7b234a32533fe68659c62f60",
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(sealPath, originalSeal, "utf8");
+
+    const run = spawnSync(process.execPath, [join(root, "scripts", "sync-version.mjs")], {
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    expect(readFileSync(sealPath, "utf8")).toBe(originalSeal);
+  });
+
+  it("accepts historical CrackMe producer versions and rejects future or malformed ones", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // @ts-expect-error seal-version.mjs ships no type declarations.
+    const { sealProducerVersionError } = await import("../scripts/crackme/seal-version.mjs");
+    expect(sealProducerVersionError("3.0.0", "3.10.11")).toBeNull();
+    expect(sealProducerVersionError("3.10.11", "3.10.11")).toBeNull();
+    expect(sealProducerVersionError("3.11.0", "3.10.11")).toMatch(/newer than/);
+    expect(sealProducerVersionError("4.0.0", "3.10.11")).toMatch(/newer than/);
+    expect(sealProducerVersionError("not-a-version", "3.10.11")).toMatch(/not a valid semver/);
   });
 });

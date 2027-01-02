@@ -29,7 +29,9 @@
  * same canonical form. Until finalized the literal is not 64-hex and the self
  * check soft-skips (never bricks an un-finalized build).
  *
- * DEFENSIVE ONLY. Opt-in. No crack / RE advice. Browser builds soft-skip (digest=0).
+ * DEFENSIVE ONLY. Opt-in. No crack / RE advice. Browser builds soft-skip (an
+ * unmeasured seal folds the non-zero sentinel so masked strings stay intact);
+ * the browser-safe binding lives in `./browser-self-seal.ts`.
  */
 
 import { createHash } from "node:crypto";
@@ -43,19 +45,40 @@ import {
 export const SELF_SEAL_SCHEMA = "bla-self-seal/v1" as const;
 
 /**
+ * Ceiling on a single file the generated self-seal runtime reads (the entry
+ * itself and every bound sibling). Mirrors `MAX_SIDECAR_VERIFY_PART_BYTES` so
+ * the offline verifier and the runtime reader agree on what is readable, and a
+ * multi-gigabyte sparse file or mistyped path fails closed instead of being
+ * allocated whole at program start.
+ */
+export const MAX_SELF_SEAL_READ_BYTES = 256 * 1024 * 1024;
+
+/**
  * First-line static `data:` ESM module specifier that captures genuine
  * low-level `node:fs` (`openSync`/`fstatSync`/`readSync`/`closeSync`) and
  * `node:crypto` functions BEFORE any user sibling `import` executes (closing
  * both the ESM static-import hoisting monkey-patch bypass and `readFileSync`
- * AST/hook detectors).
+ * AST/hook detectors). The reader refuses a file above `maxReadBytes` (default
+ * {@link MAX_SELF_SEAL_READ_BYTES}) before allocating its buffer.
  */
-export const ESM_PREHOIST_CAPTURE_DATA_URL =
-  "data:text/javascript," +
-  encodeURIComponent(
-    'import fs from "node:fs";import c from "node:crypto";' +
-      "const o=fs.openSync.bind(fs),s=fs.fstatSync.bind(fs),k=fs.readSync.bind(fs),x=fs.closeSync.bind(fs);" +
-      'export const r=(p)=>{const d=o(p,"r");try{const z=s(d).size,b=Buffer.allocUnsafe(z);let i=0;while(i<z){const n=k(d,b,i,z-i,i);if(n<=0)break;i+=n;}return i===z?b:b.subarray(0,i);}finally{x(d);}},h=c.createHash.bind(c);',
+export function buildEsmPrehoistCaptureDataUrl(
+  maxReadBytes: number = MAX_SELF_SEAL_READ_BYTES,
+): string {
+  if (!Number.isFinite(maxReadBytes) || maxReadBytes <= 0) {
+    throw new Error("maxReadBytes must be a positive number");
+  }
+  const limit = Math.floor(maxReadBytes);
+  return (
+    "data:text/javascript," +
+    encodeURIComponent(
+      'import fs from "node:fs";import c from "node:crypto";' +
+        "const o=fs.openSync.bind(fs),s=fs.fstatSync.bind(fs),k=fs.readSync.bind(fs),x=fs.closeSync.bind(fs);" +
+        `export const r=(p)=>{const d=o(p,"r");try{const z=s(d).size;if(z>${limit})throw new Error("integrity check failed");const b=Buffer.allocUnsafe(z);let i=0;while(i<z){const n=k(d,b,i,z-i,i);if(n<=0)break;i+=n;}return i===z?b:b.subarray(0,i);}finally{x(d);}},h=c.createHash.bind(c);`,
+    )
   );
+}
+
+export const ESM_PREHOIST_CAPTURE_DATA_URL = buildEsmPrehoistCaptureDataUrl();
 
 /**
  * Build-time placeholder for the entry self-digest literal (exactly 64 chars,
@@ -65,10 +88,12 @@ export const ESM_PREHOIST_CAPTURE_DATA_URL =
 export const SELF_DIGEST_PLACEHOLDER =
   "~self-digest-pending-finalize~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" as const;
 
-const SELF_DIGEST_ZERO = "0".repeat(64);
+/** Canonical zero-literal (64 ASCII `0`s) shared with the browser self-seal. */
+export const SELF_DIGEST_ZERO = "0".repeat(64);
 const HEX64_LOWER = /^[0-9a-f]{64}$/;
 
-function replaceAllBytes(buf: Buffer, needle: Buffer, replacement: Buffer): Buffer {
+/** Equal-length byte replacement shared by the Node and browser self-seal finalizers. */
+export function replaceAllBytes(buf: Buffer, needle: Buffer, replacement: Buffer): Buffer {
   if (needle.length !== replacement.length) {
     throw new Error("replaceAllBytes requires equal-length needle/replacement");
   }
@@ -183,6 +208,12 @@ export interface SelfSealOptions {
    */
   readonly hardFailOnSiblingMismatch?: boolean;
   /**
+   * Ceiling on a single runtime file read (entry or sibling). Defaults to
+   * {@link MAX_SELF_SEAL_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
+  /**
    * Number of colocated interleaved check sites (Direction-3). Default: 2 when
    * siblingPaths is non-empty, else 1 (legacy single preamble).
    */
@@ -244,6 +275,7 @@ function emitMeasureFunction(
   esmMetaUrlIdent?: string,
   esmCapReadIdent?: string,
   esmCapHashIdent?: string,
+  maxReadBytes: number = MAX_SELF_SEAL_READ_BYTES,
 ): string[] {
   const lines: string[] = [];
   const useLowLevelFdRead = siteIndex % 2 === 1 && !esmCapReadIdent;
@@ -292,6 +324,7 @@ function emitMeasureFunction(
     lines.push(`      var ${fdVar} = _fs.openSync(p, "r");`);
     lines.push(`      try {`);
     lines.push(`        var sz = _fs.fstatSync(${fdVar}).size;`);
+    lines.push(`        if (sz > ${Math.floor(maxReadBytes)}) throw new Error("integrity check failed");`);
     lines.push(`        var ${bufVar} = Buffer.allocUnsafe(sz);`);
     lines.push(`        var off = 0;`);
     lines.push(`        while (off < sz) {`);
@@ -426,7 +459,14 @@ function emitMeasureFunction(
     lines.push(`    throw new Error("integrity check failed");`);
   } else {
     lines.push(`    if (_e4 && _e4.message === "integrity check failed") throw _e4;`);
-    lines.push(`    digest = 0;`);
+    // Soft mode. A failed measurement is not the same signal as a stripped
+    // binding: ast-shield folds its opaque constant only when the binding reads
+    // `0`, so reporting `0` here made an unmeasurable seal (no `require`, no
+    // `node:crypto`, a browser-like host) look tampered and corrupted every
+    // masked string constant. Use the same non-zero sentinel a real zero
+    // measurement already gets, so an unmeasured seal leaves the key alone while
+    // a stripped one still trips it.
+    lines.push(`    digest = 0x40000100;`);
   }
   lines.push(`  }`);
   lines.push(`  return digest >>> 0;`);
@@ -476,6 +516,10 @@ export function generateSelfSealSnippet(
     options.hardFailOnSiblingMismatch !== undefined
       ? options.hardFailOnSiblingMismatch
       : expectedEntries.length > 0;
+  const maxReadBytes = options.maxReadBytes ?? MAX_SELF_SEAL_READ_BYTES;
+  if (!Number.isFinite(maxReadBytes) || maxReadBytes <= 0) {
+    throw new Error("self-seal maxReadBytes must be a positive number");
+  }
 
   const interleavedSites =
     options.interleavedSites !== undefined
@@ -524,6 +568,7 @@ export function generateSelfSealSnippet(
         options.esmMetaUrlIdent,
         options.esmCapReadIdent,
         options.esmCapHashIdent,
+        maxReadBytes,
       ),
     );
   }

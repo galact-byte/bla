@@ -1,28 +1,41 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readBoundedRegularFile } from "../core/bounded-read.js";
 import { getDatabaseSyncClass } from "../core/sqlite-runtime.js";
 import { SeededPrng } from "../core/prng.js";
 import { BLA_IDENTITY, REA_INTERNAL_LIMITS } from "../identity.js";
+import { PACKAGING_GATES_SCHEMA, scanPackagingGates } from "../engine/packaging-gates.js";
 import { protectZipOrApkBuffer } from "../shields/formats/archive.js";
 import { generateAndroidR8Counter } from "../shields/formats/android-r8.js";
+import { protectApplePlistBuffer } from "../shields/formats/apple-plist.js";
 import { packAsarBuffer } from "../shields/formats/asar.js";
+import { protectDotnetManagedBuffer } from "../shields/formats/dotnet-managed.js";
+import { protectUf2FirmwareBuffer } from "../shields/formats/firmware-uf2.js";
 import { protectErlangBeamBuffer } from "../shields/formats/erlang-beam.js";
 import { protectEvmBytecodeBuffer } from "../shields/formats/evm-bytecode.js";
-import { protectAndroidDexBuffer } from "../shields/formats/mobile-game.js";
+import { protectGpuPtxText } from "../shields/formats/gpu-ptx.js";
+import { protectJvmClassBuffer } from "../shields/formats/jvm-bytecode.js";
+import {
+  protectAndroidDexBuffer,
+  protectIl2cppMetadataBuffer,
+} from "../shields/formats/mobile-game.js";
 import {
   buildSafetensorsBuffer,
   protectGgufBuffer,
   protectSafetensorsBuffer,
 } from "../shields/formats/model.js";
 import { protectNativeBinary } from "../shields/formats/native.js";
+import { protectPcapCaptureBuffer } from "../shields/formats/pcap-capture.js";
 import { protectPythonSource } from "../shields/formats/python.js";
 import { protectWasmBinary } from "../shields/formats/wasm.js";
+import { verifyWeaveTarget, WEAVE_VERIFY_SCHEMA } from "../shields/weave/weave-decoy.js";
 import { transformJavaScriptWithBlaShield } from "../shields/javascript/ast-shield.js";
 import {
+  MAX_CLIENT_MCP_CONFIG_BYTES,
   readClientMcpConfig,
   resolveSupportedAgentClients,
   type ClientConfigFormat,
@@ -156,6 +169,15 @@ export interface DoctorDiagnosticReport {
     readonly erlangBeamShield: EngineHealthStatus;
     readonly evmBytecodeShield: EngineHealthStatus;
     readonly androidDexR8Shield: EngineHealthStatus;
+    readonly jvmClassShield: EngineHealthStatus;
+    readonly pcapCaptureShield: EngineHealthStatus;
+    readonly gpuPtxShield: EngineHealthStatus;
+    readonly applePlistShield: EngineHealthStatus;
+    readonly dotnetManagedShield: EngineHealthStatus;
+    readonly uf2FirmwareShield: EngineHealthStatus;
+    readonly il2cppMetadataShield: EngineHealthStatus;
+    readonly packagingGatesLint: EngineHealthStatus;
+    readonly weaveVerifier: EngineHealthStatus;
     readonly sqliteRuntime: EngineHealthStatus;
     readonly astParser: EngineHealthStatus;
     readonly asarPacker: EngineHealthStatus;
@@ -358,7 +380,129 @@ function minimalDexProbe(): Buffer {
 /** 22-byte ZIP end-of-central-directory record: an empty but valid archive. */
 const EMPTY_ZIP_PROBE = Buffer.from("504b0506000000000000000000000000000000000000", "hex");
 
-function checkEngines(sqliteOverride?: boolean): DoctorDiagnosticReport["engines"] {
+/** Minimal JVMS §4.1 class (`Demo extends java/lang/Object`) with empty tables. */
+function minimalJvmClassProbe(): Buffer {
+  const buf = Buffer.alloc(56);
+  buf.writeUInt32BE(0xcafebabe, 0);
+  buf.writeUInt16BE(52, 6); // major version
+  buf.writeUInt16BE(5, 8); // constant_pool_count (four entries)
+  buf[10] = 0x07; // #1 CONSTANT_Class -> #2
+  buf.writeUInt16BE(2, 11);
+  buf[13] = 0x01; // #2 CONSTANT_Utf8 "Demo"
+  buf.writeUInt16BE(4, 14);
+  buf.write("Demo", 16, "utf8");
+  buf[20] = 0x07; // #3 CONSTANT_Class -> #4
+  buf.writeUInt16BE(4, 21);
+  buf[23] = 0x01; // #4 CONSTANT_Utf8 "java/lang/Object"
+  buf.writeUInt16BE(16, 24);
+  buf.write("java/lang/Object", 26, "utf8");
+  buf.writeUInt16BE(0x0021, 42); // ACC_PUBLIC | ACC_SUPER
+  buf.writeUInt16BE(1, 44); // this_class -> #1
+  buf.writeUInt16BE(3, 46); // super_class -> #3
+  return buf;
+}
+
+/** Minimal libpcap global header: Ethernet, non-zero snaplen, no records. */
+function minimalPcapProbe(): Buffer {
+  const buf = Buffer.alloc(24);
+  buf.writeUInt32LE(0xa1b2c3d4, 0); // microsecond magic, little-endian
+  buf.writeUInt16LE(2, 4);
+  buf.writeUInt16LE(4, 6);
+  buf.writeUInt32LE(65535, 16); // snaplen
+  buf.writeUInt32LE(1, 20); // LINKTYPE_ETHERNET
+  return buf;
+}
+
+/** Minimal one-block UF2 firmware image: valid magics, one payload byte. */
+function minimalUf2Probe(): Buffer {
+  const block = Buffer.alloc(512, 0);
+  block.writeUInt32LE(0x0a32_4655, 0); // UF2_MAGIC_START0
+  block.writeUInt32LE(0x9e5d_5157, 4); // UF2_MAGIC_START1
+  block.writeUInt32LE(0, 8); // flags: main flash
+  block.writeUInt32LE(0x1000_0000, 12); // target address
+  block.writeUInt32LE(1, 16); // payload size
+  block.writeUInt32LE(0, 20); // block number
+  block.writeUInt32LE(1, 24); // total blocks
+  block.writeUInt32LE(0xe48b_ff56, 28); // RP2040 family id
+  block[32] = 0x00;
+  block.writeUInt32LE(0x0ab1_6f30, 508); // UF2_MAGIC_END
+  return block;
+}
+
+/** Minimal Unity IL2CPP global-metadata.dat: magic + version, zeroed sections. */
+function minimalIl2cppMetadataProbe(): Buffer {
+  const header = Buffer.alloc(256, 0);
+  header.writeUInt32LE(0xfab1_1baf, 0); // IL2CPP metadata magic
+  header.writeUInt32LE(29, 4); // metadata version
+  return header;
+}
+
+/** Minimal PE32 managed assembly: one .text section with a CLR header + BSJB root. */
+function minimalManagedPeProbe(): Buffer {
+  const buf = Buffer.alloc(0x400, 0);
+  buf.write("MZ", 0, "ascii");
+  buf.writeUInt32LE(0x80, 0x3c);
+  buf.write("PE\0\0", 0x80, "ascii");
+  buf.writeUInt16LE(0x14c, 0x84); // Machine = I386
+  buf.writeUInt16LE(1, 0x86); // NumberOfSections
+  buf.writeUInt16LE(0xe0, 0x94); // SizeOfOptionalHeader
+  const opt = 0x98;
+  buf.writeUInt16LE(0x10b, opt); // PE32 magic
+  buf.writeUInt32LE(16, opt + 92); // NumberOfRvaAndSizes
+  const clrDir = opt + 96 + 14 * 8;
+  buf.writeUInt32LE(0x2000, clrDir); // CLR header RVA
+  buf.writeUInt32LE(0x48, clrDir + 4);
+  const sec = opt + 0xe0;
+  buf.write(".text\0\0\0", sec, "latin1");
+  buf.writeUInt32LE(0x200, sec + 8);
+  buf.writeUInt32LE(0x2000, sec + 12);
+  buf.writeUInt32LE(0x200, sec + 16);
+  buf.writeUInt32LE(0x200, sec + 20);
+  buf.writeUInt32LE(0x48, 0x200); // IMAGE_COR20_HEADER cb
+  buf.writeUInt32LE(0x2048, 0x208); // MetaData RVA
+  buf.writeUInt32LE(0x40, 0x20c); // MetaData size
+  buf.writeUInt32LE(0x01, 0x210); // COMIMAGE_FLAGS_ILONLY
+  buf.write("BSJB", 0x248, "ascii"); // metadata root
+  return buf;
+}
+
+/**
+ * Run a read-only engine probe inside a fresh temporary directory, removing it
+ * in `finally` whether the probe passes or throws. Falls back to `homeDir` when
+ * the OS temp directory is read-only (sandboxes, locked-down CI), so an
+ * unwritable `/tmp` does not falsely mark healthy engines unavailable.
+ */
+function runDoctorProbeInTempDir(
+  prefix: string,
+  homeDir: string,
+  probe: (probeDir: string) => boolean,
+): EngineHealthStatus {
+  for (const parent of [tmpdir(), homeDir]) {
+    let probeDir: string;
+    try {
+      probeDir = mkdtempSync(join(parent, prefix));
+    } catch {
+      continue;
+    }
+    try {
+      return probe(probeDir) ? "ready" : "unavailable";
+    } catch {
+      return "unavailable";
+    } finally {
+      try {
+        rmSync(probeDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup must not flip a passing probe to unavailable.
+      }
+    }
+  }
+  return "unavailable";
+}
+
+function checkEngines(
+  sqliteOverride?: boolean,
+  homeDir: string = homedir(),
+): DoctorDiagnosticReport["engines"] {
   let javascriptAstShield: EngineHealthStatus = "ready";
   try {
     const out = transformJavaScriptWithBlaShield("const __blaProbe = 1;\n", {
@@ -512,6 +656,116 @@ function checkEngines(sqliteOverride?: boolean): DoctorDiagnosticReport["engines
     evmBytecodeShield = "unavailable";
   }
 
+  let jvmClassShield: EngineHealthStatus = "ready";
+  try {
+    const probe = minimalJvmClassProbe();
+    const res = protectJvmClassBuffer(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || res.buffer.byteLength <= probe.byteLength || res.constantPoolEntriesAdded <= 0) {
+      jvmClassShield = "unavailable";
+    }
+  } catch {
+    jvmClassShield = "unavailable";
+  }
+
+  let pcapCaptureShield: EngineHealthStatus = "ready";
+  try {
+    const probe = minimalPcapProbe();
+    const res = protectPcapCaptureBuffer(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || !res.applied || res.buffer.byteLength <= probe.byteLength) {
+      pcapCaptureShield = "unavailable";
+    }
+  } catch {
+    pcapCaptureShield = "unavailable";
+  }
+
+  let gpuPtxShield: EngineHealthStatus = "ready";
+  try {
+    const probe =
+      ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry _bla_probe()\n{\n  ret;\n}\n";
+    const res = protectGpuPtxText(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || res.text.length <= probe.length || res.entriesInjected <= 0) {
+      gpuPtxShield = "unavailable";
+    }
+  } catch {
+    gpuPtxShield = "unavailable";
+  }
+
+  let applePlistShield: EngineHealthStatus = "ready";
+  try {
+    const probe =
+      '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>CFBundleIdentifier</key>\n  <string>com.example.bla-probe</string>\n</dict>\n</plist>\n';
+    const res = protectApplePlistBuffer(Buffer.from(probe, "utf8"), {
+      intensity: "stealth",
+      seed: "doctor-probe",
+    });
+    if (!res || res.buffer.byteLength <= Buffer.byteLength(probe, "utf8") || res.decoyEnclaveEntitlementsAdded <= 0) {
+      applePlistShield = "unavailable";
+    }
+  } catch {
+    applePlistShield = "unavailable";
+  }
+
+  let dotnetManagedShield: EngineHealthStatus = "ready";
+  try {
+    const probe = minimalManagedPeProbe();
+    const res = protectDotnetManagedBuffer(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || res.buffer.byteLength <= probe.byteLength || res.decoyMembersEmitted <= 0) {
+      dotnetManagedShield = "unavailable";
+    }
+  } catch {
+    dotnetManagedShield = "unavailable";
+  }
+
+  let uf2FirmwareShield: EngineHealthStatus = "ready";
+  try {
+    const probe = minimalUf2Probe();
+    const res = protectUf2FirmwareBuffer(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || res.buffer.byteLength <= probe.byteLength || res.blocksInjected <= 0) {
+      uf2FirmwareShield = "unavailable";
+    }
+  } catch {
+    uf2FirmwareShield = "unavailable";
+  }
+
+  let il2cppMetadataShield: EngineHealthStatus = "ready";
+  try {
+    const probe = minimalIl2cppMetadataProbe();
+    const res = protectIl2cppMetadataBuffer(probe, { intensity: "stealth", seed: "doctor-probe" });
+    if (!res || res.buffer.byteLength <= probe.byteLength || res.decoyEntriesEmitted <= 0) {
+      il2cppMetadataShield = "unavailable";
+    }
+  } catch {
+    il2cppMetadataShield = "unavailable";
+  }
+
+  const packagingGatesLint = runDoctorProbeInTempDir(
+    "bla-doctor-lint-",
+    homeDir,
+    (probeDir) => {
+      writeFileSync(join(probeDir, "main.js"), "export const probe = 1;\n", "utf8");
+      const report = scanPackagingGates({ directory: probeDir, intensity: "stealth" });
+      return (
+        report.schema === PACKAGING_GATES_SCHEMA &&
+        Array.isArray(report.findings) &&
+        typeof report.shouldRefuseBankrupt === "boolean"
+      );
+    },
+  );
+
+  const weaveVerifier = runDoctorProbeInTempDir(
+    "bla-doctor-weave-",
+    homeDir,
+    (probeDir) => {
+      writeFileSync(join(probeDir, "main.js"), "export const probe = 1;\n", "utf8");
+      const report = verifyWeaveTarget(probeDir);
+      return (
+        report.schema === WEAVE_VERIFY_SCHEMA &&
+        typeof report.overallPassed === "boolean" &&
+        typeof report.weaveScore === "number"
+      );
+    },
+  );
+
   let sqliteRuntime: EngineHealthStatus = "ready";
   if (typeof sqliteOverride === "boolean") {
     sqliteRuntime = sqliteOverride ? "ready" : "unavailable";
@@ -537,6 +791,15 @@ function checkEngines(sqliteOverride?: boolean): DoctorDiagnosticReport["engines
     erlangBeamShield,
     evmBytecodeShield,
     androidDexR8Shield,
+    jvmClassShield,
+    pcapCaptureShield,
+    gpuPtxShield,
+    applePlistShield,
+    dotnetManagedShield,
+    uf2FirmwareShield,
+    il2cppMetadataShield,
+    packagingGatesLint,
+    weaveVerifier,
     sqliteRuntime,
     astParser: javascriptAstShield,
     asarPacker: electronAsarPacker,
@@ -570,12 +833,17 @@ function inspectProjectRegistrations(
     if (readRes.status === "malformed") {
       // Only worth a line when the file is about BLA at all; clients differ in
       // how much non-JSON (comments, trailing commas) they tolerate, so this
-      // is a warning, not a verdict.
+      // is a warning, not a verdict. Re-check through the same bounded regular
+      // reader: a FIFO, link, directory, or oversized file refused above must
+      // never be re-opened whole here.
       let mentionsBla = false;
       try {
-        const raw = readFileSync(configPath, "utf8");
-        mentionsBla =
-          raw.includes(BLA_IDENTITY.packageName) || raw.includes(BLA_IDENTITY.packageAlias);
+        const bounded = readBoundedRegularFile(configPath, MAX_CLIENT_MCP_CONFIG_BYTES);
+        if (bounded.kind === "ok") {
+          const raw = bounded.bytes.toString("utf8");
+          mentionsBla =
+            raw.includes(BLA_IDENTITY.packageName) || raw.includes(BLA_IDENTITY.packageAlias);
+        }
       } catch {
         mentionsBla = false;
       }
@@ -674,7 +942,7 @@ export function runDoctor(homeDirOrOptions?: string | DoctorOptions): DoctorDiag
     (f) => f.relativePath !== "SKILL.md",
   );
 
-  const engines = checkEngines(options.sqliteAvailableOverride);
+  const engines = checkEngines(options.sqliteAvailableOverride, home);
   const globalIssues: string[] = [];
   const localMcpHandshake = options.verifyHandshake
     ? probeLocalMcpHandshake(resolveHandshakeTimeoutMs(options.handshakeTimeoutMs))

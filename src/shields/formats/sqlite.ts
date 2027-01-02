@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readBoundedRegularFile } from "../../core/bounded-read.js";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SeededPrng } from "../../core/prng.js";
@@ -122,8 +123,14 @@ function sqlStringLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+/**
+ * Exact-name match only. The old substring fallback (`name.includes("enclave_")`)
+ * also captured ordinary application tables such as `user_enclave_state`, which
+ * then dropped out of `businessTables`, were skipped by the sensitive-column
+ * policy, and inflated the honey-table count.
+ */
 function isHoneyTableName(name: string): boolean {
-  return SQLITE_HONEY_TABLE_NAME_SET.has(name) || name.includes("enclave_");
+  return SQLITE_HONEY_TABLE_NAME_SET.has(name);
 }
 
 /**
@@ -314,11 +321,10 @@ export function isSqliteHeaderWalMode(bytes: Buffer): boolean {
  * with no uncheckpointed WAL (`-wal`), shared-memory (`-shm`), or hot rollback
  * journal (`-journal`) companion files before protection runs.
  */
-export function validateSqliteFileInput(dbPath: string): Buffer {
-  const absPath = resolve(dbPath);
-  if (!existsSync(absPath)) {
-    throw new SqliteWalConsistencyError(`Database file does not exist: ${absPath}`);
-  }
+/** Upper bound for a whole SQLite file that protection copies into memory. */
+const MAX_SQLITE_INPUT_BYTES = 512 * 1024 * 1024;
+
+function assertNoSqliteCompanions(absPath: string): void {
   const walPath = `${absPath}-wal`;
   const shmPath = `${absPath}-shm`;
   const journalPath = `${absPath}-journal`;
@@ -336,10 +342,32 @@ export function validateSqliteFileInput(dbPath: string): Buffer {
       `Companion WAL/SHM files detected (${walPath}, ${walSize} bytes). Active or uncheckpointed WAL data would be lost if only the main DB file were rewritten. Run a clean checkpoint/backup (e.g. VACUUM INTO) first.`,
     );
   }
+}
 
-  const bytes = readFileSync(absPath);
-  validateSqliteStandaloneBuffer(bytes);
-  return bytes;
+export function validateSqliteFileInput(dbPath: string): Buffer {
+  const absPath = resolve(dbPath);
+  assertNoSqliteCompanions(absPath);
+  // One descriptor pins the regular file and enforces the size ceiling: a
+  // directory, FIFO, device or symlink is refused instead of read forever.
+  const read = readBoundedRegularFile(absPath, MAX_SQLITE_INPUT_BYTES);
+  if (read.kind === "missing") {
+    throw new SqliteWalConsistencyError(`Database file does not exist: ${absPath}`);
+  }
+  if (read.kind === "not-regular") {
+    throw new SqliteWalConsistencyError(
+      `Database path is not a regular file: ${absPath} (${read.detail})`,
+    );
+  }
+  if (read.kind === "too-large") {
+    throw new SqliteWalConsistencyError(
+      `Database file is ${read.bytes} bytes, above the ${MAX_SQLITE_INPUT_BYTES}-byte SQLite protection ceiling.`,
+    );
+  }
+  // A writer can add a -wal/-shm/-journal between the first probe and the
+  // read. Re-check after the bytes are in hand so a late companion is refused.
+  assertNoSqliteCompanions(absPath);
+  validateSqliteStandaloneBuffer(read.bytes);
+  return read.bytes;
 }
 
 /**
@@ -414,6 +442,32 @@ interface BusinessTableDigest {
   readonly rowsSha256: string;
 }
 
+/**
+ * Digest a table exactly like `sha256(JSON.stringify(rows))` did, but from any
+ * iterable: a wide table is never materialised as one array or one string.
+ * Integers arrive as BigInt (see `setReadBigInts`) and are rendered as text,
+ * because a 64-bit id does not round-trip through a JavaScript number.
+ */
+export function digestTableRows(rows: Iterable<unknown>): {
+  readonly rowCount: number;
+  readonly sha256: string;
+} {
+  const hash = createHash("sha256");
+  hash.update("[");
+  let rowCount = 0;
+  for (const row of rows) {
+    if (rowCount > 0) hash.update(",");
+    hash.update(
+      JSON.stringify(row, (_key, value: unknown) =>
+        typeof value === "bigint" ? value.toString() : value,
+      ) ?? "null",
+    );
+    rowCount++;
+  }
+  hash.update("]");
+  return { rowCount, sha256: hash.digest("hex") };
+}
+
 function snapshotBusinessDatabase(
   db: SqliteDatabase,
   excludedNames: ReadonlySet<string>,
@@ -424,34 +478,32 @@ function snapshotBusinessDatabase(
     (object) => !excludedNames.has(object.name) || (object.type !== "table" && object.type !== "view"),
   );
 
-  // Read integers as BigInt: a 64-bit value (snowflake id, nanosecond timestamp)
-  // does not fit a JavaScript number and would otherwise abort the whole run.
-  const readRows = (sql: string): unknown[] => {
+  // Stream rows straight into the hash: materialising every row of every
+  // business table twice (before and after decoration) is what used to make a
+  // large database a memory hazard.
+  const statementRows = (sql: string): Iterable<unknown> => {
     const statement = db.prepare(sql);
     statement.setReadBigInts(true);
-    return statement.all();
+    // node:sqlite only grew StatementSync.iterate after the oldest runtime this
+    // package allows, so the fallback keeps older hosts working.
+    const { iterate } = statement as { iterate?: () => Iterable<unknown> };
+    return typeof iterate === "function" ? iterate.call(statement) : statement.all();
   };
 
   const digests: BusinessTableDigest[] = [];
   for (const { name, type } of schema) {
     if (type !== "table") continue;
-    let rows: unknown[];
+    let rows: Iterable<unknown>;
     try {
-      rows = readRows(`SELECT * FROM ${quoteIdentifier(name)} ORDER BY rowid`);
+      rows = statementRows(`SELECT * FROM ${quoteIdentifier(name)} ORDER BY rowid`);
     } catch {
-      rows = readRows(`SELECT * FROM ${quoteIdentifier(name)}`);
+      rows = statementRows(`SELECT * FROM ${quoteIdentifier(name)}`);
     }
-    const hash = createHash("sha256")
-      .update(
-        JSON.stringify(rows, (_k, v) =>
-          typeof v === "bigint" ? v.toString() : v,
-        ),
-      )
-      .digest("hex");
+    const digest = digestTableRows(rows);
     digests.push({
       name,
-      rowCount: rows.length,
-      rowsSha256: hash,
+      rowCount: digest.rowCount,
+      rowsSha256: digest.sha256,
     });
   }
   return { schema, tables: digests };
@@ -767,6 +819,15 @@ export function protectSqliteBuffer(
       // not use it.
       registerEvalTrapFunction(db);
       const beforeDigests = snapshotBusinessDatabase(db, SQLITE_HONEY_TABLE_NAME_SET);
+      const honeyTableNames = [
+        ...HONEY_TRAP_TABLES.map((table) => table.name),
+        ...HONEY_SCHEMA.filter((entry) => entry.type === "table").map((entry) => entry.name),
+      ];
+      const existingHoneyTables = new Set(
+        honeyTableNames.filter((name) =>
+          lookupSqliteObjects(db, name).some((object) => object.type === "table"),
+        ),
+      );
       // One transaction for the whole decoration: autocommitting every decoy
       // INSERT costs ~60 journal fsyncs per database, which stalls for seconds
       // on Windows (NTFS + real-time AV) when many workers harden at once.
@@ -785,8 +846,14 @@ export function protectSqliteBuffer(
           ).join("\n")}
         `);
 
-        honeyTablesInjected += 5;
-        generatedTrapColumnsAdded += 3;
+        // Count only what this run actually added: IF NOT EXISTS over an
+        // already-hardened database adds nothing and must report nothing.
+        honeyTablesInjected = honeyTableNames.filter(
+          (name) => !existingHoneyTables.has(name),
+        ).length;
+        generatedTrapColumnsAdded = HONEY_TRAP_TABLES.filter(
+          (table) => !existingHoneyTables.has(table.name),
+        ).length;
 
         const insertKeyStmt = db.prepare(`
           INSERT OR IGNORE INTO ${SQLITE_HONEY_TABLES.keyHierarchy} (slot_id, key_domain, enclave_cid, sealed_payload, attestation_notice)

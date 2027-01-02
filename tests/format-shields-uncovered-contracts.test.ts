@@ -111,19 +111,17 @@ describe("il2cpp metadata shield", () => {
 });
 
 describe("dotnet managed shield", () => {
-  it("keeps the exhaustion plan under the REA representation ceiling at every intensity", () => {
-    const totals = (["stealth", "balanced", "maximum", "bankrupt"] as const).map((intensity) => {
+  it("reports zero managed-metadata charge at every intensity for the text overlay", () => {
+    for (const intensity of ["stealth", "balanced", "maximum", "bankrupt"] as const) {
       const plan = planDotnetManagedBudgetExhaustion(
         new SeededPrng(`dotnet-${intensity}`),
         intensity,
       );
       expect(plan.decoyPInvokeImports).toHaveLength(16);
-      return plan.totalReaRepresentationChargeBytes;
-    });
-    for (const total of totals) expect(total).toBeLessThan(64 * 1024 * 1024);
-    // Higher intensity means a bigger flood, never a smaller one.
-    for (let i = 1; i < totals.length; i++) {
-      expect(totals[i]!).toBeGreaterThanOrEqual(totals[i - 1]!);
+      expect(plan.decoyNamespaceCount).toBe(0);
+      expect(plan.estimatedReaStringChargeBytes).toBe(0);
+      expect(plan.estimatedReaRowChargeBytes).toBe(0);
+      expect(plan.totalReaRepresentationChargeBytes).toBe(0);
     }
   });
 
@@ -135,6 +133,8 @@ describe("dotnet managed shield", () => {
     });
     expect(result.buffer.subarray(0, input.length).equals(input)).toBe(true);
     expect(result.buffer.length).toBeGreaterThan(input.length);
+    expect(result.appendedMetadataBytes).toBe(result.buffer.length - input.length);
+    expect(result.buffer.toString("latin1")).toContain("charge:0");
     expect(result.buffer.toString("latin1")).not.toContain("BLA_DOTNET_CLR_SHIELD_V1");
   });
 
@@ -235,6 +235,12 @@ describe("go / flutter exhaustion plants", () => {
     const elf = buildMappedGoFlutterElfFixture();
     expect(elf.subarray(0, 4)).toEqual(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
     expect(elf[4]).toBe(2);
+
+    const shoff = Number(elf.readBigUInt64LE(40));
+    const shentsize = elf.readUInt16LE(58);
+    const dynsymSh = shoff + 4 * shentsize; // section index 4 is .dynsym
+    expect(elf.readBigUInt64LE(dynsymSh + 48)).toBe(8n); // sh_addralign
+    expect(elf.readBigUInt64LE(dynsymSh + 56)).toBe(24n); // sh_entsize (Elf64_Sym size)
   });
 });
 

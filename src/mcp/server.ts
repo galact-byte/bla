@@ -1,25 +1,36 @@
-import { BLA_IDENTITY } from "../identity.js";
+import { BLA_IDENTITY, BLA_REPORT_SCHEMA_VERSION } from "../identity.js";
+import { escapeNonAsciiForTerminal, stringifySanitizedJson } from "../core/terminal-text.js";
 import { initBlaConfig, loadBlaConfig, wouldInitBlaConfigWrite } from "../core/config.js";
 import { verifyManifestFile } from "../core/manifest-verify.js";
 import { inspectReleaseExposure } from "../core/release-exposure.js";
 import { detectArtifactFormat } from "../core/detector.js";
 import { registerBlaOutput } from "../core/output-registry.js";
-import type { ProtectionIntensity } from "../core/types.js";
+import type { ArtifactFormat, ProtectionIntensity } from "../core/types.js";
 import { auditTarget } from "../engine/auditor.js";
-import { protectTarget, resolveProtectOutputPath } from "../engine/protector.js";
+import {
+  protectTarget,
+  resolveProtectOutputPath,
+  resolveSelfSealSiblingPathsWithStatus,
+} from "../engine/protector.js";
 import { verifyTarget, type VerifyTargetOptions } from "../engine/verifier.js";
+import { verifySidecarTarget } from "../engine/verify-sidecar.js";
 import { defendTarget } from "../engine/defender.js";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join as joinPath, resolve as resolvePath } from "node:path";
 import {
+  MAX_SMOKE_TIMEOUT_MS,
   discoverHardenTargets,
   hardenProject,
+  hardenProjectAsync,
+  parseSmokeCommand,
   restoreHardenedProject,
+  type HardenProjectOptions,
+  type HardenProjectReport,
 } from "../engine/harden.js";
-import { BLA_BUILD_OUTPUT_DIR_NAMES, listAppliedFiles, resolveApplyStateDirectory } from "../engine/harden-apply.js";
+import { BLA_BUILD_OUTPUT_DIR_NAMES, listAppliedFiles, resolveApplyStateDirectory, resolveBareExecutableOnPath } from "../engine/harden-apply.js";
 import {
-  lintLaneIndependence,
+  lintLaneIndependenceFile,
   type LaneIndependenceReport,
 } from "../engine/lane-independence-lint.js";
 import {
@@ -52,6 +63,7 @@ import {
 } from "../engine/wasm-seal-xor-known-plaintext-lint.js";
 import {
   scanPackagingGates,
+  resolvePackagingGatesConfig,
   type PackagingGatesReport,
 } from "../engine/packaging-gates.js";
 import {
@@ -67,12 +79,13 @@ import {
 import {
   comparePolymorphArtifacts,
 } from "../engine/polymorph-report.js";
-import { encryptStrings } from "../engine/encrypt-strings.js";
+import { encryptStrings, redactEncryptStringsReport } from "../engine/encrypt-strings.js";
 import {
   discoverAndLintPlaintextSecrets,
   lintPlaintextSecretsFile,
 } from "../engine/plaintext-secret-lint.js";
 import {
+  buildIntegrityCoverageGapReport,
   discoverAndLintIntegrityCoverage,
   evaluateCoverageMatrix,
   INTEGRITY_COVERAGE_SCHEMA,
@@ -88,9 +101,12 @@ import {
   planSidecarEntanglement,
 } from "../shields/runtime/sidecar-entangle.js";
 import {
-  detectBunStandaloneGraph,
+  detectBunStandaloneGraphInFile,
 } from "../shields/formats/bun-standalone.js";
-import { detectNativeEofAppendHazard } from "../shields/formats/native.js";
+import {
+  detectNativeEofAppendHazardInFile,
+  detectNativePackerInFile,
+} from "../shields/formats/native.js";
 import { runShowcaseBenchmark } from "../engine/benchmark.js";
 import {
   emitCompileTimeNativeHeader,
@@ -105,6 +121,35 @@ import {
   WEAVE_DECOY_DOC_PATH,
   WEAVE_DIRECTIVES_URI,
 } from "../shields/weave/weave-decoy.js";
+
+const DISCOVERY_FORMAT_VALUES = [
+  "javascript",
+  "typescript",
+  "electron-asar",
+  "sourcemap",
+  "html-bundle",
+  "wasm",
+  "python-source",
+  "python-pyc",
+  "native-elf",
+  "native-macho",
+  "native-pe",
+  "dotnet-managed",
+  "apple-plist",
+  "jvm-class",
+  "sqlite",
+  "model-safetensors",
+  "model-gguf",
+  "android-dex",
+  "il2cpp-metadata",
+  "archive-zip",
+  "android-apk",
+  "erlang-beam",
+  "evm-bytecode",
+  "pcap-capture",
+  "gpu-ptx",
+  "firmware-uf2",
+] as const satisfies readonly ArtifactFormat[];
 
 /** In-flight bla_harden AbortControllers keyed by JSON-RPC request id (issue #75). */
 const activeHardenAborts = new Map<string | number, AbortController>();
@@ -162,6 +207,7 @@ export interface McpPropertySchema {
   readonly items?: {
     readonly type: "string" | "boolean" | "number";
     readonly maxLength?: number;
+    readonly enum?: readonly string[];
   };
   /** Present when type is "array": upper bound on item count (JSON Schema `maxItems`). */
   readonly maxItems?: number;
@@ -206,7 +252,9 @@ export interface McpPromptDefinition {
 }
 
 export interface McpEngineHandlers {
-  readonly hardenProject: typeof hardenProject;
+  readonly hardenProject: (
+    options?: HardenProjectOptions,
+  ) => HardenProjectReport | Promise<HardenProjectReport>;
   readonly defendTarget: typeof defendTarget;
   readonly auditTarget: typeof auditTarget;
   readonly protectTarget: typeof protectTarget;
@@ -219,7 +267,7 @@ export interface McpEngineHandlers {
 }
 
 const DEFAULT_ENGINE_HANDLERS: McpEngineHandlers = Object.freeze({
-  hardenProject,
+  hardenProject: hardenProjectAsync,
   defendTarget,
   auditTarget,
   protectTarget,
@@ -255,7 +303,7 @@ export const BLA_MCP_INSTRUCTIONS = [
   '1. Build the project, then call bla_harden { "directory": "." } (dry_run: true previews). It discovers the build output itself — do not ask which files to protect.',
   "2. Read nextSteps in every result and follow them. A plain run writes a partial mirror (.bla-hardened/) and ships nothing: the build output is still unprotected.",
   '3. Promote it: bla_harden { "directory": ".", "apply": true } replaces the build output in place (originals are backed up outside the project; restore: true undoes it). It answers confirmation_required first — ask the user, then repeat with confirm_overwrite: true.',
-  "4. Run the project's own tests or a smoke run against the promoted build. BLA verifies structure, not behaviour.",
+  "4. Run the project's own tests against the promoted build, or pass smoke_cmd with apply: true to auto-roll-back on non-zero exit or timeout (a probe, not proof). BLA verifies structure, not behaviour.",
   "5. A test fails or a hot path is too slow? restore: true, then harden again with that one file in exclude (or at a lower intensity) and tell the user what ships unprotected.",
   "",
   "Rules:",
@@ -285,9 +333,11 @@ function withToolAnnotations(tool: McpToolDefinition): McpToolDefinition {
     annotations: {
       readOnlyHint: !isMutating,
       // Mutating tools write or overwrite files, so clients that honor the
-      // hint can prompt the operator before executing them.
+      // hint can prompt the operator before executing them. A mutating tool
+      // that can also run an external harness (bla_redteam_report) is not
+      // idempotent, so it must not invite an automatic retry either.
       destructiveHint: isMutating,
-      idempotentHint: !isMutating || tool.name === "bla_redteam_report",
+      idempotentHint: !isMutating,
       openWorldHint: false,
     },
   };
@@ -363,6 +413,17 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "boolean",
           description:
             "Development escape hatch for self_seal: skip the inspector / NODE_OPTIONS / Function#toString fingerprint so a debugger can attach. Sibling and self-digest checks stay active. Default false.",
+        },
+        browser_self_seal: {
+          type: "boolean",
+          description:
+            "Opt-in browser-safe self-seal for browser bundles and Electron renderer scripts (Wave 4b). Measures with web primitives only (Function.prototype.toString, or fetch + crypto.subtle — never Node built-ins) and folds the result into the opaque-predicate seed so tampering flips opaque predicates and corrupts masked strings. Reports browserSelfSealEnabled / browserSelfSealMode / browserSelfSealSkipped. Raises tamper cost; cannot provide white-box secrecy. Default false.",
+        },
+        browser_self_seal_mode: {
+          type: "string",
+          enum: ["sync-tostring", "async-module"],
+          description:
+            "Browser self-seal mode: 'sync-tostring' (default; synchronous; classic scripts, IIFE, CJS and ESM) or 'async-module' (top-level await + fetch(import.meta.url) + crypto.subtle over the whole module; TLA-capable ESM only, refused on classic scripts/CommonJS). Requires browser_self_seal: true.",
         },
         sqlite_eval_trap: {
           type: "boolean",
@@ -482,6 +543,17 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           description:
             "Undo a previous apply: put the original build output back and harden nothing (CLI --restore). Files that changed since the apply (for example after a rebuild) are left alone. Needs confirm_overwrite:true.",
         },
+        smoke_cmd: {
+          type: "string",
+          description:
+            "Opt-in post-apply smoke command (CLI --smoke-cmd). Requires apply:true; refuses dry_run:true and restore:true. After promotion, parsed into argv (quotes supported; no shell expansion, pipes, redirects, or ; / &&) and spawned with shell:false in the project root. On non-zero exit, timeout, cancellation, or spawn error, automatically restores the original build output from backup and returns isError:true with smoke.rolledBack:true and smoke.rollbackVerified. On exit 0, reports smoke:{ ran:true, exitCode:0, rolledBack:false } — a user-chosen probe, never a proof of equivalence (functionalIntegrityVerified stays false). Credential-named environment variables are withheld from the child and counted in smoke.scrubbedEnvCount. Operators can restrict which executables are accepted with the BLA_MCP_SMOKE_ALLOW environment variable (comma-separated; a path entry matches only that exact file, a bare name matches only a bare argv[0]). You are responsible for the command you pass: it runs locally with the server's privileges.",
+        },
+        smoke_timeout: {
+          type: "number",
+          integer: true,
+          description:
+            "Timeout in milliseconds for smoke_cmd (CLI --smoke-timeout). Positive integer up to 3600000 (default 120000). Requires smoke_cmd. On timeout, kills the child process tree and rolls back the promotion.",
+        },
         clear_stale_lock: {
           type: "boolean",
           description:
@@ -517,6 +589,12 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           items: { type: "string" },
           description:
             "Project-relative paths or globs to leave out, with the same syntax as bla_harden's exclude. Matching files are listed in excluded instead of artifacts.",
+        },
+        formats: {
+          type: "array",
+          items: { type: "string", enum: [...DISCOVERY_FORMAT_VALUES] },
+          description:
+            "Optional protectable-format filter. When present, discovery and pagination include only these formats.",
         },
       },
       additionalProperties: false,
@@ -572,6 +650,17 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "boolean",
           description:
             "Development escape hatch for self_seal: skip the inspector / NODE_OPTIONS / Function#toString fingerprint so a debugger can attach. Sibling and self-digest checks stay active. Default false.",
+        },
+        browser_self_seal: {
+          type: "boolean",
+          description:
+            "Opt-in browser-safe self-seal for browser bundles and Electron renderer scripts (Wave 4b). Measures with web primitives only (Function.prototype.toString, or fetch + crypto.subtle — never Node built-ins) and folds the result into the opaque-predicate seed so tampering flips opaque predicates and corrupts masked strings. Reports browserSelfSealEnabled / browserSelfSealMode / browserSelfSealSkipped. Raises tamper cost; cannot provide white-box secrecy. Default false.",
+        },
+        browser_self_seal_mode: {
+          type: "string",
+          enum: ["sync-tostring", "async-module"],
+          description:
+            "Browser self-seal mode: 'sync-tostring' (default; synchronous; classic scripts, IIFE, CJS and ESM) or 'async-module' (top-level await + fetch(import.meta.url) + crypto.subtle over the whole module; TLA-capable ESM only, refused on classic scripts/CommonJS). Requires browser_self_seal: true.",
         },
         sqlite_eval_trap: {
           type: "boolean",
@@ -715,6 +804,17 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           description:
             "Development escape hatch for self_seal: skip the inspector / NODE_OPTIONS / Function#toString fingerprint so a debugger can attach. Sibling and self-digest checks stay active. Default false.",
         },
+        browser_self_seal: {
+          type: "boolean",
+          description:
+            "Opt-in browser-safe self-seal for browser bundles and Electron renderer scripts (Wave 4b). Measures with web primitives only (Function.prototype.toString, or fetch + crypto.subtle — never Node built-ins) and folds the result into the opaque-predicate seed so tampering flips opaque predicates and corrupts masked strings. Reports browserSelfSealEnabled / browserSelfSealMode / browserSelfSealSkipped. Raises tamper cost; cannot provide white-box secrecy. Default false.",
+        },
+        browser_self_seal_mode: {
+          type: "string",
+          enum: ["sync-tostring", "async-module"],
+          description:
+            "Browser self-seal mode: 'sync-tostring' (default; synchronous; classic scripts, IIFE, CJS and ESM) or 'async-module' (top-level await + fetch(import.meta.url) + crypto.subtle over the whole module; TLA-capable ESM only, refused on classic scripts/CommonJS). Requires browser_self_seal: true.",
+        },
         sqlite_eval_trap: {
           type: "boolean",
           description:
@@ -724,6 +824,13 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "boolean",
           description:
             "Opt-in sidecar/entry entanglement for JS/Python/ASAR + WASM/Bun/.pyc/GGUF/Safetensors notes (issue #40). When true, harden/protect binds sibling sidecar bytes into the entry via a strip⇒fail preamble (CommonJS require or ESM createRequire + import.meta.url) — removing or altering a sidecar fail-closes the entry body. ESM static import/export-from bindings still evaluate before that hook (defenseScore gap esm-import-hoist-before-hooks). OFF by default.",
+        },
+        self_seal_sibling_globs: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: MAX_STRING_ARRAY_ITEMS,
+          description:
+            "Cwd-relative glob patterns expanded into self-seal sibling paths relative to the output directory (same as CLI --self-seal-sibling-glob). Requires self_seal:true. Only supported on bla_protect.",
         },
         wasm_preserve_exports: {
           type: "array",
@@ -813,7 +920,7 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "bla_verify",
     description:
-      "Verifies a BLA-protected artifact against REA's static/semantic resource limits, call-graph tarpit expansion, and token bankruptcy amplification. Pass protection-side honesty metadata (self_seal_enabled / sidecar_entangle_enabled / wasm_export_rename_applied) so defenseScore soft-caps reflect what actually ran — same fields defend/harden already forward from ProtectionResult. Optional run_id / summary_path correlate this verify with a prior harden summary (unsigned).",
+      "Verifies a BLA-protected artifact against REA's static/semantic resource limits, call-graph tarpit expansion, and token bankruptcy amplification. Pass protection-side honesty metadata (self_seal_enabled / sidecar_entangle_enabled / wasm_export_rename_applied) so defenseScore soft-caps reflect what actually ran — same fields defend/harden already forward from ProtectionResult. When sidecar_entangle_enabled is omitted, on-disk sidecar-entangle bindings are auto-detected like CLI `bla verify`; pass false to skip detection. Optional run_id / summary_path correlate this verify with a prior harden summary (unsigned).",
     inputSchema: {
       type: "object",
       properties: {
@@ -845,6 +952,11 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           description:
             "Honesty metadata: true when known BLA-injected numeric template golden constants still leak (issue #40.6).",
         },
+        fail_under: {
+          type: "number",
+          description:
+            "Optional defense score gate (0-100, same as CLI `bla verify --fail-under`): refuses verification when defenseScore is below this threshold.",
+        },
         summary_path: {
           type: "string",
           description:
@@ -869,6 +981,32 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "boolean",
           description:
             "When true with manifest_path, fails verification unless a pinned public_key_path is supplied and matches.",
+        },
+        require_artifact: {
+          type: "boolean",
+          description:
+            "When true with manifest_path, refuses verification unless the manifest's protectedSha256 matches target_path (same as CLI `verify-manifest --require-artifact`). Requires manifest_path.",
+        },
+      },
+      required: ["target_path"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bla_verify_sidecar",
+    description:
+      "Offline strip⇒fail sidecar verification for one entry artifact (same engine as CLI `bla verify-sidecar <entry> [--base-dir <dir>]`). Checks the artifact's sidecar binding note, custom section, or companion digest and reports ok, verifier, enforcement (runtime-fail-closed | host-verify-only | not-applicable), and loaderHookApplied. Runs no artifact code and writes nothing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target_path: {
+          type: "string",
+          description: "Path to the protected entry artifact to check",
+        },
+        base_dir: {
+          type: "string",
+          description:
+            "Optional base directory for resolving relative sidecar paths (default: the directory of target_path)",
         },
       },
       required: ["target_path"],
@@ -1030,6 +1168,11 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           description:
             "Include the full per-check reports of advisory files too (default false: advisory files are only listed by path in advisoryFiles).",
         },
+        strict: {
+          type: "boolean",
+          description:
+            "Run every crown-jewel check, without the post-harden exemption (same as `bla verify-weave --strict`). Default false: output that already looks hardened skips the raw-boolean, cleartext-compare, lane, no-op-weave and cosmetic-gate checks.",
+        },
       },
       required: ["path"],
       additionalProperties: false,
@@ -1038,7 +1181,7 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "bla_lint",
     description:
-      "DEFAULT packaging-footgun gate scan for a project directory (or file). Runs every R1–R7 bankrupt refuse lint plus lane-independence and panel-derive discovery in one call — same engines as the individual bla_lint_* tools / `bla lint`. Returns bla-packaging-gates/v1 with findings, blocking, and honestyNote. Writes nothing. Prefer this over calling eight separate lints when reviewing an entitlement tree before harden.",
+      "DEFAULT packaging-footgun gate scan for a project directory (or file). Runs every R1–R7 bankrupt refuse lint plus lane-independence and panel-derive discovery in one call — same engines as the individual bla_lint_* tools / `bla lint`. Returns bla-packaging-gates/v1 with findings, blocking, and honestyNote. Writes nothing. Prefer this over calling the individual `bla_lint_*` tools when reviewing an entitlement tree before harden.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1438,7 +1581,8 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         entry_path: {
           type: "string",
-          description: "Optional entry JS/CJS to inject BLA_BIND_SCOPE_CHECK into",
+          description:
+            "Optional entry JS/CJS to inject BLA_BIND_SCOPE_CHECK into; must resolve inside directory (or out_dir when set), be a regular file, and fit the entry size ceiling",
         },
         out_dir: {
           type: "string",
@@ -1681,10 +1825,13 @@ function plannedArtifactWrites(
 
   const format = detectArtifactFormat(inputPath);
   if (format === "native-elf" || format === "native-macho" || format === "native-pe") {
-    const bytes = readFileSync(inputPath);
+    // Bounded head/tail probes only: answering "would protect append a
+    // snapshot sidecar?" must never materialise a multi-hundred-MiB
+    // native binary in the MCP server before the confirmation prompt.
     const preserved =
-      detectBunStandaloneGraph(bytes).kind !== "none" ||
-      detectNativeEofAppendHazard(bytes) !== "none";
+      detectBunStandaloneGraphInFile(inputPath).kind !== "none" ||
+      detectNativeEofAppendHazardInFile(inputPath) !== "none" ||
+      detectNativePackerInFile(inputPath) !== "none";
     if (preserved) {
       planned.push(`${outputPath}.bunfs-snapshot`);
       if (args.sidecar_entangle === true) {
@@ -1977,6 +2124,15 @@ function runDefend(
     llmDirectives: Boolean(args.llm_directives),
     weaveDecoys: Boolean(args.weave_decoys),
     selfSeal: Boolean(args.self_seal),
+    ...(args.browser_self_seal === true
+      ? {
+          browserSelfSeal: true,
+          ...(args.browser_self_seal_mode === "sync-tostring" ||
+          args.browser_self_seal_mode === "async-module"
+            ? { browserSelfSealMode: args.browser_self_seal_mode }
+            : {}),
+        }
+      : {}),
     selfSealAllowInspector: args.self_seal_allow_inspector === true,
     sidecarEntangle: Boolean(args.sidecar_entangle),
     ...(args.sqlite_eval_trap === true ? { sqliteEvalTrap: true } : {}),
@@ -2018,7 +2174,18 @@ function runProtect(
   onOutput?: (path: string) => void,
 ): unknown {
   const wasmPreserveExports = stringListArg(args.wasm_preserve_exports);
-  return handlers.protectTarget({
+  const siblingGlobs = stringListArg(args.self_seal_sibling_globs);
+  const siblingGlobStatus =
+    siblingGlobs !== undefined && args.self_seal === true
+      ? resolveSelfSealSiblingPathsWithStatus({
+          root: process.cwd(),
+          globs: siblingGlobs,
+          targetPath: args.input_path as string,
+          ...(typeof args.output_path === "string" ? { outputPath: args.output_path } : {}),
+          ...(args.in_place === true ? { inPlace: true } : {}),
+        })
+      : undefined;
+  const report = handlers.protectTarget({
     inputPath: args.input_path as string,
     ...(typeof args.output_path === "string" ? { outputPath: args.output_path } : {}),
     ...(args.in_place === true ? { inPlace: true } : {}),
@@ -2029,7 +2196,19 @@ function runProtect(
     llmDirectives: Boolean(args.llm_directives),
     weaveDecoys: Boolean(args.weave_decoys),
     selfSeal: Boolean(args.self_seal),
+    ...(args.browser_self_seal === true
+      ? {
+          browserSelfSeal: true,
+          ...(args.browser_self_seal_mode === "sync-tostring" ||
+          args.browser_self_seal_mode === "async-module"
+            ? { browserSelfSealMode: args.browser_self_seal_mode }
+            : {}),
+        }
+      : {}),
     selfSealAllowInspector: args.self_seal_allow_inspector === true,
+    ...(siblingGlobStatus !== undefined && siblingGlobStatus.paths.length > 0
+      ? { selfSealSiblingPaths: siblingGlobStatus.paths }
+      : {}),
     sidecarEntangle: Boolean(args.sidecar_entangle),
     ...(args.sqlite_eval_trap === true ? { sqliteEvalTrap: true } : {}),
     ...(typeof args.honey_source_maps === "boolean"
@@ -2059,14 +2238,25 @@ function runProtect(
     ...(args.allow_wasm_seal_xor_known_plaintext === true
       ? { allowWasmSealXorKnownPlaintext: true }
       : {}),
-    ...(args.allow_release_hygiene_leak === true
-      ? { allowReleaseHygieneLeak: true }
-      : {}),
+    ...(args.allow_release_hygiene_leak === true ? { allowReleaseHygieneLeak: true } : {}),
   }, onOutput);
+  if (siblingGlobStatus?.truncated === true) {
+    return {
+      ...report,
+      protectionWarnings: [
+        ...(report.protectionWarnings ?? []),
+        "self-seal sibling glob expansion stopped at its walk limit; some requested siblings are not integrity-bound.",
+      ],
+    };
+  }
+  return report;
 }
 
 function verifyHonestyOptions(args: Record<string, unknown>): VerifyTargetOptions {
   return {
+    // MCP verify matches CLI `bla verify`: an omitted sidecar_entangle_enabled
+    // auto-detects on-disk bindings. Explicit false/true still wins.
+    autoDetectSidecarBindings: true,
     ...(typeof args.self_seal_enabled === "boolean"
       ? { selfSealEnabled: args.self_seal_enabled }
       : {}),
@@ -2087,38 +2277,49 @@ function runPackagingGatesLint(args: Record<string, unknown>): PackagingGatesRep
     typeof args.directory === "string" && args.directory.length > 0
       ? resolvePath(args.directory)
       : process.cwd();
+  // Match CLI lint and hardenProject: project config supplies exclude, allow
+  // flags, and intensity unless the call overrides them explicitly.
+  const { config: cfg, exclude: configExclude } = resolvePackagingGatesConfig(directory);
+  const argExclude = stringListArg(args.exclude);
+  const exclude = [...new Set([...configExclude, ...(argExclude ?? [])])];
+  const allow = (arg: unknown, cfgValue: boolean | undefined): boolean =>
+    arg === true || cfgValue === true;
   const intensity =
     args.intensity === "stealth" ||
     args.intensity === "balanced" ||
     args.intensity === "maximum" ||
     args.intensity === "bankrupt"
       ? args.intensity
-      : "bankrupt";
+      : (cfg.intensity ?? "bankrupt");
   return scanPackagingGates({
     directory,
     intensity,
     includeProtectTimeGates: true,
-    ...(args.allow_plaintext_seal === true ? { allowPlaintextSeal: true } : {}),
-    ...(args.allow_wasm_clear_params === true
+    ...(allow(args.allow_plaintext_seal, cfg.allowPlaintextSeal)
+      ? { allowPlaintextSeal: true }
+      : {}),
+    ...(allow(args.allow_wasm_clear_params, cfg.allowWasmClearParamCarriers)
       ? { allowWasmClearParamCarriers: true }
       : {}),
-    ...(args.allow_js_aes_unwrap === true ? { allowJsAesUnwrap: true } : {}),
-    ...(args.allow_js_wasm_hydrate_dump === true
+    ...(allow(args.allow_js_aes_unwrap, cfg.allowJsAesUnwrap)
+      ? { allowJsAesUnwrap: true }
+      : {}),
+    ...(allow(args.allow_js_wasm_hydrate_dump, cfg.allowJsWasmHydrateDump)
       ? { allowJsWasmHydrateDump: true }
       : {}),
-    ...(args.allow_wasm_xor_mask_sidecar === true
+    ...(allow(args.allow_wasm_xor_mask_sidecar, cfg.allowWasmXorMaskSidecar)
       ? { allowWasmXorMaskSidecar: true }
       : {}),
-    ...(args.allow_wasm_seal_xor_known_plaintext === true
+    ...(allow(args.allow_wasm_seal_xor_known_plaintext, cfg.allowWasmSealXorKnownPlaintext)
       ? { allowWasmSealXorKnownPlaintext: true }
       : {}),
-    ...(args.allow_lane_independent === true
+    ...(allow(args.allow_lane_independent, cfg.allowLaneIndependentGates)
       ? { allowLaneIndependentGates: true }
       : {}),
-    ...(args.allow_stable_panel_derive === true
+    ...(allow(args.allow_stable_panel_derive, cfg.allowStablePanelDeriveAbi)
       ? { allowStablePanelDeriveAbi: true }
       : {}),
-    ...(args.allow_panel_offline_oracle === true
+    ...(allow(args.allow_panel_offline_oracle, cfg.allowPanelOfflineOracle)
       ? { allowPanelOfflineOracle: true }
       : {}),
     ...(args.allow_plaintext_string === true
@@ -2133,12 +2334,10 @@ function runPackagingGatesLint(args: Record<string, unknown>): PackagingGatesRep
     ...(args.allow_missing_bind_runtime === true
       ? { allowMissingBindRuntime: true }
       : {}),
-    ...(args.allow_release_hygiene_leak === true
+    ...(allow(args.allow_release_hygiene_leak, cfg.allowReleaseHygieneLeak)
       ? { allowReleaseHygieneLeak: true }
       : {}),
-    ...(stringListArg(args.exclude) !== undefined
-      ? { exclude: stringListArg(args.exclude)! }
-      : {}),
+    ...(exclude.length > 0 ? { exclude } : {}),
   });
 }
 
@@ -2147,8 +2346,7 @@ function runLintLanes(args: Record<string, unknown>): LaneIndependenceReport {
   if (!existsSync(abs)) {
     throw new Error(`lint-lanes target not found: ${abs}`);
   }
-  const source = readFileSync(abs, "utf8");
-  return lintLaneIndependence(source);
+  return lintLaneIndependenceFile(abs);
 }
 
 function runLintSeal(args: Record<string, unknown>): SealCommitmentReport {
@@ -2211,6 +2409,117 @@ function runLintWasmSealXorKnownPlaintext(args: Record<string, unknown>): WasmSe
   return lintWasmSealXorKnownPlaintextFile(abs, seal);
 }
 
+function mcpNormalizeName(name: string): string {
+  return name.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+}
+
+function mcpEditDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  const previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = previous[0]!;
+    previous[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const above = previous[j]!;
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      previous[j] = Math.min(previous[j]! + 1, previous[j - 1]! + 1, diagonal + cost);
+      diagonal = above;
+    }
+  }
+  return previous[b.length]!;
+}
+
+const MAX_MCP_SUGGEST_INPUT_CHARS = 128;
+
+function suggestMcpName(input: string, candidates: readonly string[]): string | undefined {
+  // Unknown tool names and argument keys are not covered by MAX_STRING_ARG_CHARS:
+  // bound before normalizing or running O(N*M) edit distance on the stdio loop.
+  if (input.length > MAX_MCP_SUGGEST_INPUT_CHARS) return undefined;
+  const target = mcpNormalizeName(input);
+  let best: string | undefined;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of candidates) {
+    const normalizedCandidate = mcpNormalizeName(candidate);
+    const longest = Math.max(target.length, normalizedCandidate.length);
+    const threshold = Math.max(1, Math.floor(longest * 0.34));
+    const lengthDiff = Math.abs(target.length - normalizedCandidate.length);
+    if (lengthDiff > threshold || lengthDiff >= bestDistance) continue;
+    const distance = mcpEditDistance(target, normalizedCandidate);
+    if (distance < bestDistance) {
+      best = candidate;
+      bestDistance = distance;
+    }
+  }
+  if (best === undefined) return undefined;
+  const longest = Math.max(target.length, mcpNormalizeName(best).length);
+  return bestDistance <= Math.max(1, Math.floor(longest * 0.34)) ? best : undefined;
+}
+
+export const MCP_SMOKE_ALLOW_ENV = "BLA_MCP_SMOKE_ALLOW";
+
+function sameSmokePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function sameSmokeName(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function canonicalSmokePath(target: string, baseDirectory: string): string {
+  const resolved = resolvePath(baseDirectory, target);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Operator policy for `bla_harden` smoke commands. Unset means no policy (the
+ * documented local-user responsibility); an empty value denies every command.
+ *
+ * An entry containing a path separator authorizes exactly that file on disk
+ * (compared after `resolve` + `realpathSync`), so pinning `/usr/bin/node` never
+ * authorizes `./node` or `/tmp/evil/node`. A bare-name entry authorizes only a
+ * bare `argv[0]` that carries no path separator, so a repository under harden
+ * cannot satisfy `BLA_MCP_SMOKE_ALLOW=node` with a binary of its own.
+ */
+export function isSmokeCommandAllowedByOperator(
+  command: string,
+  projectDirectory: string = process.cwd(),
+): boolean | undefined {
+  const raw = process.env[MCP_SMOKE_ALLOW_ENV];
+  if (raw === undefined) return undefined;
+  const entries = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) return false;
+  const argv = parseSmokeCommand(command);
+  const executable = argv[0] ?? "";
+  const executableIsPath = /[\\/]/.test(executable);
+  const targetPath = executableIsPath
+    ? canonicalSmokePath(executable, projectDirectory)
+    : undefined;
+  const onPath = executableIsPath
+    ? undefined
+    : resolveBareExecutableOnPath(executable, { cwd: projectDirectory });
+  const onPathCanonical =
+    onPath === undefined ? undefined : canonicalSmokePath(onPath, projectDirectory);
+
+  for (const entry of entries) {
+    if (/[\\/]/.test(entry)) {
+      const allowedPath = canonicalSmokePath(entry, projectDirectory);
+      if (targetPath !== undefined && sameSmokePath(targetPath, allowedPath)) return true;
+      if (onPathCanonical !== undefined && sameSmokePath(onPathCanonical, allowedPath)) return true;
+      continue;
+    }
+    if (executableIsPath) continue;
+    if (sameSmokeName(entry, executable)) return true;
+  }
+  return false;
+}
+
 export function validateMcpToolCall(
   params: unknown,
 ):
@@ -2242,10 +2551,14 @@ export function validateMcpToolCall(
 
   const tool = BLA_MCP_TOOLS.find((t) => t.name === params.name);
   if (!tool) {
+    const suggestion = suggestMcpName(
+      params.name,
+      BLA_MCP_TOOLS.map((candidate) => candidate.name),
+    );
     return {
       ok: false,
       code: -32602,
-      message: `Invalid params: unknown BLA MCP tool '${params.name}'`,
+      message: `Invalid params: unknown BLA MCP tool '${params.name}'${suggestion !== undefined ? ` (did you mean '${suggestion}'?)` : ""}`,
     };
   }
 
@@ -2275,10 +2588,11 @@ export function validateMcpToolCall(
   const allowedProps = tool.inputSchema.properties;
   for (const key of Object.keys(rawArgs)) {
     if (!Object.hasOwn(allowedProps, key)) {
+      const suggestion = suggestMcpName(key, Object.keys(allowedProps));
       return {
         ok: false,
         code: -32602,
-        message: `Invalid params for '${tool.name}': unknown argument '${key}'`,
+        message: `Invalid params for '${tool.name}': unknown argument '${key}'${suggestion !== undefined ? ` (did you mean '${suggestion}'?)` : ""}`,
       };
     }
   }
@@ -2396,7 +2710,133 @@ export function validateMcpToolCall(
               message: `Invalid params for '${tool.name}': item ${i} in '${key}' exceeds the ${maxItemLen}-character limit (received ${(val[i] as string).length})`,
             };
           }
+          if (propSchema.items?.enum && !propSchema.items.enum.includes(val[i] as string)) {
+            return {
+              ok: false,
+              code: -32602,
+              message: `Invalid params for '${tool.name}': item ${i} in '${key}' must be one of [${propSchema.items.enum.join(", ")}], received '${val[i]}'`,
+            };
+          }
         }
+      }
+    }
+  }
+
+  if (tool.name === "bla_protect" && rawArgs.self_seal_sibling_globs !== undefined) {
+    const globs = rawArgs.self_seal_sibling_globs;
+    if (Array.isArray(globs) && globs.length === 0) {
+      return {
+        ok: false,
+        code: -32602,
+        message:
+          "Invalid params for 'bla_protect': argument 'self_seal_sibling_globs' must hold at least one pattern",
+      };
+    }
+    if (rawArgs.self_seal !== true) {
+      return {
+        ok: false,
+        code: -32602,
+        message: "Invalid params for 'bla_protect': self_seal_sibling_globs requires self_seal: true",
+      };
+    }
+  }
+
+  if (
+    (tool.name === "bla_harden" || tool.name === "bla_defend" || tool.name === "bla_protect") &&
+    rawArgs.browser_self_seal_mode !== undefined
+  ) {
+    const mode = rawArgs.browser_self_seal_mode;
+    if (mode !== "sync-tostring" && mode !== "async-module") {
+      return {
+        ok: false,
+        code: -32602,
+        message: `Invalid params for '${tool.name}': argument 'browser_self_seal_mode' must be one of [sync-tostring, async-module]`,
+      };
+    }
+    if (rawArgs.browser_self_seal !== true) {
+      return {
+        ok: false,
+        code: -32602,
+        message: `Invalid params for '${tool.name}': browser_self_seal_mode requires browser_self_seal: true`,
+      };
+    }
+  }
+
+  if (
+    tool.name === "bla_verify" &&
+    typeof rawArgs.fail_under === "number" &&
+    rawArgs.fail_under > 100
+  ) {
+    return {
+      ok: false,
+      code: -32602,
+      message: `Invalid params for 'bla_verify': argument 'fail_under' must be between 0 and 100 (received ${rawArgs.fail_under})`,
+    };
+  }
+
+  if (tool.name === "bla_harden") {
+    const hasSmokeCmd = rawArgs.smoke_cmd !== undefined;
+    const hasSmokeTimeout = rawArgs.smoke_timeout !== undefined;
+    if (hasSmokeTimeout && !hasSmokeCmd) {
+      return {
+        ok: false,
+        code: -32602,
+        message: "Invalid params for 'bla_harden': smoke_timeout requires smoke_cmd",
+      };
+    }
+    if (hasSmokeCmd) {
+      if (rawArgs.apply !== true) {
+        return {
+          ok: false,
+          code: -32602,
+          message:
+            rawArgs.restore === true
+              ? "Invalid params for 'bla_harden': smoke_cmd requires apply: true and cannot be combined with restore: true"
+              : "Invalid params for 'bla_harden': smoke_cmd requires apply: true",
+        };
+      }
+      if (rawArgs.restore === true) {
+        return {
+          ok: false,
+          code: -32602,
+          message: "Invalid params for 'bla_harden': smoke_cmd cannot be combined with restore: true",
+        };
+      }
+      if (rawArgs.dry_run === true) {
+        return {
+          ok: false,
+          code: -32602,
+          message: "Invalid params for 'bla_harden': smoke_cmd cannot be combined with dry_run: true",
+        };
+      }
+      if (typeof rawArgs.smoke_timeout === "number" && rawArgs.smoke_timeout > MAX_SMOKE_TIMEOUT_MS) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Invalid params for 'bla_harden': argument 'smoke_timeout' must not exceed ${MAX_SMOKE_TIMEOUT_MS} ms`,
+        };
+      }
+      try {
+        parseSmokeCommand(rawArgs.smoke_cmd as string);
+      } catch (error) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Invalid params for 'bla_harden': smoke_cmd is invalid: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      const smokeProjectDirectory =
+        typeof rawArgs.directory === "string" && rawArgs.directory.trim().length > 0
+          ? rawArgs.directory
+          : process.cwd();
+      if (
+        isSmokeCommandAllowedByOperator(rawArgs.smoke_cmd as string, smokeProjectDirectory) === false
+      ) {
+        return {
+          ok: false,
+          code: -32602,
+          message: `Invalid params for 'bla_harden': smoke_cmd executable is not allowed by the operator allowlist (${MCP_SMOKE_ALLOW_ENV})`,
+        };
       }
     }
   }
@@ -2540,6 +2980,16 @@ export async function handleMcpRequest(
           };
         }
         const uri = req.params.uri;
+        if (uri.length > MAX_STRING_ARG_CHARS) {
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            error: {
+              code: -32602,
+              message: `Invalid params: resource URI exceeds the ${MAX_STRING_ARG_CHARS}-character limit (received ${uri.length})`,
+            },
+          };
+        }
         const skillBody = skillResources().bodies.get(uri);
         const known = BLA_MCP_RESOURCES.find((r) => r.uri === uri);
         if (!known && skillBody === undefined) {
@@ -2622,6 +3072,21 @@ export async function handleMcpRequest(
         const promptArgs: Record<string, unknown> = isPlainObject(req.params.arguments)
           ? req.params.arguments
           : {};
+        // Prompt arguments are interpolated into the returned prompt text, so
+        // bound them like tool arguments instead of letting one call push an
+        // unbounded string into the model's context.
+        for (const [key, value] of Object.entries(promptArgs)) {
+          if (typeof value === "string" && value.length > MAX_STRING_ARG_CHARS) {
+            return {
+              jsonrpc: "2.0",
+              id: req.id,
+              error: {
+                code: -32602,
+                message: `Invalid params: prompt '${promptDef.name}' argument '${key}' exceeds the ${MAX_STRING_ARG_CHARS}-character limit (received ${value.length})`,
+              },
+            };
+          }
+        }
         for (const argSpec of promptDef.arguments) {
           if (argSpec.required) {
             const val = promptArgs[argSpec.name];
@@ -2712,6 +3177,7 @@ export async function handleMcpRequest(
         const confirmed = args.confirm_overwrite === true;
         if (name === "bla_discover") {
           const offset = optionalOffset(args.offset);
+          const formats = stringListArg(args.formats);
           payload = discoverHardenTargets(
             typeof args.directory === "string" && args.directory.trim().length > 0
               ? args.directory
@@ -2724,6 +3190,7 @@ export async function handleMcpRequest(
               ...(stringListArg(args.exclude) !== undefined
                 ? { exclude: stringListArg(args.exclude)! }
                 : {}),
+              ...(formats !== undefined ? { formats: formats as ArtifactFormat[] } : {}),
             },
           );
         } else if (name === "bla_harden") {
@@ -2802,10 +3269,12 @@ export async function handleMcpRequest(
             const progressToken = progressTokenOf(req);
             let report;
             try {
-              report = handlers.hardenProject({
+              report = await handlers.hardenProject({
                 directory: hardenDir,
                 dryRun,
                 ...(applyMode ? { apply: true } : {}),
+                ...(typeof args.smoke_cmd === "string" ? { smokeCmd: args.smoke_cmd } : {}),
+                ...(typeof args.smoke_timeout === "number" ? { smokeTimeoutMs: args.smoke_timeout } : {}),
                 ...(maxArtifacts !== undefined ? { maxArtifacts } : {}),
                 ...(offset !== undefined ? { offset } : {}),
                 ...(outputDirectory !== undefined ? { outputDirectory } : {}),
@@ -2831,6 +3300,15 @@ export async function handleMcpRequest(
                   : {}),
                 ...(typeof args.self_seal === "boolean"
                   ? { selfSeal: args.self_seal }
+                  : {}),
+                ...(args.browser_self_seal === true
+                  ? {
+                      browserSelfSeal: true,
+                      ...(args.browser_self_seal_mode === "sync-tostring" ||
+                      args.browser_self_seal_mode === "async-module"
+                        ? { browserSelfSealMode: args.browser_self_seal_mode }
+                        : {}),
+                    }
                   : {}),
                 ...(args.clear_stale_lock === true ? { clearStaleLock: true } : {}),
                 ...(args.self_seal_allow_inspector === true
@@ -2927,7 +3405,7 @@ export async function handleMcpRequest(
                   wrote.push(path);
                 }
               }
-              if (report.apply?.status === "applied") {
+              if (report.apply?.status === "applied" && report.smoke?.rolledBack !== true) {
                 const hardenRoot = resolvePath(hardenDir);
                 for (const rel of [...(report.apply.applied ?? []), ...(report.apply.added ?? [])]) {
                   wrote.push(joinPath(hardenRoot, rel));
@@ -2977,7 +3455,21 @@ export async function handleMcpRequest(
             // A recorded skip is not a success either: `ProtectionResult` carries
             // `protectionSkipped` when a shield refused to touch the artifact, and
             // an agent that sees `isError: false` would build on it.
-            if (name === "bla_protect" && report.protectionSkipped !== undefined) refused = true;
+            // Mirror the CLI partial-protection rule exactly (`cli.ts` protect):
+            // skipped, inline scripts that shipped unprotected, or any warning
+            // (un-deployable runtime, dropped Node binding, cut-off sibling glob).
+            if (name === "bla_protect") {
+              const metrics = report.metrics as
+                | { readonly inlineScriptsFailed?: number }
+                | undefined;
+              if (
+                report.protectionSkipped !== undefined ||
+                (metrics?.inlineScriptsFailed ?? 0) > 0 ||
+                ((report.protectionWarnings as readonly string[] | undefined)?.length ?? 0) > 0
+              ) {
+                refused = true;
+              }
+            }
             // A later bla_harden / bla_lint must recognise every file BLA wrote,
             // not just the primary output, as hardened output.
             for (const path of written) registerBlaOutput(path);
@@ -3005,6 +3497,18 @@ export async function handleMcpRequest(
           );
           refused = verification.overallPassed === false;
           let verifyPayload: Record<string, unknown> = { ...verification };
+          if (typeof args.fail_under === "number") {
+            const failUnderPassed = verification.defenseScore >= args.fail_under;
+            verifyPayload = {
+              ...verifyPayload,
+              failUnder: {
+                threshold: args.fail_under,
+                defenseScore: verification.defenseScore,
+                passed: failUnderPassed,
+              },
+            };
+            if (!failUnderPassed) refused = true;
+          }
           if (typeof args.summary_path === "string" && args.summary_path.trim().length > 0) {
             const lookup = readHardenRunSummary(
               args.summary_path as string,
@@ -3033,23 +3537,41 @@ export async function handleMcpRequest(
             ? args.public_key_path : undefined;
           if (args.require_pinned_key === true && (!manifestPath || !publicKeyPath)) {
             verifyPayload.manifestVerification = {
-              ok: false, signed: false, pinned: false, artifactVerified: false,
+              ok: false, signed: false, pinned: false, authenticated: false, artifactVerified: false,
               reason: "require_pinned_key requires both manifest_path and public_key_path.",
+            };
+            refused = true;
+          } else if (args.require_artifact === true && !manifestPath) {
+            verifyPayload.manifestVerification = {
+              ok: false, signed: false, pinned: false, authenticated: false, artifactVerified: false,
+              reason: "require_artifact requires manifest_path.",
             };
             refused = true;
           } else if (manifestPath) {
             const manifestVerification = verifyManifestFile(
               manifestPath, publicKeyPath, args.target_path as string,
-              { requirePinnedKey: args.require_pinned_key === true },
+              {
+                requirePinnedKey: args.require_pinned_key === true,
+                requireArtifact: args.require_artifact === true,
+              },
             );
             verifyPayload.manifestVerification = manifestVerification;
             if (!manifestVerification.ok) refused = true;
           }
           payload = verifyPayload;
+        } else if (name === "bla_verify_sidecar") {
+          const sidecar = verifySidecarTarget(
+            args.target_path as string,
+            typeof args.base_dir === "string" && args.base_dir.trim().length > 0
+              ? (args.base_dir as string)
+              : undefined,
+          );
+          payload = sidecar;
+          refused = !sidecar.ok;
         } else if (name === "bla_benchmark") {
           const benchmark = await handlers.runShowcaseBenchmark();
           payload = benchmark;
-          refused = benchmark.cases.some((entry) => entry.functionalCheckPassed === false);
+          refused = !benchmark.overallPassed;
         } else if (name === "bla_emit_headers") {
           payload = handlers.emitCompileTimeNativeHeader(
             args.language as NativeHeaderLanguage,
@@ -3087,6 +3609,9 @@ export async function handleMcpRequest(
               .map((c) => c.id),
             reaLimitsTargetedCount: Object.keys(reaLimitsTargeted ?? {}).length,
           };
+          // Mirror the CLI: `bla doctor` exits 1 when unhealthy. An agent that
+          // only reads `isError` must not proceed as if every engine is ready.
+          if (doctor.healthy === false) refused = true;
         } else if (name === "bla_inspect_release") {
           const maxFiles = optionalCount(args.max_files);
           const maxTotalBytes = optionalCount(args.max_total_bytes);
@@ -3125,6 +3650,7 @@ export async function handleMcpRequest(
               ? { maxTargets: args.max_targets }
               : {}),
             ...(args.scope === "all" ? { scope: "all" as const } : {}),
+            ...(args.strict === true ? { strict: true } : {}),
           });
           // Advisory files never block the verdict; their per-check detail is
           // noise for the agent unless it asks for it.
@@ -3190,18 +3716,31 @@ export async function handleMcpRequest(
         } else if (name === "bla_lint_integrity_coverage") {
           const target = String(args.path ?? "");
           const allow = args.allow_single_point_integrity === true;
-          const reports = discoverAndLintIntegrityCoverage(target);
+          const unreadable: string[] = [];
+          const reports = discoverAndLintIntegrityCoverage(target, {
+            onUnreadableDirectory: (path) => {
+              if (unreadable.length < 32) unreadable.push(path);
+            },
+          });
+          if (unreadable.length > 0) {
+            reports.push(buildIntegrityCoverageGapReport(target, unreadable));
+          }
           const anyRefuse = reports.some((r) => r.shouldRefuseBankrupt);
           payload = {
             schema: INTEGRITY_COVERAGE_SCHEMA,
             path: target,
             reports,
             shouldRefuseBankrupt: allow ? false : anyRefuse,
+            ...(unreadable.length > 0
+              ? { truncated: true, unreadableDirectories: unreadable }
+              : {}),
             oneLineAdvice: anyRefuse
               ? "ERROR: Integrity coverage matrix failed — fix interleaved checkers or allow_single_point_integrity (lab only)."
-              : reports.length === 0
-                ? "No integrity-coverage.json found (not an error — emit via harden --self-seal)."
-                : "Integrity coverage matrix OK.",
+              : unreadable.length > 0
+                ? `WARNING: Integrity coverage discovery could not list ${unreadable.length} path(s); the scan is incomplete, not clean.`
+                : reports.length === 0
+                  ? "No integrity-coverage.json found (not an error — emit via harden --self-seal)."
+                  : "Integrity coverage matrix OK.",
           };
           refused = allow ? false : anyRefuse;
         } else if (name === "bla_run_lookup") {
@@ -3255,11 +3794,14 @@ export async function handleMcpRequest(
               : {}),
           };
           const dryRun = args.dry_run === true;
+          // Only files that would actually be written need overwrite
+          // confirmation: a file refused by the post-transform lint writes
+          // nothing even with confirm_overwrite.
           const clobbered = dryRun
             ? []
             : existingPaths(
                 encryptStrings({ ...encryptArgs, dryRun: true })
-                  .files.filter((f) => f.encryptedCount > 0)
+                  .files.filter((f) => f.encryptedCount > 0 && f.postLintClean !== false)
                   .map((f) => f.outPath),
               );
           if (clobbered.length > 0 && !confirmed) {
@@ -3270,18 +3812,28 @@ export async function handleMcpRequest(
             const written = report.files
               .filter((f) => f.written)
               .map((f) => f.outPath);
+            // The caller is the agent being blinded: return the report with a
+            // per-literal fingerprint instead of the cleartext values it just
+            // removed, so they do not land in the agent transcript.
+            const redacted = redactEncryptStringsReport(report);
             payload =
               written.length > 0
-                ? { ...report, writeReceipt: writeReceipt(written, clobbered, confirmed) }
-                : report;
-            refused = report.status === "error";
+                ? { ...redacted, writeReceipt: writeReceipt(written, clobbered, confirmed) }
+                : redacted;
+            refused = report.status === "error" || report.status === "refused";
           }
         } else if (name === "bla_lint_plaintext_secrets") {
           const allow = args.allow_plaintext_string === true;
           const target = args.path as string;
           const reports = discoverAndLintPlaintextSecrets(target, {
             allowPlaintextString: allow,
-          });
+          }).map((report) => ({
+            ...report,
+            // `literal` is INTERNAL ONLY (harden's survivor-scan needle): the
+            // MCP caller is the agent being blinded, so its copy keeps the
+            // redacted `evidence` (class + length + sha prefix) only.
+            findings: report.findings.map(({ literal: _literal, ...finding }) => finding),
+          }));
           const shouldRefuse = reports.some((r) => r.shouldRefuseBankrupt);
           payload = {
             schema: "bla-plaintext-secret-lint/v1",
@@ -3368,6 +3920,10 @@ export async function handleMcpRequest(
           refused = result.status === "unverified" || result.status === "fail";
         }
 
+        const responsePayload =
+          typeof payload === "object" && payload !== null && !Array.isArray(payload)
+            ? { ...(payload as Record<string, unknown>), schemaVersion: BLA_REPORT_SCHEMA_VERSION }
+            : payload;
         return {
           jsonrpc: "2.0",
           id: req.id,
@@ -3375,10 +3931,13 @@ export async function handleMcpRequest(
             content: [
               {
                 type: "text",
-                text: JSON.stringify(payload, null, 2),
+                // Same rule as the CLI: artifact-derived names must not carry
+                // C1 control bytes into host-rendered output. JSON.stringify
+                // leaves U+0080-U+009F intact; stringifySanitizedJson escapes them.
+                text: stringifySanitizedJson(responsePayload, null, 2),
               },
             ],
-            structuredContent: payload,
+            structuredContent: responsePayload,
             // A refused write is a tool-level error the agent must act on.
             isError: refused,
           },
@@ -3404,7 +3963,9 @@ export async function handleMcpRequest(
         content: [
           {
             type: "text",
-            text: error,
+            // Redaction collapses absolute paths but leaves C1 controls; escape
+            // them the way the CLI does so the error text is terminal-safe.
+            text: escapeNonAsciiForTerminal(error),
           },
         ],
         // docs/cli-and-mcp.md promises every tool result carries the JSON in
@@ -3460,11 +4021,11 @@ function redactAbsolutePaths(text: string): string {
       }
     }
   }
-  // Windows drive-letter and POSIX system-root absolute paths outside the
-  // known roots, anchored at token starts so URLs (https://...) and prose
-  // survive untouched.
+  // Windows drive-letter, UNC (`\\server\share\...`) and POSIX system-root
+  // absolute paths outside the known roots, anchored at token starts so URLs
+  // (https://...) and prose survive untouched.
   out = out.replace(
-    /(^|[\s"'`(\[{:=,;])(?:[A-Za-z]:[\\/][^\s"'`,;)\]}]*|\/(?:etc|opt|tmp|private|var|home|users|usr)(?:\/[^\s"'`,;)\]}]*)+)/gi,
+    /(^|[\s"'`(\[{:=,;])(?:[A-Za-z]:[\\/][^\s"'`,;)\]}]*|\\\\[^\s"'`,;)\]}]+[\\/][^\s"'`,;)\]}]*|\/(?:etc|opt|tmp|private|var|home|users|usr)(?:\/[^\s"'`,;)\]}]*)+)/gi,
     "$1<path>",
   );
   return out;

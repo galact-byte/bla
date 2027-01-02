@@ -28,6 +28,8 @@ export interface ChaffAddressContext {
 
 export interface GenerateChaffOptions {
   readonly addressContext?: ChaffAddressContext;
+  /** Explicit risky-LLM-directive setting; omitted falls back to the ambient wrapper. */
+  readonly llmDirectives?: boolean;
 }
 
 const ENCLAVE_MIRAGE_TEMPLATES: readonly string[] = [
@@ -112,6 +114,12 @@ export function generateChaffPayloads(
     "honey-crypto-manifest",
   ];
   const addrCtx = options.addressContext;
+  const llmDirectives = options.llmDirectives ?? areLlmDirectivesEnabled();
+  // Symbol names land as C `static const char <name>[]` / Rust `pub static
+  // <NAME>` declarations in one translation unit; a repeated name is a
+  // redefinition error. Track both the raw and uppercase forms so a random
+  // collision across payloads redraws instead of emitting a broken header.
+  const usedSymbolNames = new Set<string>();
 
   for (let i = 0; i < count; i++) {
     const category = categories[i % categories.length]!;
@@ -121,7 +129,7 @@ export function generateChaffPayloads(
     switch (category) {
       case "enclave-delegation": {
         // Alternate TEE vs mundane mirage families so TPM/Nitro is not the only scare set.
-        const teePool = areLlmDirectivesEnabled()
+        const teePool = llmDirectives
           ? [...ENCLAVE_MIRAGE_TEMPLATES, ...RISKY_LLM_ENCLAVE_TEMPLATES]
           : ENCLAVE_MIRAGE_TEMPLATES;
         const useAlt = (i & 1) === 1;
@@ -160,10 +168,23 @@ export function generateChaffPayloads(
         break;
     }
 
+    let symbolName = prng.identifier({ style: "privateCamel", hint: "enclaveManifest", entropy: 3 });
+    for (let retry = 0; usedSymbolNames.has(symbolName) || usedSymbolNames.has(symbolName.toUpperCase()); retry++) {
+      if (retry >= 32) {
+        // The identifier space is effectively exhausted for this seed;
+        // disambiguate with the payload index instead of looping forever.
+        symbolName = `${symbolName}_${i}`;
+        break;
+      }
+      symbolName = prng.identifier({ style: "privateCamel", hint: "enclaveManifest", entropy: 3 });
+    }
+    usedSymbolNames.add(symbolName);
+    usedSymbolNames.add(symbolName.toUpperCase());
+
     payloads.push({
       id: `chaff_${i}_${hexId}`,
       category,
-      symbolName: prng.identifier({ style: "privateCamel", hint: "enclaveManifest", entropy: 3 }),
+      symbolName,
       rawText,
       encodedHex: Buffer.from(rawText, "utf8").toString("hex"),
       encodedBase64: Buffer.from(rawText, "utf8").toString("base64"),

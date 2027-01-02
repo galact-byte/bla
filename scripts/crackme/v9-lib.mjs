@@ -31,6 +31,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { assertSafeChallengeOutDir } from "./out-dir.mjs";
+import { npmInvocation } from "./npm-run.mjs";
 import {
   KEY_LENGTH,
   KEY_SLOT,
@@ -414,10 +416,10 @@ export async function materializeTarget({ key, flag, seed = privateSeed(key, fla
 
 export function ensureDistBuilt() {
   if (!existsSync(join(ROOT, "dist", "engine", "harden.js"))) {
-    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
+    const npm = npmInvocation(["run", "build"]);
+    execFileSync(npm.command, npm.args, {
       cwd: ROOT,
       stdio: "inherit",
-      shell: process.platform === "win32",
     });
   }
 }
@@ -430,6 +432,7 @@ export function ensureDistBuilt() {
  *   Stage 4: Post-harden `verifyWeaveTarget` (must score 100/100) + `integrityCoverageSelfVerified: true`
  */
 export async function hardenChallenge({ key, flag, outDir, seed = privateSeed(key, flag) }) {
+  assertSafeChallengeOutDir(outDir);
   ensureDistBuilt();
   const {
     buildWeavePlan,
@@ -458,8 +461,8 @@ export async function hardenChallenge({ key, flag, outDir, seed = privateSeed(ke
 
     // Stage 2: Apply bla_encrypt_strings (XOR keystream) and verify 0 blocking bla_lint gates
     const encRes = encryptStrings({ path: stage, seed });
-    if (encRes.status === "error" || encRes.totalEncrypted < 1) {
-      throw new Error("Stage 2 bla_encrypt_strings failed to mask sensitive literals");
+    if (encRes.status === "error" || encRes.status === "refused" || encRes.totalEncrypted < 1) {
+      throw new Error(`Stage 2 bla_encrypt_strings failed to mask sensitive literals (status: ${encRes.status})`);
     }
     const gates = scanPackagingGates({ directory: stage, intensity: INTENSITY });
     if (gates.shouldRefuseBankrupt) {

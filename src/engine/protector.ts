@@ -22,6 +22,7 @@ import { assertSafeOutputPath } from "../core/output-path.js";
 import { withLlmDirectives } from "../core/llm-directives.js";
 import { SeededPrng } from "../core/prng.js";
 import { generateProjectSeed } from "../core/config.js";
+import { expandSiblingGlobsWithStatus } from "../core/sibling-globs.js";
 import { classifyBrowserBundles } from "./browser-bundle.js";
 import {
   intensityEnforcesReleaseHygieneRefusal,
@@ -45,13 +46,22 @@ import { packAsarBuffer, unpackAsarBuffer, validateAsarProtectionInput, type Vir
 import { planAsarHeaderAmplification } from "../shields/exhaustion/asar-header-amplifier.js";
 import { protectWasmBinary } from "../shields/formats/wasm.js";
 import { findPythonPrologueInsertionOffset, protectPythonPycBuffer, protectPythonSource } from "../shields/formats/python.js";
-import { protectNativeBinary, validateElfLayout } from "../shields/formats/native.js";
+import {
+  protectNativeBinary,
+  validateElfLayout,
+  type NativeEofAppendHazard,
+  type NativePackerSignature,
+} from "../shields/formats/native.js";
 import { generateBunStandaloneDecoyGraph } from "../shields/formats/bun-standalone.js";
 import { protectZipOrApkBuffer, validateZipProtectionInput, UnsupportedApkProtectionError } from "../shields/formats/archive.js";
 import { protectSqliteBuffer, validateSqliteFileInput } from "../shields/formats/sqlite.js";
 import { protectGgufBuffer, protectSafetensorsBuffer } from "../shields/formats/model.js";
 import { protectAndroidDexBuffer, protectIl2cppMetadataBuffer } from "../shields/formats/mobile-game.js";
 import { protectApplePlistBuffer } from "../shields/formats/apple-plist.js";
+import {
+  electronAppInfoPlistCarriesAsarIntegrity,
+  inspectElectronAppAsarIntegrity,
+} from "../shields/formats/electron-asar-integrity.js";
 import { protectDotnetManagedBuffer } from "../shields/formats/dotnet-managed.js";
 import { protectJvmClassBuffer } from "../shields/formats/jvm-bytecode.js";
 import { protectErlangBeamBuffer } from "../shields/formats/erlang-beam.js";
@@ -105,6 +115,11 @@ import {
 } from "./js-wasm-hydrate-dump-lint.js";
 import { finalizeSelfSealSelfDigest } from "../shields/runtime/self-seal.js";
 import {
+  DEFAULT_BROWSER_SELF_SEAL_MODE,
+  finalizeBrowserSelfSealDigest,
+  type BrowserSelfSealMode,
+} from "../shields/runtime/browser-self-seal.js";
+import {
   ASAR_SIDECAR_ARCHIVE_NOTE_PATH,
   BUN_SIDECAR_COMPANION_SUFFIX,
   derivePublicSidecarSeedTag,
@@ -121,7 +136,9 @@ import {
   entangleWasmEntryWithSidecars,
   entangleWasmLoaderWithSidecars,
   discoverNodeWasmJsLoader,
+  discoverBrowserWasmJsLoader,
   detectWasmJsLoaderCarrier,
+  detectBrowserWasmLoaderCarrier,
   WASM_SIDECAR_LOADER_MARKER,
   entanglePycLoaderWithSidecars,
   discoverPythonPycLoader,
@@ -144,6 +161,7 @@ import {
   relativeSqlitePathFromLoader,
   SQLITE_SIDECAR_LOADER_MARKER,
 } from "../shields/runtime/sidecar-entangle.js";
+import { entangleWasmBrowserLoaderWithSidecars } from "../shields/runtime/wasm-browser-sidecar-loader.js";
 import { MAX_SIDECAR_ENTRY_BYTES } from "./verify-sidecar.js";
 
 /**
@@ -185,7 +203,12 @@ function selfSealTransformOption(
     if (typeof rel !== "string" || rel.length === 0) continue;
     const abs = isAbsolute(rel) ? rel : join(base, rel);
     try {
-      if (!lstatUnlinkedPath(abs)?.isFile()) continue;
+      const state = lstatUnlinkedPath(abs);
+      if (!state?.isFile()) continue;
+      // Mirror the ceiling every other entangled format uses: never read a
+      // caller-named sibling whole when it exceeds what the verifier would
+      // accept back.
+      if (state.size > MAX_SIDECAR_ENTRY_BYTES) continue;
       expectedSiblingSha256[rel] = createHash("sha256")
         .update(readFileSync(abs))
         .digest("hex");
@@ -209,6 +232,31 @@ function selfSealTransformOption(
 }
 
 
+/**
+ * Resolve a requested `sidecarEntanglePaths` entry against the output
+ * directory, refusing anything that resolves outside it (an absolute path
+ * elsewhere, a `../` escape, or another drive on Windows). An absolute path
+ * that lands inside the output directory is kept and re-labelled relative to
+ * it: the runtime preamble and the offline verifier resolve bound siblings
+ * relative to the artifact directory and refuse absolute or escaping labels,
+ * so binding the caller's raw string produced a digest `bla verify` rejected.
+ */
+function resolveContainedSidecarPath(
+  requested: string,
+  base: string,
+): { readonly label: string; readonly abs: string } | undefined {
+  if (typeof requested !== "string" || requested.length === 0 || requested.includes("\0")) {
+    return undefined;
+  }
+  const root = resolve(base);
+  const abs = resolve(root, requested);
+  const rel = relative(root, abs);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return undefined;
+  }
+  return { label: rel.split(sep).join("/"), abs };
+}
+
 function collectSidecarBindings(
   paths: readonly string[],
   base: string,
@@ -216,7 +264,12 @@ function collectSidecarBindings(
   const bindings: { pathLabel: string; bytes: Buffer }[] = [];
   const skipped: string[] = [];
   for (const rel of paths) {
-    const abs = isAbsolute(rel) ? rel : join(base, rel);
+    const contained = resolveContainedSidecarPath(rel, base);
+    if (!contained) {
+      skipped.push(rel);
+      continue;
+    }
+    const { label, abs } = contained;
     try {
       const state = lstatUnlinkedPath(abs);
       if (!state?.isFile()) {
@@ -230,12 +283,26 @@ function collectSidecarBindings(
         skipped.push(rel);
         continue;
       }
-      bindings.push({ pathLabel: rel, bytes: readFileSync(abs) });
+      bindings.push({ pathLabel: label, bytes: readFileSync(abs) });
     } catch {
       skipped.push(rel);
     }
   }
   return { bindings, skipped };
+}
+
+/** True when at least one requested sidecar path resolves to an existing file
+ * inside the output directory (what the binding will actually measure). */
+function hasBindableSidecarPath(paths: readonly string[] | undefined, base: string): boolean {
+  return (paths ?? []).some((rel) => {
+    const contained = resolveContainedSidecarPath(rel, base);
+    if (!contained) return false;
+    try {
+      return existsSync(contained.abs);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function applySidecarEntangleToJs(
@@ -323,11 +390,13 @@ function applySidecarWasmLoaderAutoWire(options: {
   readonly wasmBasenames: readonly string[];
   readonly outputDir: string;
   readonly sourceDir: string;
+  readonly softFold?: boolean;
 }): { applied: boolean; destPath?: string } {
   const search = [options.outputDir];
   if (options.sourceDir !== options.outputDir) search.push(options.sourceDir);
   const names = [...new Set(options.wasmBasenames.filter((n) => /\.wasm$/i.test(n)))];
   let found: ReturnType<typeof discoverNodeWasmJsLoader> = null;
+  let browserLoader = false;
   for (const wasmBasename of names) {
     found = discoverNodeWasmJsLoader({
       wasmBasename,
@@ -335,9 +404,39 @@ function applySidecarWasmLoaderAutoWire(options: {
     });
     if (found) break;
   }
+  if (!found) {
+    for (const wasmBasename of names) {
+      found = discoverBrowserWasmJsLoader({
+        wasmBasename,
+        searchDirectories: search,
+      });
+      if (found) {
+        browserLoader = true;
+        break;
+      }
+    }
+  }
   if (!found) return { applied: false };
-  const carrier = detectWasmJsLoaderCarrier(found.name, found.source);
-  if (!carrier) return { applied: false };
+  let entangledCode: string;
+  if (browserLoader) {
+    const carrier = detectBrowserWasmLoaderCarrier(found.name, found.source);
+    if (!carrier) return { applied: false };
+    entangledCode = entangleWasmBrowserLoaderWithSidecars({
+      loaderSource: found.source,
+      wasmBytes: options.wasmBytes,
+      carrier,
+      softFold: options.softFold === true,
+    }).code;
+  } else {
+    const carrier = detectWasmJsLoaderCarrier(found.name, found.source);
+    if (!carrier) return { applied: false };
+    entangledCode = entangleWasmLoaderWithSidecars({
+      loaderSource: found.source,
+      wasmBytes: options.wasmBytes,
+      carrier,
+      softFold: options.softFold === true,
+    }).code;
+  }
   let destPath = found.absPath;
   const foundDir = dirname(found.absPath);
   if (foundDir !== options.outputDir && options.sourceDir !== options.outputDir) {
@@ -347,17 +446,12 @@ function applySidecarWasmLoaderAutoWire(options: {
       return { applied: false };
     }
   }
-  const entangled = entangleWasmLoaderWithSidecars({
-    loaderSource: found.source,
-    wasmBytes: options.wasmBytes,
-    carrier,
-  });
-  if (entangled.code === found.source && destPath === found.absPath) {
+  if (entangledCode === found.source && destPath === found.absPath) {
     return found.source.includes(WASM_SIDECAR_LOADER_MARKER)
       ? { applied: true, destPath }
       : { applied: false };
   }
-  writeFileAtomicSync(destPath, entangled.code, "utf8");
+  writeFileAtomicSync(destPath, entangledCode, "utf8");
   return { applied: true, destPath };
 }
 
@@ -809,6 +903,11 @@ export function writeFileAtomicSync(
     content.includes("pending-finalize")
   ) {
     content = finalizeSelfSealSelfDigest(content).content;
+    if (typeof content !== "string" || encoding === undefined || encoding === "utf8") {
+      if (content.includes("~browser-seal-")) {
+        content = finalizeBrowserSelfSealDigest(content).content;
+      }
+    }
   }
   writeRawFileAtomicSync(targetPath, content, encoding, writeOptions);
 }
@@ -929,6 +1028,85 @@ function deriveDefaultOutputPath(inputPath: string, inPlace = false): string {
 }
 
 /**
+ * Expand root-relative sibling globs into paths relative to the protected
+ * output's directory (what the shipped self-seal preamble resolves at runtime).
+ */
+export function resolveSelfSealSiblingPathsWithStatus(options: {
+  readonly root: string;
+  readonly globs: readonly string[];
+  readonly targetPath: string;
+  readonly outputPath?: string;
+  readonly inPlace?: boolean;
+}): { readonly paths: string[]; readonly truncated: boolean } {
+  if (options.globs.length === 0) return { paths: [], truncated: false };
+  const absTarget = resolve(options.targetPath);
+  const absOutput = resolveProtectOutputPath(
+    absTarget,
+    options.outputPath,
+    options.inPlace === true,
+  );
+  const base = dirname(absOutput);
+  const expanded = expandSiblingGlobsWithStatus(options.root, options.globs);
+  const paths = expanded.paths
+    .filter((abs) => abs !== absOutput && abs !== absTarget)
+    .map((abs) => relative(base, abs).split(sep).join("/"))
+    .filter((rel) => rel.length > 0 && rel !== ".");
+  return { paths, truncated: expanded.truncated };
+}
+
+/** Backwards-compatible wrapper that drops the truncation status. */
+export function resolveSelfSealSiblingPaths(options: {
+  readonly root: string;
+  readonly globs: readonly string[];
+  readonly targetPath: string;
+  readonly outputPath?: string;
+  readonly inPlace?: boolean;
+}): string[] {
+  return resolveSelfSealSiblingPathsWithStatus(options).paths;
+}
+
+const NATIVE_PACKER_LABELS: Readonly<Record<Exclude<NativePackerSignature, "none">, string>> = {
+  upx: "UPX",
+  vmprotect: "VMProtect",
+  "themida-winlicense": "Themida/WinLicense",
+  enigma: "Enigma Protector",
+  mpress: "MPRESS",
+  "nuitka-onefile": "Nuitka onefile",
+};
+
+const NATIVE_APPEND_HAZARD_SKIPS: Readonly<Record<Exclude<NativeEofAppendHazard, "none">, string>> = {
+  "macho-code-signature":
+    "Mach-O carries LC_CODE_SIGNATURE; binary left byte-exact (decoy sidecar only). Harden before codesign.",
+  "pe-authenticode-signature":
+    "PE carries an Authenticode signature (certificate table); binary left byte-exact (decoy sidecar only). Harden before signing.",
+  "pyinstaller-archive":
+    "PyInstaller onefile archive (MEI cookie) detected; binary left byte-exact (decoy sidecar only). Harden the Python sources before running PyInstaller.",
+  "deno-standalone":
+    "Deno standalone binary (d3n0l4nd trailer) detected; binary left byte-exact (decoy sidecar only). Harden the JS/TS sources before `deno compile`.",
+  "zip-sfx-trailer":
+    "Self-extracting ZIP / EOF-relative archive (EOCD at EOF) detected; binary left byte-exact (decoy sidecar only). Harden the payload before building the archive.",
+};
+
+function describeNativePreservationSkip(
+  packer: NativePackerSignature,
+  appendHazard: NativeEofAppendHazard,
+): string {
+  // A packed image must be unpacked first even if it is also signed, so the
+  // packer reason takes precedence over the signature/EOF-archive reason.
+  if (packer !== "none") {
+    const label = NATIVE_PACKER_LABELS[packer];
+    if (packer === "nuitka-onefile") {
+      return `input appears to be a ${label} binary (appended payload trailer); left byte-exact (decoy sidecar only) — harden the Python sources before building the onefile binary`;
+    }
+    return `input appears pre-packed with ${label}; left byte-exact (decoy sidecar only) — harden the unpacked build output before packing`;
+  }
+  if (appendHazard !== "none") {
+    return NATIVE_APPEND_HAZARD_SKIPS[appendHazard];
+  }
+  return "native binary left byte-exact (decoy sidecar only)";
+}
+
+/**
  * Unified Multi-Format Protection Engine (`bla protect`).
  * Protects JS/TS, Electron `.asar`, HTML Web Bundles, SourceMaps, WebAssembly `.wasm`,
  * Python `.py`/`.pyc`, Native Binaries (ELF/Mach-O/PE), ZIP/APK archives, and directories.
@@ -1021,9 +1199,11 @@ function protectTargetInner(
   let ipcAmbiguitySitesInjected = 0;
   let decoyRoutesInjected = 0;
   let chaffPayloadsEmbedded = 0;
+  let deceptionNodesInjected = 0;
   let honeySourceMapsGenerated = 0;
   let binarySectionsPatched = 0;
   let protectionSkipped: string | undefined;
+  const protectionWarnings: string[] = [];
   let weaveSkipReason: string | undefined;
   let wasmExportsRenamed = 0;
   let wasmExportRenames: { from: string; to: string; kind: string }[] = [];
@@ -1032,10 +1212,34 @@ function protectTargetInner(
   /** Inline `<script>` bodies whose AST shield threw and were shipped unchanged. */
   let inlineScriptsFailed = 0;
   let selfSealApplied = false;
+  let browserSelfSealApplied = false;
+  let browserSelfSealModeUsed: BrowserSelfSealMode | undefined;
+  let browserSelfSealSkippedReason: string | undefined;
+  const noteBrowserSelfSealSkip = (reason: string): void => {
+    if (browserSelfSealApplied) return;
+    browserSelfSealSkippedReason ??= reason;
+  };
   let sidecarEntangleApplied = false;
   const sidecarEntangleSkipped = new Set<string>();
   const noteSidecarSkips = (skipped: readonly string[]): void => {
     for (const p of skipped) sidecarEntangleSkipped.add(p);
+  };
+  /**
+   * Surface bindings the JS renamer deliberately pinned (direct eval,
+   * `with`, scope-model disagreements) through `protectionWarnings`, the
+   * same channel as the browser-binding skip: a report that implies a
+   * full rename while identifiers survive verbatim understates what was
+   * not done. `where` labels the member for multi-script/multi-file runs.
+   */
+  const noteRenameSkips = (
+    skipped: readonly string[] | undefined,
+    where?: string,
+  ): void => {
+    if (skipped === undefined || skipped.length === 0) return;
+    const label = where !== undefined ? ` in ${where}` : "";
+    protectionWarnings.push(
+      `${skipped.length} binding(s)${label} were not renamed and keep their original names (${skipped.slice(0, 8).join(", ")}${skipped.length > 8 ? ", …" : ""}): direct eval, with, or scope pinning can observe them.`,
+    );
   };
   let wasmSidecarLoaderHookApplied = false;
   let pycSidecarLoaderHookApplied = false;
@@ -1097,9 +1301,31 @@ function protectTargetInner(
       }
     }
     const panelSafe = applyPanelDeriveRewrite(raw, seed, intensity, options, absInput);
-    const browserBundle = (options.selfSeal === true || options.sidecarEntangle === true) &&
-      classifyBrowserBundles([{ path: absInput, relativePath: basename(absInput) }], dirname(absInput)).has(absInput);
+    const wantsBrowserSelfSeal = options.browserSelfSeal === true;
+    const browserBundle =
+      options.browserBundleHint ??
+      ((options.selfSeal === true || options.sidecarEntangle === true || wantsBrowserSelfSeal) &&
+        classifyBrowserBundles([{ path: absInput, relativePath: basename(absInput) }], dirname(absInput)).has(absInput));
+    if (browserBundle) {
+      // A Node integrity binding cannot run in a browser page, so dropping it is
+      // correct — but the run must say so. The project-level path already reports
+      // this as `integrityBindingSkipped`; silently succeeding here leaves the
+      // operator believing a requested control shipped.
+      if (options.selfSeal === true) {
+        protectionWarnings.push(
+          "self-seal binding was requested but the artifact is classified as a browser bundle; no Node integrity binding was applied.",
+        );
+      }
+      if (options.sidecarEntangle === true) {
+        protectionWarnings.push(
+          "sidecar-entangle binding was requested but the artifact is classified as a browser bundle; no binding was applied.",
+        );
+      }
+    }
     const selfSealOpt = browserBundle ? undefined : selfSealTransformOption(options, absOutput);
+    const requestedBrowserSealMode: BrowserSelfSealMode =
+      options.browserSelfSealMode ?? DEFAULT_BROWSER_SELF_SEAL_MODE;
+    if (wantsBrowserSelfSeal) browserSelfSealModeUsed = requestedBrowserSealMode;
     // Refine JS carrier against nearest package.json ("type": "module") BEFORE
     // running the AST shield so `.js` files inside ESM packages without static
     // import/export still get ESM `createRequire(import.meta.url)` self-seal
@@ -1114,8 +1340,29 @@ function protectTargetInner(
       filename: basename(absInput),
       ...(preRefinedCarrier === "module" ? { sourceType: "module" } : {}),
       ...(selfSealOpt !== undefined ? { selfSeal: selfSealOpt } : {}),
+      ...(wantsBrowserSelfSeal
+        ? {
+            browserSelfSeal: {
+              mode: requestedBrowserSealMode,
+              isBrowserTarget: browserBundle,
+            },
+          }
+        : {}),
     });
+    noteRenameSkips(transformed.renameSkippedBindings);
     if (transformed.selfSealEnabled) selfSealApplied = true;
+    if (transformed.browserSelfSealEnabled) {
+      browserSelfSealApplied = true;
+      browserSelfSealModeUsed = transformed.browserSelfSealMode ?? requestedBrowserSealMode;
+      browserSelfSealSkippedReason = undefined;
+    } else if (wantsBrowserSelfSeal) {
+      const reason =
+        transformed.browserSelfSealSkipped ?? "browser self-seal could not be installed";
+      noteBrowserSelfSealSkip(reason);
+      protectionWarnings.push(
+        `browserSelfSeal binding was requested but not installed: ${reason}.`,
+      );
+    }
     let finalCode = transformed.code;
 
     if (options.honeySourceMaps !== false) {
@@ -1144,6 +1391,19 @@ function protectTargetInner(
       if (entangled.applied) sidecarEntangleApplied = true;
     }
 
+    if (browserSelfSealApplied && requestedBrowserSealMode === "sync-tostring") {
+      const finalized = finalizeBrowserSelfSealDigest(finalCode);
+      if (!finalized.applied) {
+        browserSelfSealApplied = false;
+        const reason =
+          "sync-tostring digest could not be finalized against the emitted program (placeholder left in soft-skip state)";
+        noteBrowserSelfSealSkip(reason);
+        protectionWarnings.push(
+          `browserSelfSeal binding was requested but not installed: ${reason}.`,
+        );
+      }
+    }
+
     writeProtectedOutput(absOutput, finalCode, "utf8");
     decoyFunctionsInjected = transformed.decoyFunctionsInjected;
     fakeCrossReferencesCreated = transformed.fakeCrossReferencesCreated;
@@ -1152,6 +1412,7 @@ function protectTargetInner(
     ipcAmbiguitySitesInjected = transformed.ipcAmbiguitySitesInjected;
     decoyRoutesInjected = transformed.decoyRoutesInjected;
     chaffPayloadsEmbedded = transformed.chaffPayloadsEmbedded;
+    deceptionNodesInjected = transformed.deceptionNodesInjected;
 
     counteredVectors.add("js-static-semantics");
     counteredVectors.add("electron-ipc-bridge");
@@ -1190,6 +1451,12 @@ function protectTargetInner(
     }
     let inlineScriptsTransformed = 0;
     let scriptIndex = 0;
+    const wantsHtmlBrowserSeal = options.browserSelfSeal === true;
+    const requestedHtmlSealMode: BrowserSelfSealMode =
+      options.browserSelfSealMode ?? DEFAULT_BROWSER_SELF_SEAL_MODE;
+    if (wantsHtmlBrowserSeal) browserSelfSealModeUsed = requestedHtmlSealMode;
+    let htmlBrowserSealApplied = false;
+    let htmlBrowserSealSkipReason: string | undefined;
     let transformedHtml = rawHtml.replace(
       /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
       (fullMatch, attrs: string, scriptBody: string) => {
@@ -1206,11 +1473,45 @@ function protectTargetInner(
             options,
             `${absInput}#script-${currentIndex}`,
           );
-          const res = transformJavaScriptWithBlaShield(panelSafe, {
-            intensity,
-            seed: scriptSeed,
-            sourceType: tagKind.isModule ? "module" : "script",
-          });
+          const runShield = (withBrowserSeal: boolean) =>
+            transformJavaScriptWithBlaShield(panelSafe, {
+              intensity,
+              seed: scriptSeed,
+              sourceType: tagKind.isModule ? "module" : "script",
+              ...(withBrowserSeal
+                ? { browserSelfSeal: { mode: requestedHtmlSealMode, isBrowserTarget: true } }
+                : {}),
+            });
+          let res = runShield(wantsHtmlBrowserSeal);
+          if (wantsHtmlBrowserSeal && res.browserSelfSealEnabled) {
+            if (requestedHtmlSealMode === "sync-tostring") {
+              // `escapeHtmlInlineScriptBody` rewrites `</script` → `<\/script`
+              // after finalization; inside a sealed function that would desync
+              // the `sync-tostring` digest from `Function.prototype.toString`.
+              // Finalize here (per script) because the outer HTML file is not JS.
+              const fin = /<\/script/i.test(res.code)
+                ? null
+                : finalizeBrowserSelfSealDigest(res.code);
+              if (fin === null || !fin.applied) {
+                htmlBrowserSealSkipReason ??=
+                  fin === null
+                    ? `inline <script> #${currentIndex} contains </script, which HTML escaping rewrites after finalization`
+                    : `inline <script> #${currentIndex}: sync-tostring digest could not be finalized`;
+                res = runShield(false);
+              } else {
+                res = { ...res, code: fin.content };
+                htmlBrowserSealApplied = true;
+              }
+            } else {
+              htmlBrowserSealApplied = true;
+            }
+          } else if (wantsHtmlBrowserSeal && res.browserSelfSealSkipped !== undefined) {
+            htmlBrowserSealSkipReason ??= `inline <script> #${currentIndex}: ${res.browserSelfSealSkipped}`;
+          }
+          noteRenameSkips(
+            res.renameSkippedBindings,
+            `${basename(absInput)}#script-${currentIndex}`,
+          );
           inlineScriptsTransformed++;
           decoyFunctionsInjected += res.decoyFunctionsInjected;
           fakeCrossReferencesCreated += res.fakeCrossReferencesCreated;
@@ -1219,6 +1520,7 @@ function protectTargetInner(
           ipcAmbiguitySitesInjected += res.ipcAmbiguitySitesInjected;
           decoyRoutesInjected += res.decoyRoutesInjected;
           chaffPayloadsEmbedded += res.chaffPayloadsEmbedded;
+          deceptionNodesInjected += res.deceptionNodesInjected;
           return `<script${attrs}>\n${escapeHtmlInlineScriptBody(res.code)}\n</script>`;
         } catch {
           // Ship the original script rather than dropping it, but count the
@@ -1230,11 +1532,34 @@ function protectTargetInner(
       },
     );
     if (inlineScriptsTransformed === 0) {
-      const bootstrapRes = transformJavaScriptWithBlaShield("void 0;\n", {
+      let bootstrapRes = transformJavaScriptWithBlaShield("void 0;\n", {
         intensity,
         seed: `${seed}:html-bootstrap`,
         sourceType: "script",
+        ...(wantsHtmlBrowserSeal
+          ? { browserSelfSeal: { mode: requestedHtmlSealMode, isBrowserTarget: true } }
+          : {}),
       });
+      if (wantsHtmlBrowserSeal && bootstrapRes.browserSelfSealEnabled) {
+        if (requestedHtmlSealMode === "sync-tostring") {
+          const fin = finalizeBrowserSelfSealDigest(bootstrapRes.code);
+          if (fin.applied) {
+            bootstrapRes = { ...bootstrapRes, code: fin.content };
+            htmlBrowserSealApplied = true;
+          } else {
+            htmlBrowserSealSkipReason ??= "bootstrap <script>: sync-tostring digest could not be finalized";
+            bootstrapRes = transformJavaScriptWithBlaShield("void 0;\n", {
+              intensity,
+              seed: `${seed}:html-bootstrap`,
+              sourceType: "script",
+            });
+          }
+        } else {
+          htmlBrowserSealApplied = true;
+        }
+      } else if (wantsHtmlBrowserSeal && bootstrapRes.browserSelfSealSkipped !== undefined) {
+        htmlBrowserSealSkipReason ??= `bootstrap <script>: ${bootstrapRes.browserSelfSealSkipped}`;
+      }
       decoyFunctionsInjected += bootstrapRes.decoyFunctionsInjected;
       fakeCrossReferencesCreated += bootstrapRes.fakeCrossReferencesCreated;
       primitiveCandidateBranchesCreated += bootstrapRes.primitiveCandidateBranchesCreated;
@@ -1242,6 +1567,7 @@ function protectTargetInner(
       ipcAmbiguitySitesInjected += bootstrapRes.ipcAmbiguitySitesInjected;
       decoyRoutesInjected += bootstrapRes.decoyRoutesInjected;
       chaffPayloadsEmbedded += bootstrapRes.chaffPayloadsEmbedded;
+      deceptionNodesInjected += bootstrapRes.deceptionNodesInjected;
       const bootstrapTag = `<script>\n${escapeHtmlInlineScriptBody(bootstrapRes.code)}\n</script>`;
       if (/<\/body>/i.test(transformedHtml)) {
         transformedHtml = transformedHtml.replace(/<\/body>/i, `${bootstrapTag}\n</body>`);
@@ -1250,6 +1576,15 @@ function protectTargetInner(
       } else {
         transformedHtml = `${transformedHtml}\n${bootstrapTag}\n`;
       }
+    }
+    if (htmlBrowserSealApplied) {
+      browserSelfSealApplied = true;
+      browserSelfSealSkippedReason = undefined;
+    } else if (wantsHtmlBrowserSeal) {
+      const reason =
+        htmlBrowserSealSkipReason ?? "no executable inline <script> could host the browser self-seal";
+      noteBrowserSelfSealSkip(reason);
+      protectionWarnings.push(`browserSelfSeal binding was requested but not installed: ${reason}.`);
     }
     writeProtectedOutput(absOutput, transformedHtml, "utf8");
     counteredVectors.add("js-static-semantics");
@@ -1284,6 +1619,7 @@ function protectTargetInner(
           seed: `${seed}:${vf.relativePath}`,
           filename: vf.relativePath,
         });
+        noteRenameSkips(res.renameSkippedBindings, vf.relativePath);
         const honey = generateHoneySourceMap(
           basename(vf.relativePath),
           res.code.split("\n").length,
@@ -1303,6 +1639,7 @@ function protectTargetInner(
         ipcAmbiguitySitesInjected += res.ipcAmbiguitySitesInjected;
         decoyRoutesInjected += res.decoyRoutesInjected;
         chaffPayloadsEmbedded += res.chaffPayloadsEmbedded;
+        deceptionNodesInjected += res.deceptionNodesInjected;
         honeySourceMapsGenerated++;
       } else if (ext === ".map") {
         const honey = generateHoneySourceMap(
@@ -1340,7 +1677,13 @@ function protectTargetInner(
           ...(selfSealTransformOption(options, absOutput) !== undefined ? { selfSeal: selfSealTransformOption(options, absOutput)! } : {}),
         },
       );
-      decoyBridgeContent = Buffer.from(decoyBridgeJs.code, "utf8");
+      // Finalize the bridge's self-digest on its own member bytes before any
+      // sidecar binding hashes it. `writeFileAtomicSync` would otherwise
+      // replace the placeholder inside the packed archive after the sidecar
+      // digest was computed, bricking an untouched archive at startup.
+      decoyBridgeContent = finalizeSelfSealSelfDigest(
+        Buffer.from(decoyBridgeJs.code, "utf8"),
+      ).content;
       protectedFiles.push({
         relativePath: ASAR_DECOY_BRIDGE_PATH,
         content: decoyBridgeContent,
@@ -1376,10 +1719,20 @@ function protectTargetInner(
           sidecars.push({ pathLabel: rel, bytes: member });
           continue;
         }
-        const abs = isAbsolute(rel) ? rel : join(dirname(absOutput), rel);
+        const contained = resolveContainedSidecarPath(rel, dirname(absOutput));
+        if (!contained) {
+          sidecarEntangleSkipped.add(rel);
+          continue;
+        }
+        const { label, abs } = contained;
         try {
-          if (!lstatUnlinkedPath(abs)?.isFile()) continue;
-          sidecars.push({ pathLabel: rel, bytes: readFileSync(abs) });
+          const state = lstatUnlinkedPath(abs);
+          if (!state?.isFile()) continue;
+          if (state.size > MAX_SIDECAR_ENTRY_BYTES) {
+            sidecarEntangleSkipped.add(rel);
+            continue;
+          }
+          sidecars.push({ pathLabel: label, bytes: readFileSync(abs) });
         } catch {
           /* skip unreadable */
         }
@@ -1420,7 +1773,22 @@ function protectTargetInner(
     }
 
     const repacked = packAsarBuffer(protectedFiles);
-    writeProtectedOutput(absOutput, repacked);
+    // Repacking changes the ASAR header JSON, so a macOS `.app` bundle whose
+    // `Contents/Info.plist` pins `ElectronAsarIntegrity` now holds a stale
+    // digest: with `EnableEmbeddedAsarIntegrityValidation` on, Electron aborts
+    // at launch. Name the stale hash and the required update + re-sign step.
+    const asarIntegrity = inspectElectronAppAsarIntegrity(absInput, repacked);
+    if (asarIntegrity?.stale === true) {
+      protectionWarnings.push(
+        `${asarIntegrity.infoPlistPath} pins ElectronAsarIntegrity["${asarIntegrity.relativeAsarPath}"].hash = ${asarIntegrity.recordedHash}, which is now stale after repacking (new header SHA-256: ${asarIntegrity.actualHash}). With EnableEmbeddedAsarIntegrityValidation enabled, Electron will terminate at launch until you update that hash in Info.plist and re-sign the bundle (codesign --force --deep --sign <identity> "<App>.app"). BLA left Info.plist untouched.`,
+      );
+    }
+    // ASAR members finalize their own JS self-digests above; never run the JS
+    // placeholder rewriter over the packed archive buffer.
+    writeRawFileAtomicSync(absOutput, repacked, undefined, {
+      allowLinkWriteThrough: options.inPlace === true,
+    });
+    onOutput?.(absOutput);
     binarySectionsPatched = 1 + asarAmplification.files.length;
     counteredVectors.add("electron-ipc-bridge");
     counteredVectors.add("js-static-semantics");
@@ -1471,21 +1839,14 @@ function protectTargetInner(
     {
       const willPlantSection =
         options.sidecarEntangle === true &&
-        (options.sidecarEntanglePaths ?? []).some((rel) => {
-          if (typeof rel !== "string" || rel.length === 0) return false;
-          const abs = isAbsolute(rel) ? rel : join(dirname(absOutput), rel);
-          try {
-            return existsSync(abs);
-          } catch {
-            return false;
-          }
-        });
+        hasBindableSidecarPath(options.sidecarEntanglePaths, dirname(absOutput));
       if (willPlantSection) {
         const hook = applySidecarWasmLoaderAutoWire({
           wasmBytes: finalWasm,
           wasmBasenames: [basename(absInput), basename(absOutput)],
           outputDir: dirname(absOutput),
           sourceDir: dirname(absInput),
+          softFold: options.sidecarEntangleSoftFold === true,
         });
         if (hook.applied) wasmSidecarLoaderHookApplied = true;
       }
@@ -1494,8 +1855,8 @@ function protectTargetInner(
       finalWasm = entangled.buffer;
       if (entangled.applied) sidecarEntangleApplied = true;
       // Only record the load-time vector when the section was planted AND
-      // a Node CJS/ESM loader was actually auto-wired (honesty: do not claim
-      // strip⇒fail if the hook never shipped).
+      // a same-directory Node or browser loader was actually auto-wired
+      // (honesty: do not claim strip⇒fail if the hook never shipped).
       if (entangled.applied && wasmSidecarLoaderHookApplied) {
         counteredVectors.add("wasm-sidecar-entangle");
       } else {
@@ -1503,8 +1864,13 @@ function protectTargetInner(
       }
     }
     writeProtectedOutput(absOutput, finalWasm);
-    decoyFunctionsInjected = 16;
-    fakeCrossReferencesCreated = 24;
+    // Report what the shield actually emitted. A fixed 16/24 claimed the same
+    // decoy tarpits and cross-references for every wasm module, including one
+    // with no injectable exports (SECURITY.md: reports must not claim work the
+    // tool did not do).
+    decoyFunctionsInjected = res.exportDecoysInjected;
+    fakeCrossReferencesCreated =
+      res.exportDecoysInjected + res.codeFunctionsHardened + res.bytecodeFlowerBlocksInjected;
     chaffPayloadsEmbedded = res.chaffPayloadsEmbedded;
     binarySectionsPatched = res.customSectionsAdded;
     wasmExportsRenamed = res.exportsRenamed.length;
@@ -1552,15 +1918,7 @@ function protectTargetInner(
     {
       const willPlantNote =
         options.sidecarEntangle === true &&
-        (options.sidecarEntanglePaths ?? []).some((rel) => {
-          if (typeof rel !== "string" || rel.length === 0) return false;
-          const abs = isAbsolute(rel) ? rel : join(dirname(absOutput), rel);
-          try {
-            return existsSync(abs);
-          } catch {
-            return false;
-          }
-        });
+        hasBindableSidecarPath(options.sidecarEntanglePaths, dirname(absOutput));
       if (willPlantNote) {
         const hook = applySidecarPycLoaderAutoWire({
           pycBytes: finalPyc,
@@ -1589,8 +1947,7 @@ function protectTargetInner(
       }
     }
     writeProtectedOutput(absOutput, finalPyc);
-    decoyFunctionsInjected =
-      res.decoyCodeObjectsInjected > 0 ? res.decoyCodeObjectsInjected : 14;
+    decoyFunctionsInjected = res.decoyCodeObjectsInjected;
     weaveSkipReason = res.weaveSkipReason;
     chaffPayloadsEmbedded = res.chaffPayloadsEmbedded;
     binarySectionsPatched = 1;
@@ -1623,19 +1980,34 @@ function protectTargetInner(
       counteredVectors.add("electron-fuses-inspection");
       counteredVectors.add("flutter-dart-aot-snapshot");
     }
-    if (res.bunStandaloneCarrier !== "none" || res.nativeBinaryPreserved) {
-      // REA #6998 & EOF-sensitive/code-signed native carriers: leave the real
-      // binary byte-exact so OS code signatures (`codesign --strict` /
-      // Authenticode) and EOF-relative runtime archives (Bun, Deno, PyInstaller,
-      // ZIP-SFX) remain intact; plant a sidecar decoy graph full of honeypots.
+    const isBunCarrier = res.bunStandaloneCarrier !== "none";
+    const isPreservedNonBun =
+      !isBunCarrier && (res.nativeAppendHazard !== "none" || res.nativePacker !== "none");
+    if (isBunCarrier || isPreservedNonBun) {
+      // REA #6998 & EOF-sensitive/code-signed/pre-packed native carriers: leave
+      // the real binary byte-exact so OS code signatures (`codesign --strict` /
+      // Authenticode), EOF-relative runtime archives (Bun, Deno, PyInstaller,
+      // ZIP-SFX, Nuitka onefile) and packed images remain intact; plant a
+      // sidecar decoy graph full of honeypots.
       const decoy = generateBunStandaloneDecoyGraph(
         new SeededPrng(`${seed}:bun-standalone`),
         intensity,
       );
       writeProtectedOutput(`${absOutput}.bunfs-snapshot`, decoy.buffer);
-      decoyFunctionsInjected += decoy.moduleCount;
-      chaffPayloadsEmbedded += decoy.chaffPayloadsEmbedded;
-      counteredVectors.add("bun-standalone-module-graph");
+      if (isBunCarrier) {
+        decoyFunctionsInjected += decoy.moduleCount;
+        chaffPayloadsEmbedded += decoy.chaffPayloadsEmbedded;
+        counteredVectors.add("bun-standalone-module-graph");
+      } else {
+        // Honesty (AGENTS.md "Reports say what was not done"): a sibling decoy
+        // file does not protect an untouched binary. Report the skip with an
+        // actionable reason, keep decoy/chaff counters at zero, and do not
+        // claim `bun-standalone-module-graph` (that vector belongs to Bun).
+        protectionSkipped = describeNativePreservationSkip(
+          res.nativePacker,
+          res.nativeAppendHazard,
+        );
+      }
       // Opt-in sidecarEntangle: bind the byte-exact binary to its
       // `.bunfs-snapshot` (and any explicit sidecarEntanglePaths) via a sibling
       // `.bla-sidecar.v1.json` companion note — never rewrite the binary.
@@ -1788,9 +2160,11 @@ function protectTargetInner(
     const rawMeta = readFileSync(absInput);
     const res = protectIl2cppMetadataBuffer(rawMeta, { intensity, seed });
     writeProtectedOutput(absOutput, res.buffer);
-    decoyFunctionsInjected = 28;
+    // Trailer-only shield: the note is appended after the metadata image, so
+    // no section is patched and the count is what the shield actually emitted.
+    decoyFunctionsInjected = res.decoyEntriesEmitted;
     chaffPayloadsEmbedded = res.chaffPayloadsEmbedded;
-    binarySectionsPatched = 1;
+    binarySectionsPatched = 0;
     counteredVectors.add("android-dex-il2cpp-inspection");
   } else if (format === "archive-zip" || format === "android-apk") {
     const rawZip = readFileSync(absInput);
@@ -1809,30 +2183,49 @@ function protectTargetInner(
     }
   } else if (format === "apple-plist") {
     const rawPlist = readFileSync(absInput);
-    const res = protectApplePlistBuffer(rawPlist, { intensity, seed });
-    writeProtectedOutput(absOutput, res.buffer);
-    const plistChanged = !res.buffer.equals(rawPlist);
-    decoyFunctionsInjected = res.decoyEnclaveEntitlementsAdded;
-    chaffPayloadsEmbedded = res.decoyEnclaveEntitlementsAdded;
-    binarySectionsPatched = plistChanged ? (res.triggersBudgetAbort ? 2 : 1) : 0;
-    if (res.protectionSkipped) {
-      protectionSkipped = res.protectionSkipped;
+    if (electronAppInfoPlistCarriesAsarIntegrity(absInput)) {
+      // A macOS `.app` bundle `Info.plist` that pins `ElectronAsarIntegrity`
+      // is part of the bundle's ASAR-integrity contract and its code-signature
+      // seal: injecting decoy keys would disturb that structure and break
+      // `_CodeSignature`. Leave it byte-exact and say so.
+      writeProtectedOutput(absOutput, rawPlist);
+      protectionSkipped =
+        "Electron .app bundle Info.plist carries ElectronAsarIntegrity; left byte-exact so the ASAR-integrity table and bundle code signature stay intact";
     } else {
-      counteredVectors.add("apple-plist-budget");
+      const res = protectApplePlistBuffer(rawPlist, { intensity, seed });
+      writeProtectedOutput(absOutput, res.buffer);
+      const plistChanged = !res.buffer.equals(rawPlist);
+      decoyFunctionsInjected = res.decoyEnclaveEntitlementsAdded;
+      chaffPayloadsEmbedded = res.decoyEnclaveEntitlementsAdded;
+      binarySectionsPatched = plistChanged ? (res.triggersBudgetAbort ? 2 : 1) : 0;
+      if (res.protectionSkipped) {
+        protectionSkipped = res.protectionSkipped;
+      } else {
+        counteredVectors.add("apple-plist-budget");
+      }
     }
   } else if (format === "dotnet-managed") {
     const rawDll = readFileSync(absInput);
     const res = protectDotnetManagedBuffer(rawDll, { intensity, seed });
     writeProtectedOutput(absOutput, res.buffer);
-    decoyFunctionsInjected = 20;
-    chaffPayloadsEmbedded = res.plan.decoyPInvokeImports.length;
-    binarySectionsPatched = 1;
-    counteredVectors.add("dotnet-managed-budget");
+    // Trailer-only shield: `.NET` decoys are appended after the PE image, so no
+    // section is patched and the count comes from the shield, not a literal.
+    decoyFunctionsInjected = res.decoyMembersEmitted;
+    chaffPayloadsEmbedded = res.skipReason !== undefined ? 0 : res.plan.decoyPInvokeImports.length;
+    binarySectionsPatched = 0;
+    if (res.skipReason !== undefined) {
+      // Authenticode-signed assembly: the append would invalidate the signature,
+      // so the file was left byte-exact. Reporting a countered vector here would
+      // claim protection the output does not have.
+      protectionSkipped = res.skipReason;
+    } else {
+      counteredVectors.add("dotnet-managed-budget");
+    }
   } else if (format === "jvm-class") {
     const rawClass = readFileSync(absInput);
     const res = protectJvmClassBuffer(rawClass, { intensity, seed });
     writeProtectedOutput(absOutput, res.buffer);
-    decoyFunctionsInjected = 18;
+    decoyFunctionsInjected = res.decoyCount;
     chaffPayloadsEmbedded = res.chaffPayloadsEmbedded;
     binarySectionsPatched = res.customAttributesAdded;
     counteredVectors.add("jvm-bytecode-decompilation");
@@ -1852,14 +2245,29 @@ function protectTargetInner(
     chaffPayloadsEmbedded = res.diagnosticsEmbedded;
     binarySectionsPatched = 1;
     counteredVectors.add("evm-bytecode-inspection");
+    if (res.exceedsEip170Limit) {
+      // Padded past the deployment ceiling: the artifact is hardened, but a chain
+      // that enforces EIP-170 will reject it. Say so instead of leaving the
+      // caller to discover it at deploy time.
+      protectionWarnings.push(
+        `Emitted EVM runtime is ${res.buffer.length} bytes, past the 24576-byte EIP-170 code-size limit, so a chain that enforces the cap will reject it; harden at a lower intensity to keep it deployable`,
+      );
+    }
   } else if (format === "pcap-capture") {
     const rawPcap = readFileSync(absInput);
     const res = protectPcapCaptureBuffer(rawPcap, { intensity, seed });
     writeProtectedOutput(absOutput, res.buffer);
-    decoyFunctionsInjected = res.packetsInjected;
+    decoyFunctionsInjected = res.applied ? res.packetsInjected : 0;
     chaffPayloadsEmbedded = res.canaryTokensEmbedded;
-    binarySectionsPatched = 1;
-    counteredVectors.add("pcap-capture-inspection");
+    // A passed-through capture is not a patched section and not a countered
+    // vector: the shield keeps the file byte-exact when the link type is not
+    // Ethernet (or the snaplen is 0), so the report says so instead.
+    binarySectionsPatched = res.applied ? 1 : 0;
+    if (res.applied) {
+      counteredVectors.add("pcap-capture-inspection");
+    } else {
+      protectionSkipped = res.skipReason ?? "capture left byte-exact";
+    }
   } else if (format === "gpu-ptx") {
     const rawPtx = readFileSync(absInput, "utf8");
     const res = protectGpuPtxText(rawPtx, { intensity, seed });
@@ -1929,6 +2337,17 @@ function protectTargetInner(
           binarySectionsPatched += subRes.metrics.binarySectionsPatched;
           if (subRes.selfSeal === true) selfSealApplied = true;
           if (subRes.sidecarEntangle === true) sidecarEntangleApplied = true;
+          if (subRes.browserSelfSealEnabled === true) {
+            browserSelfSealApplied = true;
+            browserSelfSealModeUsed = subRes.browserSelfSealMode ?? browserSelfSealModeUsed;
+            browserSelfSealSkippedReason = undefined;
+          } else if (subRes.browserSelfSealSkipped !== undefined) {
+            const reason = `${entry.name}: ${subRes.browserSelfSealSkipped}`;
+            noteBrowserSelfSealSkip(reason);
+            protectionWarnings.push(
+              `browserSelfSeal binding was requested but not installed: ${reason}.`,
+            );
+          }
           for (const vector of subRes.counteredReaVectors) counteredVectors.add(vector);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
@@ -1947,6 +2366,20 @@ function protectTargetInner(
       }
       throw error;
     }
+  }
+
+  if (
+    options.browserSelfSeal === true &&
+    !browserSelfSealApplied &&
+    browserSelfSealSkippedReason === undefined &&
+    format !== "javascript" &&
+    format !== "typescript" &&
+    format !== "html-bundle" &&
+    format !== "directory"
+  ) {
+    const reason = `browserSelfSeal applies only to browser JavaScript / HTML bundles (target format: ${format})`;
+    noteBrowserSelfSealSkip(reason);
+    protectionWarnings.push(`browserSelfSeal binding was requested but not installed: ${reason}.`);
   }
 
   if (format !== "directory" && absOutput !== absInput) {
@@ -1974,6 +2407,7 @@ function protectTargetInner(
     ipcAmbiguitySitesInjected,
     decoyRoutesInjected,
     chaffPayloadsEmbedded,
+    ...(deceptionNodesInjected > 0 ? { deceptionNodesInjected } : {}),
     honeySourceMapsGenerated,
     inlineScriptsFailed,
     binarySectionsPatched,
@@ -1987,6 +2421,14 @@ function protectTargetInner(
     ...(options.weaveDecoys === true ? { weaveDecoys: true as const } : {}),
     ...(weaveSkipReason ? { weaveSkipReason } : {}),
     ...(selfSealApplied ? { selfSeal: true as const } : {}),
+    ...(browserSelfSealApplied ? { browserSelfSealEnabled: true as const } : {}),
+    ...(browserSelfSealModeUsed !== undefined &&
+    (browserSelfSealApplied || options.browserSelfSeal === true)
+      ? { browserSelfSealMode: browserSelfSealModeUsed }
+      : {}),
+    ...(!browserSelfSealApplied && browserSelfSealSkippedReason !== undefined
+      ? { browserSelfSealSkipped: browserSelfSealSkippedReason }
+      : {}),
     ...(sidecarEntangleApplied ? { sidecarEntangle: true as const } : {}),
     ...(sidecarEntangleSkipped.size > 0
       ? { sidecarEntangleSkipped: [...sidecarEntangleSkipped].sort() }
@@ -2006,6 +2448,7 @@ function protectTargetInner(
     originalSha256: beforeAudit.sha256,
     protectedSha256: afterAudit.sha256,
     ...(protectionSkipped ? { protectionSkipped } : {}),
+    ...(protectionWarnings.length > 0 ? { protectionWarnings } : {}),
     metrics,
     counteredReaVectors: [...counteredVectors],
     beforeAudit,

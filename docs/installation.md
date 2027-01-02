@@ -83,7 +83,7 @@ bla-agents doctor
 
 Just like `npx reverse-engineer-anything setup`, `npx bla-agents setup` auto-discovers installed AI coding agents on your machine and registers:
 
-1. **The `bla` MCP stdio server** — 31 tools; `bla_harden` is the default verb, and the full
+1. **The `bla` MCP stdio server** — 32 tools; `bla_harden` is the default verb, and the full
    catalogue is in [`cli-and-mcp.md`](./cli-and-mcp.md). The server also sends a short playbook
    in its `initialize` response (`instructions`), so an agent that never loads the skill still
    knows the sequence: build → `bla_harden` → follow `nextSteps` → `apply` → run the tests.
@@ -149,7 +149,10 @@ npx bla-agents uninstall
 If you are shipping a native binary compiled with `clang`, `gcc`, `rustc`, or `go build`, you can embed BLA's compile-time counters directly into `.rodata` before linking:
 
 ```bash
-npx bla-agents emit-headers ./include/shield --seed my-release-v1
+# -o/--output is required to write a file; without it the header is printed to stdout.
+npx bla-agents emit-headers --lang c -o ./include/shield/bla_shield.h --seed my-release-v1
+npx bla-agents emit-headers --lang rust -o ./include/shield/bla_shield.rs --seed my-release-v1
+npx bla-agents emit-headers --lang go -o ./include/shield/bla_shield.go --seed my-release-v1
 ```
 
 - **C / C++**: `#include "bla_shield.h"` and call `BLA_ANCHOR_SHIELD();` inside `main()`.

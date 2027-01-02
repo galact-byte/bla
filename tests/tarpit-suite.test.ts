@@ -67,6 +67,20 @@ describe("tarpit generator suite (JS)", () => {
     ]);
   });
 
+  it("gives the JS opaque state at least 28 bits of seed entropy", () => {
+    const result = generateJsTarpitAndBudgetBreaker(
+      new SeededPrng("js-seed-width"),
+      "balanced",
+      chaff,
+    );
+    const state = /const\s+[A-Za-z_$][\w$]*\s*=\s*0x([0-9a-fA-F]+)\s*\|\s*1;/.exec(result.code);
+    expect(state, "expected the tarpit state declaration").not.toBeNull();
+    // Matches recommendOpaqueSeedBinding().minEntropyBits (28).
+    expect(state![1]!.length).toBeGreaterThanOrEqual(7);
+    // The widened constant still runs as a valid script.
+    expect(() => new Script(result.code)).not.toThrow();
+  });
+
   it("embeds chaff raw texts and stays deterministic per seed", () => {
     const a = generateJsTarpitAndBudgetBreaker(new SeededPrng("js-det"), "balanced", chaff);
     const b = generateJsTarpitAndBudgetBreaker(new SeededPrng("js-det"), "balanced", chaff);
@@ -114,6 +128,20 @@ describe("tarpit generator suite (Python)", () => {
         "python-marshal-code-graph-tarpit",
       ]);
     }
+  });
+
+  it("gives the Python opaque state at least 28 bits of seed entropy", () => {
+    const result = generatePythonTarpit(
+      new SeededPrng("py-seed-width"),
+      "balanced",
+      chaff,
+    );
+    const state = new RegExp(`^${result.stateVarName} = 0x([0-9a-fA-F]+) \\| 1$`, "m").exec(
+      result.code,
+    );
+    expect(state, "expected the Python tarpit state declaration").not.toBeNull();
+    // Matches recommendOpaqueSeedBinding().minEntropyBits (28).
+    expect(state![1]!.length).toBeGreaterThanOrEqual(7);
   });
 
   it("emits syntactically valid Python when an interpreter is available", () => {

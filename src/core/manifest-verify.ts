@@ -1,21 +1,20 @@
-import { createHash, createPublicKey } from "node:crypto";
+import { createHash, createPublicKey, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
   readSync,
-  statSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import { verifyManifestSignature } from "./manifest-signing.js";
 
 /**
  * A signed manifest is a few kilobytes. Anything past this is not a manifest we
- * can afford to parse on someone else's say-so (`statSync` guarantees it before
- * the read, so a multi-gigabyte file is never loaded).
+ * can afford to parse on someone else's say-so, so the read goes through one
+ * guarded descriptor that refuses a symlink, caps the size, and re-checks the
+ * file after the read.
  */
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 
@@ -134,9 +133,22 @@ export interface ManifestVerifyResult {
   readonly signed: boolean;
   /** The caller supplied a trusted public key that matched the embedded key. */
   readonly pinned: boolean;
+  /**
+   * Machine-readable authentication verdict for release gates: true only
+   * when a caller-pinned trusted key matched **and** the signature
+   * verified. `ok: true` with `authenticated: false` means "signed by the
+   * embedded key only" — anyone can re-sign their own edits with a fresh
+   * keypair, so gates must key on this field, not on `ok` or the reason.
+   */
+  readonly authenticated: boolean;
   /** True when the protected artifact file's SHA-256 was checked and matched `protectedSha256`. */
   readonly artifactVerified: boolean;
   readonly reason: string;
+  /**
+   * The manifest's own stage-4 verdict. `undefined` when the manifest predates
+   * the field: the run recorded no verdict, which is not a pass.
+   */
+  readonly verificationPassed?: boolean;
 }
 
 function normalizePublicKeyPem(pem: string): string {
@@ -156,6 +168,61 @@ function normalizePublicKeyPem(pem: string): string {
  * adjacent to a regular file `<artifact>` — `protectedSha256` in the manifest is
  * also checked against the on-disk artifact bytes.
  */
+/**
+ * Read the attestation manifest through one guarded descriptor, the same way
+ * the pinned key and the artifact hash are read. A final-component symlink is
+ * refused, the read is capped at `MAX_MANIFEST_BYTES`, and the descriptor is
+ * re-checked against the pre-open `lstat` so a path swapped between the two
+ * calls cannot substitute another file. The earlier `statSync` plus
+ * `readFileSync` shape promised a size guarantee it could not keep.
+ */
+function readManifestSourceOrThrow(absManifest: string): string {
+  const linkStats = lstatSync(absManifest, { throwIfNoEntry: false });
+  if (linkStats === undefined || linkStats.isSymbolicLink() || !linkStats.isFile()) {
+    throw new Error(`${absManifest} is not a regular file (symlinks are not followed)`);
+  }
+  if (linkStats.size > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      `manifest is ${linkStats.size} bytes (limit ${MAX_MANIFEST_BYTES}); refusing to parse it`,
+    );
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      absManifest,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    const stat = fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.dev !== linkStats.dev ||
+      stat.ino !== linkStats.ino ||
+      stat.size > MAX_MANIFEST_BYTES
+    ) {
+      throw new Error("manifest changed before opening");
+    }
+    const buffer = Buffer.alloc(stat.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = readSync(fd, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    const after = fstatSync(fd);
+    if (
+      length !== stat.size ||
+      after.size !== stat.size ||
+      after.mtimeMs !== stat.mtimeMs ||
+      after.ctimeMs !== stat.ctimeMs
+    ) {
+      throw new Error("manifest changed while it was being read");
+    }
+    return buffer.subarray(0, length).toString("utf8");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 export function verifyManifestFile(
   manifestPath: string,
   publicKeyPath?: string,
@@ -165,22 +232,13 @@ export function verifyManifestFile(
   const absManifest = resolve(manifestPath);
   let manifest: Record<string, unknown>;
   try {
-    const manifestStats = statSync(absManifest, { throwIfNoEntry: false });
-    if (manifestStats !== undefined && manifestStats.size > MAX_MANIFEST_BYTES) {
-      return {
-        ok: false,
-        signed: false,
-        pinned: false,
-        artifactVerified: false,
-        reason: `manifest is ${manifestStats.size} bytes (limit ${MAX_MANIFEST_BYTES}); refusing to parse it`,
-      };
-    }
-    const parsed: unknown = JSON.parse(readFileSync(absManifest, "utf8"));
+    const parsed: unknown = JSON.parse(readManifestSourceOrThrow(absManifest));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {
         ok: false,
         signed: false,
         pinned: false,
+        authenticated: false,
         artifactVerified: false,
         reason: "manifest must be a JSON object",
       };
@@ -192,10 +250,13 @@ export function verifyManifestFile(
       ok: false,
       signed: false,
       pinned: false,
+      authenticated: false,
       artifactVerified: false,
       reason: `cannot read manifest: ${message}`,
     };
   }
+  const verificationPassed =
+    typeof manifest.verificationPassed === "boolean" ? manifest.verificationPassed : undefined;
 
   const rawSignature = manifest.signature;
   const signed =
@@ -208,6 +269,7 @@ export function verifyManifestFile(
       ok: false,
       signed: false,
       pinned: false,
+      authenticated: false,
       artifactVerified: false,
       reason: "manifest is unsigned",
     };
@@ -221,18 +283,26 @@ export function verifyManifestFile(
         ok: false,
         signed: true,
         pinned: false,
+        authenticated: false,
         artifactVerified: false,
         reason: "manifest signature has no public key",
       };
     }
     try {
-      const expected = normalizePublicKeyPem(readPinnedPublicKeyOrThrow(publicKeyPath));
-      const actual = normalizePublicKeyPem(embedded);
-      if (expected !== actual) {
+      // Byte compare, constant time, matching the DER comparison the
+      // signature-level verifier already performs (manifest-signature-
+      // verification.ts). The key is public, so this is defence in depth.
+      const expected = Buffer.from(
+        normalizePublicKeyPem(readPinnedPublicKeyOrThrow(publicKeyPath)),
+        "utf8",
+      );
+      const actual = Buffer.from(normalizePublicKeyPem(embedded), "utf8");
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
         return {
           ok: false,
           signed: true,
           pinned: false,
+          authenticated: false,
           artifactVerified: false,
           reason: "manifest public key does not match the pinned --public-key",
         };
@@ -244,6 +314,7 @@ export function verifyManifestFile(
         ok: false,
         signed: true,
         pinned: false,
+        authenticated: false,
         artifactVerified: false,
         reason: `cannot read pinned public key: ${message}`,
       };
@@ -252,12 +323,21 @@ export function verifyManifestFile(
 
   const sigOk = verifyManifestSignature(manifest);
   if (!sigOk) {
+    // A manifest signed before `sorted-keys-v1` verifies over its original key
+    // order, so a formatter or a JSON round-trip through a differently ordered
+    // writer invalidates it. Say that, instead of a bare "signature invalid"
+    // that reads like tampering.
+    const legacySignature =
+      (rawSignature as { canonicalization?: unknown }).canonicalization === undefined;
     return {
       ok: false,
       signed: true,
       pinned,
+      authenticated: false,
       artifactVerified: false,
-      reason: "signature invalid",
+      reason: legacySignature
+        ? "signature invalid (legacy pre-sorted-keys-v1 signature: it covers the original key order, so re-serialising or reordering the manifest invalidates it)"
+        : "signature invalid",
     };
   }
 
@@ -266,6 +346,7 @@ export function verifyManifestFile(
       ok: false,
       signed: true,
       pinned: false,
+      authenticated: false,
       artifactVerified: false,
       reason:
         "manifest signature is not authenticated: a pinned public key is required (pass --public-key <pem>)",
@@ -298,6 +379,7 @@ export function verifyManifestFile(
       ok: false,
       signed: true,
       pinned,
+      authenticated: false,
       artifactVerified: false,
       reason:
         "artifact verification required but no protected artifact was found; pass --artifact <path> or place the artifact next to the manifest",
@@ -310,17 +392,26 @@ export function verifyManifestFile(
         ok: false,
         signed: true,
         pinned,
+        authenticated: false,
         artifactVerified: false,
         reason: "manifest is missing a valid 64-hex protectedSha256 field for artifact verification",
       };
     }
     try {
       const actualSha = hashArtifactBytesSync(resolvedArtifactPath);
-      if (actualSha !== expectedSha.toLowerCase()) {
+      const expectedHex = expectedSha.toLowerCase();
+      // Compare the digests as bytes, constant time, the way the pinned-key check
+      // does. The digest is public (it is carried inside the signed manifest), so
+      // this is defence in depth rather than a reachable timing oracle.
+      const digestMismatch =
+        actualSha.length !== expectedHex.length ||
+        !timingSafeEqual(Buffer.from(actualSha, "hex"), Buffer.from(expectedHex, "hex"));
+      if (digestMismatch) {
         return {
           ok: false,
           signed: true,
           pinned,
+          authenticated: false,
           artifactVerified: false,
           reason: `artifact SHA-256 mismatch (expected ${expectedSha.toLowerCase()}, got ${actualSha})`,
         };
@@ -332,6 +423,7 @@ export function verifyManifestFile(
         ok: false,
         signed: true,
         pinned,
+        authenticated: false,
         artifactVerified: false,
         reason: `cannot read artifact: ${message}`,
       };
@@ -350,7 +442,9 @@ export function verifyManifestFile(
     ok: true,
     signed: true,
     pinned,
+    authenticated: pinned,
     artifactVerified,
     reason: `signature valid (${keyNote}${artifactNote})`,
+    ...(verificationPassed !== undefined ? { verificationPassed } : {}),
   };
 }

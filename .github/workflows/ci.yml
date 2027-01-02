@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -46,13 +48,32 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        # --ignore-scripts: this workflow runs on pull_request events, so a
+        # PR-added dependency must not get lifecycle-script execution in CI
+        # before any test runs. The root deps are pure-JS or optional-binary
+        # packages with no install-script requirement (readonly-package.yml
+        # already installs scriptless).
+        run: npm ci --ignore-scripts
 
       - name: TypeScript typecheck
         run: npm run typecheck
 
       - name: Build dist & CLI
         run: npm run build
+
+      # `npm run build` starts with `sync-version`, which rewrites the tracked
+      # version surfaces in the runner's tree. The drift test below then reads
+      # the repaired tree, so a commit that bumped package.json without
+      # regenerating them could never fail. Compare with HEAD to make that visible.
+      - name: Assert the build left the tree unchanged
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        shell: bash
+        run: |
+          if ! git diff --exit-code --stat; then
+            echo "::error::npm run build rewrote tracked files; commit the regenerated surfaces"
+            git diff --name-only
+            exit 1
+          fi
 
       # `files` is an allowlist, so a root `.npmignore` cannot filter inside an
       # included directory — the negation in `package.json` is the only thing
@@ -86,8 +107,10 @@ jobs:
         if: github.event_name == 'pull_request'
         run: npm run crackme:seal
 
-      - name: CrackMe release reproduction (secrets; never on a pull request)
-        if: github.event_name != 'pull_request'
+      - name: CrackMe release reproduction (secrets; main pushes only)
+        # workflow_dispatch can select any branch, and this step runs
+        # branch-controlled scripts. Only a push to main may see the secrets.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           CRACKME_V6_KEY: ${{ secrets.CRACKME_V6_KEY }}
           CRACKME_V6_FLAG: ${{ secrets.CRACKME_V6_FLAG }}
@@ -95,6 +118,12 @@ jobs:
           CRACKME_V7_CERT: ${{ secrets.CRACKME_V7_CERT }}
           CRACKME_V8_KEY: ${{ secrets.CRACKME_V8_KEY }}
           CRACKME_V8_FLAG: ${{ secrets.CRACKME_V8_FLAG }}
+          # v9 is the current challenge (`challenge/README.md`). `npm run
+          # crackme:seal` chains `v9-seal.mjs`, which silently prints a NOTE and
+          # exits 0 when these are unset — so binding them is what makes the live
+          # challenge's rebuild actually reproduce instead of skipping.
+          CRACKME_V9_KEY: ${{ secrets.CRACKME_V9_KEY }}
+          CRACKME_V9_FLAG: ${{ secrets.CRACKME_V9_FLAG }}
         run: npm run crackme:seal
 
       - name: Run Counter-REA showcase benchmark
@@ -144,6 +173,9 @@ jobs:
           fi
           if [ ! -f "${REA_ROOT}/dist/go/GoBinaryImage.js" ]; then
             echo "Building REA dist for red-team…"
-            (cd "$REA_ROOT" && npm install --ignore-scripts && npx tsc -p tsconfig.build.json)
+            # Build with the compiler that checkout's own install produced: a
+            # registry-resolved compiler can come from a third-party tree inside a
+            # job that carries a token. Fail loudly if typescript is not there.
+            (cd "$REA_ROOT" && npm install --ignore-scripts && ./node_modules/.bin/tsc -p tsconfig.build.json)
           fi
           npm run redteam:rea

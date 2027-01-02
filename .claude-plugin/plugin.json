@@ -1,7 +1,7 @@
 {
   "name": "bla",
-  "version": "3.8.0",
-  "description": "Counter-REA Blue Defense plugin: teaches coding agents the BLA Agent-Driven Hardening playbook and registers the 31-tool BLA MCP server.",
+  "version": "3.17.0",
+  "description": "Counter-REA Blue Defense plugin: teaches coding agents the BLA Agent-Driven Hardening playbook and registers the 32-tool BLA MCP server.",
   "author": {
     "name": "BLA Contributors",
     "url": "https://bla.tools"
@@ -10,14 +10,14 @@
   "repository": "https://github.com/qybaihe/bla",
   "license": "MIT",
   "skills": [
-    "../.agents/skills/blind-llm-agents"
+    "./.agents/skills/blind-llm-agents"
   ],
   "mcpServers": {
     "bla": {
       "command": "npx",
       "args": [
         "-y",
-        "bla-agents@3.8.0",
+        "bla-agents@3.17.0",
         "mcp"
       ]
     }

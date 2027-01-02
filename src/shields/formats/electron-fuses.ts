@@ -49,6 +49,8 @@ export type ElectronFuseStatus =
 export interface ElectronFuseInspectionResult {
   readonly status: ElectronFuseStatus;
   readonly sentinelCount: number;
+  /** True when the sentinel scan stopped at its cap, so `sentinelCount` is a lower bound. */
+  readonly sentinelCountTruncated?: boolean;
   readonly sentinelOffsets: readonly number[];
   readonly realFuseOffset: number;
   readonly fuseVersion: number;
@@ -152,13 +154,19 @@ export function inspectElectronFusesBuffer(
   bytes: Buffer,
 ): ElectronFuseInspectionResult {
   const offsets: number[] = [];
+  let sentinelScanTruncated = false;
   let from = 0;
   while (from <= bytes.length - ELECTRON_FUSE_SENTINEL_BYTES.length) {
     const found = bytes.indexOf(ELECTRON_FUSE_SENTINEL_BYTES, from);
     if (found < 0) break;
     offsets.push(found);
     from = found + 1;
-    if (offsets.length >= 128) break;
+    if (offsets.length >= 128) {
+      // A buffer holding exactly 128 sentinels is complete; only a scan that
+      // stopped with more sentinels remaining makes the count a lower bound.
+      sentinelScanTruncated = bytes.indexOf(ELECTRON_FUSE_SENTINEL_BYTES, from) >= 0;
+      break;
+    }
   }
 
   const exceedsReaSentinelLimit =
@@ -170,6 +178,7 @@ export function inspectElectronFusesBuffer(
   ): ElectronFuseInspectionResult => ({
     status,
     sentinelCount: offsets.length,
+    sentinelCountTruncated: sentinelScanTruncated,
     sentinelOffsets: offsets,
     realFuseOffset: -1,
     fuseVersion: 0,
@@ -202,14 +211,16 @@ export function inspectElectronFusesBuffer(
   for (const off of offsets) {
     const wireStart = off + ELECTRON_FUSE_SENTINEL_BYTES.length;
     if (wireStart + 2 > bytes.length) {
-      return makeEmptyResult("unsupported", "truncated fuse header");
+      unsupportedReason = "truncated fuse header";
+      continue;
     }
 
     const version = bytes[wireStart]!;
     const len = bytes[wireStart + 1]!;
 
     if (wireStart + 2 + len > bytes.length) {
-      return makeEmptyResult("unsupported", "truncated fuse wire");
+      unsupportedReason = "truncated fuse wire";
+      continue;
     }
 
     if (version !== 1) {
@@ -223,11 +234,15 @@ export function inspectElectronFusesBuffer(
     }
 
     const wire = bytes.subarray(wireStart + 2, wireStart + 2 + len);
+    let validWire = true;
     for (let i = 0; i < wire.length; i++) {
       if (!isValidWireByte(wire[i]!)) {
-        return makeEmptyResult("unsupported", "invalid fuse wire byte");
+        unsupportedReason = "invalid fuse wire byte";
+        validWire = false;
+        break;
       }
     }
+    if (!validWire) continue;
 
     // BLA decoy sentinels contain 0x39 ('9') wire markers
     if (wire.includes(ELECTRON_FUSE_STATE.DECOY)) {
@@ -279,6 +294,7 @@ export function inspectElectronFusesBuffer(
   return {
     status: "verified",
     sentinelCount: offsets.length,
+    sentinelCountTruncated: sentinelScanTruncated,
     sentinelOffsets: offsets,
     realFuseOffset: real.offset,
     fuseVersion: real.version,

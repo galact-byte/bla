@@ -22,6 +22,8 @@ export type DefenseScoreGapId =
   | "gguf-sidecar-host-verify-only"
   | "safetensors-sidecar-host-verify-only"
   | "dex-sidecar-host-verify-only"
+  | "bun-sidecar-host-verify-only"
+  | "asar-sidecar-host-verify-only"
   | "sqlite-sidecar-host-verify-only"
   | "sqlite-business-data-readable"
   | "sqlite-decoy-columns-evaluable"
@@ -48,6 +50,12 @@ export interface DefenseScoreHonestyInput {
   readonly detectedFormats?: readonly ArtifactFormat[];
   /** True when protect/harden ran with selfSeal / self_seal opt-in. */
   readonly selfSealEnabled?: boolean;
+  /**
+   * True only when a browser-safe self-seal (`browserSelfSeal`) was actually
+   * installed AND its finalized digest verified on disk. A skipped browser
+   * self-seal leaves this false so `self-seal-not-enabled` still applies.
+   */
+  readonly browserSelfSealEnabled?: boolean;
   /** True when protect/harden ran with sidecarEntangle / sidecar_entangle opt-in. */
   readonly sidecarEntangleEnabled?: boolean;
   /** True when WASM public-ABI rename pass actually rewrote non-ABI exports. */
@@ -62,9 +70,10 @@ export interface DefenseScoreHonestyInput {
    */
   readonly esmImportHoistBeforeHooks?: boolean;
   /**
-   * True when a same-directory Node CJS or ESM loader was auto-wired with
-   * `entangleWasmLoaderWithSidecars` (or the hook is already present next to
-   * the .wasm). Clears `wasm-sidecar-host-verify-only`.
+   * True when a same-directory Node CJS/ESM or browser fetch loader was
+   * auto-wired with `entangleWasmLoaderWithSidecars` /
+   * `entangleWasmBrowserLoaderWithSidecars` (or the hook is already present
+   * next to the .wasm). Clears `wasm-sidecar-host-verify-only`.
    */
   readonly wasmSidecarLoaderHookApplied?: boolean;
   /**
@@ -91,6 +100,17 @@ export interface DefenseScoreHonestyInput {
    * next to the database). Clears `sqlite-sidecar-host-verify-only`.
    */
   readonly sqliteSidecarLoaderHookApplied?: boolean;
+  /**
+   * True when a Bun runtime hook verifies the companion note at process start.
+   * No such hook ships today, so a Bun companion note is host-verify-only.
+   */
+  readonly bunSidecarLoaderHookApplied?: boolean;
+  /**
+   * True when the Electron ASAR carries the in-archive main JS preamble that
+   * re-measures sidecar members at runtime. Otherwise the archive note is
+   * host-verify-only.
+   */
+  readonly asarSidecarRuntimeHookApplied?: boolean;
   /**
    * How a SQLite database's generated decoy columns are defined: `"eval"`
    * when they call the function no stock connection has (opt-in), otherwise
@@ -157,11 +177,15 @@ function collectGapsForFormat(
     });
   }
 
-  if (JS_LIKE.has(input.detectedFormat) && input.selfSealEnabled !== true) {
+  if (
+    JS_LIKE.has(input.detectedFormat) &&
+    input.selfSealEnabled !== true &&
+    input.browserSelfSealEnabled !== true
+  ) {
     gaps.push({
       id: "self-seal-not-enabled",
       summary:
-        "Opt-in self-seal / sibling-module integrity binding was not enabled for this JS/Node target (issue #40.5).",
+        "Opt-in self-seal / sibling-module integrity binding (Node self_seal, or browser_self_seal for browser bundles) was not enabled or was skipped for this JS target (issue #40.5 / Wave 4b).",
       scoreCap: 92,
     });
   }
@@ -270,8 +294,9 @@ function collectGapsForFormat(
     }
   }
 
-  // Standalone WASM custom-section is host-verify only until a Node CJS/ESM
-  // loader hook is actually auto-wired (or already present) beside the module.
+  // Standalone WASM custom-section is host-verify only until a Node CJS/ESM or
+  // browser fetch loader hook is actually auto-wired (or already present)
+  // beside the module.
   if (
     input.detectedFormat === "wasm" &&
     input.sidecarEntangleEnabled === true &&
@@ -280,7 +305,37 @@ function collectGapsForFormat(
     gaps.push({
       id: "wasm-sidecar-host-verify-only",
       summary:
-        "sidecarEntangle planted a WASM bla.sidecar.v1 custom section verified by host verifyWasmSidecarCustomSection; WebAssembly.instantiate ignores custom sections unless a same-directory Node CJS or ESM (builtin-only imports) loader was auto-wired with the load-time hook (issue #40 / DESIGN).",
+        "sidecarEntangle planted a WASM bla.sidecar.v1 custom section verified by host verifyWasmSidecarCustomSection; WebAssembly.instantiate ignores custom sections unless a same-directory Node CJS/ESM (builtin-only imports) or browser fetch (no static imports) loader was auto-wired with the load-time hook (issue #40 / DESIGN).",
+      scoreCap: 93,
+    });
+  }
+
+  // Bun companion notes are host-verify only until Bun itself verifies them at
+  // process start; stripping the note or sidecar does not fail-close the binary.
+  if (
+    NATIVE_FORMATS.has(input.detectedFormat) &&
+    input.sidecarEntangleEnabled === true &&
+    input.bunSidecarLoaderHookApplied !== true
+  ) {
+    gaps.push({
+      id: "bun-sidecar-host-verify-only",
+      summary:
+        "sidecarEntangle planted a Bun companion note verified by host verifyBunSidecarCompanionNote; Bun does not verify the companion note at process start, so removing the note or sidecar does not fail-close the binary until a Bun runtime hook exists (issue #40 / DESIGN).",
+      scoreCap: 93,
+    });
+  }
+
+  // ASAR archive notes are host-verify only unless the in-archive main JS
+  // preamble is present to re-measure the sidecar members at runtime.
+  if (
+    input.detectedFormat === "electron-asar" &&
+    input.sidecarEntangleEnabled === true &&
+    input.asarSidecarRuntimeHookApplied !== true
+  ) {
+    gaps.push({
+      id: "asar-sidecar-host-verify-only",
+      summary:
+        "sidecarEntangle planted an ASAR .bla/sidecar.v1.json archive note verified by host verifyAsarSidecarArchiveNote; Electron still loads the archive after note or member removal unless the in-archive main JS preamble (__blaAsarSidecarDigest) is present (issue #40 / DESIGN).",
       scoreCap: 93,
     });
   }
@@ -317,7 +372,10 @@ function collectGapsForFormat(
         "Post-link native binary shield plants Counter-REA section/metadata decoys without rewriting compiled .text control flow, .dynsym exports, or .init_array; include compile-time headers via bla emit-headers (bla_shield.h / .rs / .go) for in-CFG native tarpits (issue #176).",
       scoreCap: 78,
     });
-    if (input.nativeMappedSectionInjected === false) {
+    // Unknown status is not evidence that a mapped section was planted: keep
+    // the conservative cap unless the shield *confirmed* it (`!== true`), the
+    // same rule every sibling flag in this gate follows.
+    if (input.nativeMappedSectionInjected !== true) {
       gaps.push({
         id: "native-trailer-unmapped",
         summary:

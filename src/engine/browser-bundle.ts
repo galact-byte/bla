@@ -7,7 +7,10 @@
  * `import … from "node:module"` makes the browser refuse the whole module, and
  * a `require("node:crypto")` preamble throws "integrity binding mismatch" on
  * an untouched build. So a browser bundle is hardened without them, and the
- * report says so.
+ * report says so. A browser bundle can instead opt into the browser-safe
+ * self-seal (`browserSelfSeal`, `src/shields/runtime/browser-self-seal.ts`),
+ * which measures with web primitives only (`Function.prototype.toString`,
+ * `fetch`, `crypto.subtle`) and is gated on this same classification.
  *
  * Evidence, strongest first:
  *  1. an HTML page loads the file (`<script src>`, `<link rel="modulepreload">`);
@@ -66,16 +69,40 @@ function referencePath(ref: string): string | undefined {
   }
 }
 
+export interface BrowserBundleClassification {
+  /** Absolute artifact path → why it is a browser bundle. Artifacts that run in Node are absent. */
+  readonly verdicts: ReadonlyMap<string, string>;
+  /** HTML pages the evidence walk actually read. */
+  readonly htmlFilesScanned: number;
+  /**
+   * True when a page was left out — the walk hit the page cap, or a page it
+   * wanted could not be read (over the scan ceiling or unreadable) — so the
+   * verdicts may be incomplete.
+   */
+  readonly htmlScanTruncated: boolean;
+  /**
+   * Project-relative paths of candidate scripts that could not be read
+   * (unreadable, non-regular or above `MAX_SCAN_BYTES`), so their browser/Node
+   * verdict rests on no source evidence.
+   */
+  readonly unscannedScripts: readonly string[];
+}
+
 /**
- * Map of absolute artifact path → why it is a browser bundle. Artifacts that
- * run in Node (or cannot be told) are absent.
+ * Classify artifacts, plus whether the HTML evidence walk was cut short. A
+ * silent stop looks identical to a complete scan, and a browser bundle missed
+ * this way is classified as Node and gets an integrity binding a page cannot
+ * load — so the caller has to be able to say the scan was partial.
+ * `classifyBrowserBundles` stays the map-only convenience.
  */
-export function classifyBrowserBundles(
+export function classifyBrowserBundlesWithStatus(
   candidates: readonly BrowserBundleCandidate[],
   rootDirectory: string,
-): ReadonlyMap<string, string> {
+): BrowserBundleClassification {
   const verdicts = new Map<string, string>();
-  if (candidates.length === 0) return verdicts;
+  if (candidates.length === 0) {
+    return { verdicts, htmlFilesScanned: 0, htmlScanTruncated: false, unscannedScripts: [] };
+  }
   const scripts = candidates.filter((candidate) => {
     if (candidate.format !== "html-bundle" && !/\.html?$/i.test(candidate.path)) return true;
     verdicts.set(resolve(candidate.path), "HTML bundle");
@@ -100,8 +127,8 @@ export function classifyBrowserBundles(
   }
   htmlDirs.add(root);
   const htmlFiles = new Set(verdicts.keys());
+  let htmlFilesSkipped = 0;
   for (const dir of htmlDirs) {
-    if (htmlFiles.size >= MAX_HTML_FILES) break;
     let names: string[];
     try {
       names = readdirSync(dir);
@@ -109,11 +136,25 @@ export function classifyBrowserBundles(
       continue;
     }
     for (const name of names) {
-      if (/\.html?$/i.test(name)) htmlFiles.add(join(dir, name));
-      if (htmlFiles.size >= MAX_HTML_FILES) break;
+      if (!/\.html?$/i.test(name)) continue;
+      const full = join(dir, name);
+      if (htmlFiles.has(full)) continue;
+      // Keep counting past the cap instead of stopping silently, so the caller
+      // can tell "64 pages" from "64 of many pages". Directory reads stay bounded.
+      if (htmlFiles.size >= MAX_HTML_FILES) {
+        htmlFilesSkipped += 1;
+        continue;
+      }
+      htmlFiles.add(full);
     }
   }
   const queue: string[] = [];
+  const unscanned = new Set<string>();
+  const noteUnscanned = (path: string): void => {
+    if (!byPath.has(path)) return;
+    const rel = relative(root, path).split(sep).join("/");
+    unscanned.add(rel || basename(path));
+  };
   const mark = (path: string, reason: string): void => {
     if (verdicts.has(path)) return;
     verdicts.set(path, reason);
@@ -132,9 +173,15 @@ export function classifyBrowserBundles(
       }
     }
   };
+  let htmlFilesUnread = 0;
   for (const htmlPath of htmlFiles) {
     const html = readText(htmlPath);
-    if (html === undefined) continue;
+    if (html === undefined) {
+      // Present but not read: the walk did not examine this page, so it is not
+      // a scanned page and the classification is partial.
+      htmlFilesUnread += 1;
+      continue;
+    }
     const htmlDir = dirname(htmlPath);
     for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
       const attrs = match[1]!;
@@ -166,7 +213,10 @@ export function classifyBrowserBundles(
     while (queue.length > 0) {
       const current = queue.shift()!;
       const source = readText(current);
-      if (source === undefined) continue;
+      if (source === undefined) {
+        noteUnscanned(current);
+        continue;
+      }
       markImports(source, current, `imported by ${basename(current)}, ${context}`);
     }
   };
@@ -179,11 +229,27 @@ export function classifyBrowserBundles(
     const path = resolve(candidate.path);
     if (verdicts.has(path)) continue;
     const source = readText(path);
-    if (source === undefined) continue;
+    if (source === undefined) {
+      noteUnscanned(path);
+      continue;
+    }
     if (BROWSER_GLOBAL_RE.test(source) && !NODE_MARKER_RE.test(source)) {
       mark(path, "uses browser globals (document / window / navigator) and no Node API");
     }
   }
   propagateImports("which runs in a browser");
-  return verdicts;
+  return {
+    verdicts,
+    htmlFilesScanned: htmlFiles.size - htmlFilesUnread,
+    htmlScanTruncated: htmlFilesSkipped > 0 || htmlFilesUnread > 0,
+    unscannedScripts: [...unscanned].sort(),
+  };
+}
+
+/** Map-only convenience wrapper: the verdicts without the scan-coverage detail. */
+export function classifyBrowserBundles(
+  candidates: readonly BrowserBundleCandidate[],
+  rootDirectory: string,
+): ReadonlyMap<string, string> {
+  return classifyBrowserBundlesWithStatus(candidates, rootDirectory).verdicts;
 }

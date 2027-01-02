@@ -4,6 +4,7 @@ import { leadingAgentEstimate } from "../core/token-estimator.js";
 import type {
   AuditReport,
   BenchmarkReport,
+  HardenSmokeReport,
   ProtectionResult,
   VerificationReport,
 } from "../core/types.js";
@@ -118,11 +119,14 @@ export function formatProtectionResult(res: ProtectionResult): string {
   const aEst = leadingAgentEstimate(res.afterAudit.agentEstimates);
   const tokenMult = (aEst.estimatedInputTokens / Math.max(1, bEst.estimatedInputTokens)).toFixed(1);
   const costMult = (aEst.estimatedCostUsd / Math.max(0.01, bEst.estimatedCostUsd)).toFixed(1);
+  const protectionHeadline = res.protectionSkipped !== undefined
+    ? `${ANSI.bold}${ANSI.red}🛡️  BLA Protection Skipped${ANSI.reset}`
+    : `${ANSI.bold}${ANSI.green}🛡️  BLA Adversarial Shield Successfully Injected!${ANSI.reset}`;
 
   return [
     formatBanner(),
     "",
-    `${ANSI.bold}${ANSI.green}🛡️  BLA Adversarial Shield Successfully Injected!${ANSI.reset} (${res.elapsedMs} ms)`,
+    `${protectionHeadline} (${res.elapsedMs} ms)`,
     "",
     `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(res.inputPath)}`,
     `  ${ANSI.bold}Protected Output:${ANSI.reset}  ${ANSI.cyan}${sanitizeTerminalText(res.outputPath)}${ANSI.reset}`,
@@ -137,6 +141,9 @@ export function formatProtectionResult(res: ProtectionResult): string {
     ...(res.metrics.inlineScriptsFailed > 0
       ? [`  ${ANSI.red}⚠ ${res.metrics.inlineScriptsFailed} inline <script> body(ies) shipped UNPROTECTED (AST shield failed on them)${ANSI.reset}`]
       : []),
+    ...(res.protectionWarnings ?? []).map(
+      (warning) => `  ${ANSI.yellow}⚠ ${sanitizeTerminalText(warning)}${ANSI.reset}`,
+    ),
     ...(res.protectionSkipped
       ? [`  ${ANSI.red}⚠ Protection skipped: ${sanitizeTerminalText(res.protectionSkipped)}${ANSI.reset}`]
       : []),
@@ -202,9 +209,21 @@ export function formatBenchmarkReport(bench: BenchmarkReport): string {
     `─────────────────────────────────────────┼───────────────────────────────┼──────────────────────────────────────────┼────────────┼──────────────`,
   ];
 
+  const skippedCaseIds = bench.skippedCaseIds ?? [];
+  if (bench.suiteComplete === false || skippedCaseIds.length > 0) {
+    lines.push(
+      `${ANSI.yellow}Skipped targets: ${sanitizeTerminalText(skippedCaseIds.join(", ") || "unnamed")} (suite incomplete)${ANSI.reset}`,
+    );
+  }
+
   for (const c of bench.cases) {
     const beforeCol = `${String(c.before.exposureScore).padStart(2)}/100 | ${c.before.estimatedTokens.toLocaleString().padStart(6)} tok | $${c.before.estimatedCostUsd.toFixed(2).padStart(5)}`;
-    const afterCol = `${ANSI.green}${String(c.after.exposureScore).padStart(2)}/100 | ${c.after.estimatedTokens.toLocaleString().padStart(7)} tok | $${c.after.estimatedCostUsd.toFixed(2).padStart(6)} | LIMITED${ANSI.reset}`;
+    // Derive the After column's status from the case, not a constant. A shield
+    // that failed to trip the resource limits has `examinationStatus: "complete"`
+    // and must not be rendered as if REA was budget-limited; the word would
+    // otherwise claim an exhaustion outcome the run did not produce.
+    const afterStatus = c.after.examinationStatus === "limited" ? "LIMITED" : "COMPLETE";
+    const afterCol = `${ANSI.green}${String(c.after.exposureScore).padStart(2)}/100 | ${c.after.estimatedTokens.toLocaleString().padStart(7)} tok | $${c.after.estimatedCostUsd.toFixed(2).padStart(6)} | ${afterStatus}${ANSI.reset}`;
     const multCol = `${ANSI.yellow}${ANSI.bold}${String(c.tokenMultiplier + "x").padStart(8)}${ANSI.reset}`;
     const fnCol = c.functionalCheckPassed ? `${ANSI.green}✓ PASS${ANSI.reset}` : `${ANSI.red}✗ FAILED${ANSI.reset}`;
     lines.push(
@@ -253,6 +272,15 @@ export function formatDoctorReport(doc: DoctorDiagnosticReport): string {
     `  • AI Model (Safetensors / GGUF) Nesting Breaker:       ${formatEngineStatus(doc.engines.aiModelShield)}`,
     `  • Erlang BEAM Chunk & Atom Exhaustion Shield:          ${formatEngineStatus(doc.engines.erlangBeamShield)}`,
     `  • EVM Bytecode Interface-Budget Shield:                ${formatEngineStatus(doc.engines.evmBytecodeShield)}`,
+    `  • JVM Class File Constant-Pool & Attribute Shield:     ${formatEngineStatus(doc.engines.jvmClassShield)}`,
+    `  • PCAP Capture Dissection & Answer-Flood Shield:       ${formatEngineStatus(doc.engines.pcapCaptureShield)}`,
+    `  • GPU PTX Kernel Tarpit Shield:                        ${formatEngineStatus(doc.engines.gpuPtxShield)}`,
+    `  • Apple Property List Entitlement Shield:              ${formatEngineStatus(doc.engines.applePlistShield)}`,
+    `  • .NET Managed Assembly Budget Shield:                 ${formatEngineStatus(doc.engines.dotnetManagedShield)}`,
+    `  • UF2 Firmware Container Shield:                       ${formatEngineStatus(doc.engines.uf2FirmwareShield)}`,
+    `  • Unity IL2CPP Metadata Shield:                        ${formatEngineStatus(doc.engines.il2cppMetadataShield)}`,
+    `  • Packaging Gates Lint Engine:                         ${formatEngineStatus(doc.engines.packagingGatesLint)}`,
+    `  • Weave Structural Verifier:                           ${formatEngineStatus(doc.engines.weaveVerifier)}`,
     `  • SQLite Honey-Table & Trap-Column Runtime:            ${formatEngineStatus(doc.engines.sqliteRuntime)}`,
     "",
     `${ANSI.bold}Detected Coding Agent Integrations:${ANSI.reset}`,
@@ -333,10 +361,15 @@ export function formatSetupReport(res: SetupRunResult): string {
 }
 
 export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string {
+  const defenseHeadline = rep.protection.protectionSkipped !== undefined
+    ? `${ANSI.bold}${ANSI.red}⚡ BLA One-Click Counter-REA Defense Protection Skipped${ANSI.reset}`
+    : rep.overallSuccess
+      ? `${ANSI.bold}${ANSI.blue}⚡ BLA One-Click Counter-REA Defense Hardening Complete!${ANSI.reset}`
+      : `${ANSI.bold}${ANSI.yellow}⚡ BLA One-Click Counter-REA Defense Hardening Completed with Warnings${ANSI.reset}`;
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}${ANSI.blue}⚡ BLA One-Click Counter-REA Defense Hardening Complete!${ANSI.reset}`,
+    defenseHeadline,
     "",
     `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(rep.inputPath)}`,
     `  ${ANSI.bold}Hardened Output:${ANSI.reset}   ${ANSI.cyan}${sanitizeTerminalText(rep.outputPath)}${ANSI.reset}`,
@@ -372,6 +405,10 @@ export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string 
     lines.push(`  [${badge}] ${ANSI.bold}${st.stage}${ANSI.reset}: ${sanitizeTerminalText(st.headline)}`);
   }
 
+  for (const warning of rep.protection.protectionWarnings ?? []) {
+    lines.push(`  ${ANSI.yellow}⚠ ${sanitizeTerminalText(warning)}${ANSI.reset}`);
+  }
+
   lines.push(
     "",
     `${ANSI.bold}${ANSI.yellow}── Resource Exhaustion (耗尽对方算力与预算) ────────────────────────────────────${ANSI.reset}`,
@@ -399,4 +436,54 @@ export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string 
   }
 
   return lines.join("\n");
+}
+
+/**
+ * Plain-text summary lines for the opt-in post-apply smoke gate (`--smoke-cmd`),
+ * rendered by `formatHardenProjectReport`. Every command-derived string passes
+ * through `sanitizeTerminalText` so smoke output cannot inject terminal escapes.
+ */
+export function formatSmokeGateLines(smoke: HardenSmokeReport): string[] {
+  const safe = sanitizeTerminalText;
+  const renderedCmd = smoke.argv
+    .map((arg) => (/[\s"']/.test(arg) ? JSON.stringify(arg) : arg))
+    .join(" ");
+
+  const scrubbedNote =
+    smoke.scrubbedEnvCount !== undefined && smoke.scrubbedEnvCount > 0
+      ? `  Env: withheld ${smoke.scrubbedEnvCount} credential-named variable(s) from the smoke child (smoke.scrubbedEnvCount).`
+      : undefined;
+
+  if (!smoke.rolledBack && smoke.exitCode === 0 && !smoke.timedOut && smoke.error === undefined) {
+    return [
+      `Smoke: PASSED (exit 0 in ${smoke.durationMs} ms) — ${safe(renderedCmd)}`,
+      "  Note: a smoke command is a user-chosen probe, not a proof of equivalence (functionalIntegrityVerified remains false).",
+      ...(scrubbedNote !== undefined ? [scrubbedNote] : []),
+    ];
+  }
+
+  const outcome = smoke.timedOut
+    ? `TIMED OUT after ${smoke.timeoutMs} ms (child process tree killed)`
+    : smoke.error !== undefined
+      ? `ERROR (${safe(smoke.error)})`
+      : `FAILED (exit ${smoke.exitCode === null ? "null" : smoke.exitCode}${smoke.signal !== undefined ? `, signal ${safe(smoke.signal)}` : ""})`;
+
+  const restoredCount = smoke.rollback?.restored?.length ?? 0;
+  const removedCount = smoke.rollback?.removed?.length ?? 0;
+  const skippedCount = smoke.rollback?.skippedModified?.length ?? 0;
+  const rollbackLine = smoke.rolledBack
+    ? smoke.rollbackVerified === true
+      ? `  Rollback: VERIFIED — ${restoredCount} original file(s) restored${removedCount > 0 ? `, ${removedCount} apply-created file(s) removed` : ""}`
+      : `  Rollback: NOT VERIFIED — ${safe(smoke.rollback?.reason ?? (skippedCount > 0 ? `${skippedCount} file(s) changed during smoke and were left alone` : "see smoke.rollback"))}${smoke.rollback?.backupDirectory !== undefined ? ` (backups kept at ${safe(smoke.rollback.backupDirectory)})` : ""}`
+    : "  Rollback: not run";
+
+  const lines = [`Smoke: ${outcome} — ${safe(renderedCmd)}`, rollbackLine];
+  if (scrubbedNote !== undefined) lines.push(scrubbedNote);
+  if (smoke.outputTail !== undefined && smoke.outputTail.trim().length > 0) {
+    lines.push(`  Output${smoke.outputTruncated === true ? " (tail)" : ""}:`);
+    for (const line of smoke.outputTail.split("\n").slice(-12)) {
+      lines.push(`    ${safe(line)}`);
+    }
+  }
+  return lines;
 }

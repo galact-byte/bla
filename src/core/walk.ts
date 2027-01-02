@@ -29,6 +29,21 @@ export interface BoundedWalkOptions {
    * so scans that must stay honest about incomplete inventories should pass a collector.
    */
   readonly onError?: (path: string, error: Error) => void;
+  /**
+   * Called once when the walk stops because it reached `maxFiles`, so a caller
+   * that must stay honest about an incomplete inventory can say the file list is
+   * a lower bound. Reported only through this callback so existing callers keep
+   * their current behaviour; `out.length === maxFiles` is not by itself proof of
+   * a cutoff (the tree may hold exactly that many files).
+   */
+  readonly onTruncated?: (path: string) => void;
+  /**
+   * Called for an entry that is neither a regular file nor a directory
+   * (`symlink`, or `non-regular` for a FIFO, socket or device). Without this
+   * callback such entries are skipped silently, so a caller that must stay
+   * honest about an incomplete inventory cannot report them.
+   */
+  readonly onSkipped?: (path: string, kind: "symlink" | "non-regular") => void;
 }
 
 /**
@@ -50,10 +65,19 @@ export function walkBounded(root: string, options: BoundedWalkOptions): string[]
     maxFileBytes,
     accept,
     onError,
+    onTruncated,
+    onSkipped,
   } = options;
 
+  let reportedTruncation = false;
+  const reportFileCap = (dir: string): void => {
+    if (reportedTruncation) return;
+    reportedTruncation = true;
+    onTruncated?.(dir);
+  };
+
   const visit = (dir: string, depth: number): void => {
-    if (out.length >= maxFiles || depth > maxDepth) return;
+    if (depth > maxDepth) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -65,7 +89,6 @@ export function walkBounded(root: string, options: BoundedWalkOptions): string[]
       entries = entries.slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     }
     for (const entry of entries) {
-      if (out.length >= maxFiles) return;
       if (entry.isDirectory()) {
         if (skipDirs?.has(entry.name)) continue;
         if (skipHiddenDirs && entry.name.startsWith(".")) continue;
@@ -80,11 +103,20 @@ export function walkBounded(root: string, options: BoundedWalkOptions): string[]
           );
           continue;
         }
+        // Report the file cap only when it actually cuts off an acceptable
+        // file: a tree holding exactly `maxFiles` accepted files followed
+        // only by skipped entries — or subtrees holding no acceptable file —
+        // is a complete walk, not a cutoff. Subtrees are therefore still
+        // visited at the cap; the file branch below reports the cap when it
+        // meets the first acceptable file it cannot keep.
         visit(fullDir, depth + 1);
         continue;
       }
-      if (!entry.isFile()) continue;
       const full = join(dir, entry.name);
+      if (!entry.isFile()) {
+        onSkipped?.(full, entry.isSymbolicLink() ? "symlink" : "non-regular");
+        continue;
+      }
       if (maxFileBytes !== undefined) {
         let size: number;
         try {
@@ -98,6 +130,10 @@ export function walkBounded(root: string, options: BoundedWalkOptions): string[]
         if (size > maxFileBytes) continue;
       }
       if (accept !== undefined && !accept(full, entry.name)) continue;
+      if (out.length >= maxFiles) {
+        reportFileCap(dir);
+        return;
+      }
       out.push(full);
     }
   };

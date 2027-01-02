@@ -356,6 +356,21 @@ describe("EVM deployment and metadata", () => {
       expect(protectEvmBytecodeBuffer(input, options).buffer.subarray(0, input.length)).toEqual(input);
     }
   });
+
+  it("does not strip a public-marker lookalike map with an incomplete BLA composition", () => {
+    const code = Buffer.from([0x60, 0x00, 0x00]);
+    const spoof = buildSolidityMetadataTrailer([
+      ["solc", Buffer.from([0x00, 0x08, 0x1e])],
+      ["bla", "[BLA-EVM-SHIELD]"],
+      ["bla_evm_canary", "0123456789abcdef"],
+    ]);
+    const input = Buffer.concat([code, spoof]);
+    const res = protectEvmBytecodeBuffer(input, {
+      intensity: "balanced",
+      seed: "evm-spoof",
+    });
+    expect(res.buffer.subarray(0, input.length).equals(input)).toBe(true);
+  });
 });
 
 it("writes UF2 decoys as ordinary NOT_MAIN_FLASH comments", () => {
@@ -393,12 +408,12 @@ describe("classic PCAP framing", () => {
       if (le) {
         header.writeUInt16LE(2, 4);
         header.writeUInt16LE(4, 6);
-        header.writeUInt32LE(96, 16);
+        header.writeUInt32LE(200, 16);
         header.writeUInt32LE(1, 20);
       } else {
         header.writeUInt16BE(2, 4);
         header.writeUInt16BE(4, 6);
-        header.writeUInt32BE(96, 16);
+        header.writeUInt32BE(200, 16);
         header.writeUInt32BE(1, 20);
       }
       const output = protectPcapCaptureBuffer(header, { intensity: "bankrupt", seed });
@@ -410,13 +425,13 @@ describe("classic PCAP framing", () => {
         if (i === 1) expect(u32(output.buffer, at + 4)).toBe(nano ? 1_000_000 : 1_000);
         const captured = u32(output.buffer, at + 8);
         const original = u32(output.buffer, at + 12);
-        expect(captured).toBe(Math.min(96, original));
+        expect(captured).toBe(Math.min(200, original));
         at += 16 + captured;
       }
       expect(at).toBe(output.buffer.length);
       expect(inspectPcapCapture(output.buffer)).toMatchObject({
         validMagic: true, exactFraming: true, versionMajor: 2, versionMinor: 4,
-        packetCount: output.packetsInjected,
+        packetCount: output.packetsInjected, blaProtected: true,
       });
     });
   }
@@ -490,14 +505,17 @@ it("avoids PTX symbol collisions with existing globals, functions, entries and p
 describe("generated concurrent anchors", () => {
   it("uses per-call volatile scratch for C and atomic RMW for Go", () => {
     const c = emitCompileTimeNativeHeader("c", options).content;
-    expect(c).toMatch(/static const uint32_t shadow_heap_slots\[32\]/);
-    expect(c).toMatch(/volatile uint32_t scratch = shadow_heap_slots\[/);
-    expect(c).not.toMatch(/shadow_heap_slots\[[^\]]+\]\s*\^=/);
+    const cSlots = /static const uint32_t ([a-z_][a-z0-9_]*)\[32\]/.exec(c)?.[1];
+    expect(cSlots).toBeTruthy();
+    expect(c).toContain(`volatile uint32_t scratch = ${cSlots}[`);
+    expect(c).not.toMatch(new RegExp(`${cSlots}\\[[^\\]]+\\]\\s*\\^=`));
 
     const go = emitCompileTimeNativeHeader("go", options).content;
+    const goSlots = /var ([A-Za-z_]\w*) = \[16\]uint32/.exec(go)?.[1];
+    expect(goSlots).toBeTruthy();
     expect(go).toContain("atomic.LoadUint32(slot)");
     expect(go).toContain("atomic.CompareAndSwapUint32(slot, previous, previous^acc)");
-    expect(go).not.toMatch(/ShadowHeapSlots\[[^\]]+\]\s*\^=/);
+    expect(go).not.toMatch(new RegExp(`${goSlots}\\[[^\\]]+\\]\\s*\\^=`));
   });
 
   it.skipIf(spawnSync("cc", ["--version"]).status !== 0)("compiles and runs the C anchor", () => {
@@ -518,6 +536,8 @@ describe("generated concurrent anchors", () => {
   it.skipIf(!goRaceAvailable)("runs concurrent Go anchor calls under the Go race detector", () => {
     withScratch((dir) => {
       const header = emitCompileTimeNativeHeader("go", options);
+      const goEntry = /^func ([A-Za-z_]\w*)0\(seed uint32, depth int\) uint32 \{/m.exec(header.content)?.[1];
+      expect(goEntry).toBeTruthy();
       writeFileSync(join(dir, header.filename), header.content);
       writeFileSync(join(dir, "main.go"), `
 package main
@@ -529,7 +549,7 @@ func main() {
         go func() {
             defer workers.Done()
             for i := 0; i < 500; i++ {
-                EnclaveTarpit0(uint32(i), 0)
+                ${goEntry}0(uint32(i), 0)
             }
         }()
     }

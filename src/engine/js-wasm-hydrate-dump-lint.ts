@@ -17,7 +17,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { withoutKnownBlaOutputs } from "../core/output-registry.js";
 
 export const JS_WASM_HYDRATE_DUMP_SCHEMA = "bla-js-wasm-hydrate-dump-lint/v1" as const;
@@ -26,7 +26,9 @@ export type JsWasmHydrateDumpFindingId =
   | "js-wasm-memory-buffer-read"
   | "js-wasm-hydrate-call"
   | "js-wasm-param-layout-decode"
-  | "js-wasm-hydrate-param-dump";
+  | "js-wasm-hydrate-param-dump"
+  | "js-wasm-hydrate-dump-input-oversized"
+  | "js-wasm-hydrate-dump-walk-truncated";
 
 export type JsWasmHydrateDumpSeverity = "warning" | "error";
 
@@ -68,11 +70,21 @@ const SKIP_DIR_NAMES = new Set([
 
 const MAX_WALK_DEPTH = 6;
 const MAX_JS_FILES = 48;
+/**
+ * A file past this ceiling is not read at all: the gate must never materialise a
+ * multi-GB bundle just to lint an 800k-character window.
+ */
+const MAX_HYDRATE_DUMP_INPUT_BYTES = 8 * 1024 * 1024;
+
 const MAX_SCAN_CHARS = 800_000;
 
-/** Host reads WASM linear memory into a JS typed array / Buffer. */
+/**
+ * Host reads WASM linear memory into a JS view. `DataView` and any typed array
+ * (not just `Uint8Array`) can dump the same plaintext, and hosts often read
+ * `instance.exports.memory.buffer` directly without a `memory` alias.
+ */
 const MEMORY_BUFFER_READ =
-  /(?:new\s+Uint8Array\s*\(\s*(?:[a-zA-Z_$][\w$]*\.)?buffer\b|Buffer\.from\s*\(\s*new\s+Uint8Array\s*\([^)]*\.buffer\b|instanceof\s+WebAssembly\.Memory)/;
+  /(?:new\s+(?:(?:Big)?(?:Uint|Int|Float)\d*(?:Clamped)?Array|DataView)\s*\(\s*(?:[a-zA-Z_$][\w$]*\.)*buffer\b|new\s+(?:Uint8Array|DataView)\s*\([^)]*\.buffer\b|Buffer\.from\s*\(\s*new\s+Uint8Array\s*\([^)]*\.buffer\b|instanceof\s+WebAssembly\.Memory)/;
 
 /** Hydrate-style entry: named hydrate, or arity/export probe next to Memory. */
 const HYDRATE_CALL =
@@ -89,7 +101,7 @@ const ROUNDS_NAME = /\b(?:rounds|ROUNDS)\b/;
 const CIPHER_NAME = /\b(?:cipherHex|cipher|CIPHER)\b/;
 const CLEN_NAME = /\b(?:clen|cLen|cipherLen)\b/;
 
-const WASM_INSTANTIATE = /WebAssembly\.instantiate\b/;
+const WASM_INSTANTIATE = /WebAssembly\s*\.\s*(?:instantiate(?:Streaming)?|Instance)\b/;
 
 const JS_EXT = /\.(?:[cm]?js|tsx?|mts|cts)$/i;
 
@@ -107,6 +119,46 @@ function finding(
   };
 }
 
+/**
+ * Find a typed-array / DataView view built from a local alias of
+ * `memory.buffer` (for example `const ab = memory.buffer; new Uint8Array(ab)`).
+ * The alias source must end in `memory`, so an unrelated `.buffer` property
+ * does not trip the gate.
+ */
+function findAliasedMemoryBufferRead(text: string): string | undefined {
+  const aliases = new Map<string, string>();
+  const assignRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*\.\s*buffer\b/g;
+  for (const match of text.matchAll(assignRe)) {
+    const alias = match[1]!;
+    const source = match[2]!;
+    const last = source.split(".").at(-1)?.trim();
+    if (last === "memory") aliases.set(alias, match[0]);
+  }
+  const destructRe =
+    /\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*(?:;|\n)/g;
+  for (const match of text.matchAll(destructRe)) {
+    const source = match[2]!;
+    const last = source.split(".").at(-1)?.trim();
+    if (last !== "memory") continue;
+    const body = match[1]!;
+    const renamed = /\bbuffer\s*:\s*([A-Za-z_$][\w$]*)/.exec(body);
+    if (renamed) aliases.set(renamed[1]!, match[0].trim());
+    else if (/(?:^|,)\s*buffer\s*(?=,|$)/.test(body)) {
+      aliases.set("buffer", match[0].trim());
+    }
+  }
+  if (aliases.size === 0) return undefined;
+  const escapeRe = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const [alias, assignment] of aliases) {
+    const viewRe = new RegExp(
+      `(?:new\\s+(?:(?:Big)?(?:Uint|Int|Float)\\d*(?:Clamped)?Array|DataView)\\s*\\(\\s*|Buffer\\.from\\s*\\(\\s*new\\s+Uint8Array\\s*\\(\\s*)${escapeRe(alias)}\\b`,
+    );
+    if (viewRe.test(text)) return `${assignment} -> ${alias}`;
+  }
+  return undefined;
+}
+
 function detectSignals(text: string): {
   hasMemoryBufferRead: boolean;
   hasHydrateCall: boolean;
@@ -115,7 +167,8 @@ function detectSignals(text: string): {
   evidence: { memory?: string; hydrate?: string; layout?: string };
 } {
   const memMatch = text.match(MEMORY_BUFFER_READ);
-  const hasMemoryBufferRead = Boolean(memMatch);
+  const aliasEvidence = memMatch ? undefined : findAliasedMemoryBufferRead(text);
+  const hasMemoryBufferRead = Boolean(memMatch || aliasEvidence);
 
   const hydMatch = text.match(HYDRATE_CALL);
   const hasHydrateCall = Boolean(hydMatch);
@@ -148,7 +201,11 @@ function detectSignals(text: string): {
     hasParamLayoutDecode,
     hasWasmInstantiate,
     evidence: {
-      ...(memMatch ? { memory: memMatch[0].slice(0, 80) } : {}),
+      ...(memMatch
+        ? { memory: memMatch[0].slice(0, 80) }
+        : aliasEvidence
+          ? { memory: aliasEvidence.slice(0, 80) }
+          : {}),
       ...(hydMatch ? { hydrate: hydMatch[0].slice(0, 80) } : {}),
       ...(hasParamLayoutDecode ? { layout: layoutEv.join("+") } : {}),
     },
@@ -253,27 +310,110 @@ export function lintJsWasmHydrateDumpSource(
   };
 }
 
+/**
+ * A file past the read ceiling was never inspected. The gate cannot clear it,
+ * so it says so instead of reading the whole file to lint its window.
+ */
+function buildOversizedInputReport(abs: string, bytes: number): JsWasmHydrateDumpReport {
+  return {
+    schema: JS_WASM_HYDRATE_DUMP_SCHEMA,
+    path: abs,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "js-wasm-hydrate-dump-input-oversized",
+        severity: "warning",
+        summary:
+          `JS←WASM hydrate lint did not inspect ${abs}: it is ${bytes} bytes, past the ` +
+          `${MAX_HYDRATE_DUMP_INPUT_BYTES}-byte read ceiling, so no hydrate sink was examined.`,
+        evidence: `${bytes} bytes > ${MAX_HYDRATE_DUMP_INPUT_BYTES} bytes`,
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    hasMemoryBufferRead: false,
+    hasHydrateCall: false,
+    hasParamLayoutDecode: false,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: js-wasm-hydrate-dump lint did not inspect this file (${bytes} bytes is past the ` +
+      `${MAX_HYDRATE_DUMP_INPUT_BYTES}-byte read ceiling); split it or lint it directly before treating the artifact as clean.`,
+  };
+}
+
 export function lintJsWasmHydrateDumpFile(filePath: string): JsWasmHydrateDumpReport {
   const abs = resolve(filePath);
-  if (!existsSync(abs)) {
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
     throw new Error(`js-wasm-hydrate-dump target not found: ${abs}`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`js-wasm-hydrate-dump target is not a regular file: ${abs}`);
+  }
+  if (stats.size > MAX_HYDRATE_DUMP_INPUT_BYTES) {
+    return buildOversizedInputReport(abs, stats.size);
   }
   return lintJsWasmHydrateDumpSource(readFileSync(abs, "utf8"), { path: abs });
 }
 
-function walkJsCandidates(dir: string, depth: number, out: string[]): void {
-  if (out.length >= MAX_JS_FILES || depth > MAX_WALK_DEPTH) return;
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds: a file cap, a depth cap or an
+ * unreadable directory each mean the inventory is incomplete, and an empty
+ * finding list must not read as a clean gate.
+ */
+function buildWalkGapReport(abs: string, notes: readonly string[]): JsWasmHydrateDumpReport {
+  return {
+    schema: JS_WASM_HYDRATE_DUMP_SCHEMA,
+    path: abs,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "js-wasm-hydrate-dump-walk-truncated",
+        severity: "warning",
+        summary:
+          `JS←WASM hydrate discovery did not lint every candidate under ${abs}; the inventory is incomplete, so an empty finding list is not a clean scan.`,
+        evidence: notes.join("; ").slice(0, 400),
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    hasMemoryBufferRead: false,
+    hasHydrateCall: false,
+    hasParamLayoutDecode: false,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: JS←WASM hydrate discovery is incomplete (${notes.length} cut-off(s)); raise the walk limits or ` +
+      "lint the remaining files directly before treating the tree as clean.",
+  };
+}
+
+function walkJsCandidates(
+  dir: string,
+  depth: number,
+  out: string[],
+  notes: string[],
+): void {
+  if (depth > MAX_WALK_DEPTH) {
+    noteOnce(notes, `walk stopped at the depth limit (${MAX_WALK_DEPTH}) under ${dir}`);
+    return;
+  }
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    noteOnce(notes, `cannot read ${dir}: ${(error as Error).message}`);
     return;
   }
   for (const entry of entries) {
-    if (out.length >= MAX_JS_FILES) return;
+    // Collect one past the cap so the caller can prove more candidates existed.
+    if (out.length > MAX_JS_FILES) return;
     if (entry.isDirectory()) {
       if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) continue;
-      walkJsCandidates(join(dir, entry.name), depth + 1, out);
+      walkJsCandidates(join(dir, entry.name), depth + 1, out, notes);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -294,9 +434,25 @@ export function discoverAndLintJsWasmHydrateDump(
     return [lintJsWasmHydrateDumpFile(abs)];
   }
   const candidates: string[] = [];
-  walkJsCandidates(abs, 0, candidates);
-  // Hardened output is decoys by design; lint what it was built from.
-  return withoutKnownBlaOutputs(candidates).map((p) => lintJsWasmHydrateDumpFile(p));
+  const notes: string[] = [];
+  walkJsCandidates(abs, 0, candidates, notes);
+  if (candidates.length > MAX_JS_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${MAX_JS_FILES})`);
+    candidates.length = MAX_JS_FILES;
+  }
+  // Hardened output is decoys by design; lint what it was built from. A single
+  // unreadable candidate is a coverage gap to report, not a reason to abort the
+  // whole scan (an empty result must not read as a clean gate).
+  const reports: JsWasmHydrateDumpReport[] = [];
+  for (const p of withoutKnownBlaOutputs(candidates)) {
+    try {
+      reports.push(lintJsWasmHydrateDumpFile(p));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, p) || p}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildWalkGapReport(abs, notes));
+  return reports;
 }
 
 export function jsWasmHydrateDumpRefuseMessage(

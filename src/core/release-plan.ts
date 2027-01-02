@@ -3,7 +3,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -307,7 +310,9 @@ export function planNpmPublishRetry(state: PackagePublishInputState): NpmPublish
     shouldPublishPrimary,
     shouldPublishAlias,
     requiresPublish: shouldPublishPrimary || shouldPublishAlias,
-    allCompletedAfterPlan: true,
+    // Completion is a property of the plan's remaining work, not a constant:
+    // a retry that still has a publish to run cannot report the release as done.
+    allCompletedAfterPlan: !shouldPublishPrimary && !shouldPublishAlias,
   };
 }
 
@@ -329,18 +334,46 @@ export interface DualPackResult {
 const HASH_CHUNK_BYTES = 1024 * 1024;
 
 function sha256File(filePath: string): string {
-  const hash = createHash("sha256");
-  const fd = openSync(filePath, "r");
+  // Refuse symlinks: hash only regular files, never bytes outside the tree
+  // that the caller asked us to police.
+  const stat = lstatSync(filePath, { throwIfNoEntry: true });
+  if (!stat.isFile()) {
+    throw new Error(`Refusing to hash non-regular file: ${filePath}`);
+  }
+  const fd = openSync(
+    filePath,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   try {
+    // Snapshot state before hashing (TOCTOU guard).
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino) {
+      throw new Error(`File changed before hashing: ${filePath}`);
+    }
+    const hash = createHash("sha256");
     const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
     let read = 0;
+    let total = 0;
     while ((read = readSync(fd, chunk, 0, chunk.length, null)) > 0) {
       hash.update(chunk.subarray(0, read));
+      total += read;
     }
+    // Re-verify the file did not change while hashing.
+    const after = fstatSync(fd);
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      total !== before.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.ctimeMs !== after.ctimeMs
+    ) {
+      throw new Error(`File changed during hashing: ${filePath}`);
+    }
+    return hash.digest("hex");
   } finally {
     closeSync(fd);
   }
-  return hash.digest("hex");
 }
 
 /**

@@ -6,7 +6,7 @@ Load this when hardening JS/TS bundles, Node modules, HTML bundles, or Electron 
 
 - JS AST weave is **always on** during protect/defend/harden (not gated by `weave_decoys`).
 - Prefer `bla_harden` for a project/build dir; `bla_defend` / `bla_protect` for a named file.
-- Honey source maps default **on**. MCP: `honey_source_maps` (protect). CLI: `--no-honey-maps` to disable.
+- Honey source maps on standalone JS/TS default **on**. MCP: `honey_source_maps` (protect only; `bla_harden` reads the project config). Config: `.blarc` `"honeySourceMaps": false` (honoured by `harden`, `defend`, `protect`). CLI: `--no-honey-maps` to disable (`harden`, `defend`, `protect`).
 - **Build first.** With a `dist/` / `build/` / `out/` directory present, `bla_harden` hardens what is in it and treats the JS/TS/HTML beside it as build inputs (`skippedSourceFiles`). Tool configs, tests, `.d.ts` declarations and the scripts `package.json` runs for build / test / release are never hardened (`skippedDevTooling`). A file `package.json` declares as `main` / `bin` / `exports` is product code wherever it lives.
 
 ## What callers of a hardened module can still rely on
@@ -58,7 +58,7 @@ The value of a class field (`static endpoint = "https://…"`) and a computed me
 
 This hides the value from a text search — `grep`, `strings`, a secret scanner — and from an analyzer that enumerates the pieces. Recovering it takes running the decoder: executing the program and printing the variable, or copying the function and its arguments out of the file. A determined reader can do that: a real credential (an API secret, a private key) does not belong in a shipped file at all, hardened or not.
 
-Whatever `bla_lint` would call a `plaintext-secret` and can still be read verbatim in the output is listed per artifact in `plaintextSurvivors` (source line + clipped preview). At `maximum` / `bankrupt` that is what the shield cannot reach — HTML attributes, tagged templates, class member names, the object keys and `as const` values of a TypeScript source, and anything over 4,096 characters: move the value into a plain string literal, or better, off the client.
+Whatever `bla_lint` would call a `plaintext-secret` and can still be read verbatim in the output is listed per artifact in `plaintextSurvivors` (source line + redacted fingerprint: a 12-character SHA-256 `preview`, full length `chars`, and `sha256` of the scanned text, with `digestTruncated: true` when `chars` exceeds the 200-character scanned prefix — never the literal itself). At `maximum` / `bankrupt` that is what the shield cannot reach — HTML attributes, tagged templates, class member names, the object keys and `as const` values of a TypeScript source, and anything over 4,096 characters: move the value into a plain string literal, or better, off the client.
 
 `plaintextSurvivors` only lists what looks like a secret (a digest, a key, a generated token, a PEM header). An ordinary string that stays readable for one of the reasons above — a licence-format regular expression, a long message — is not listed: if its wording matters, check the hardened file for it yourself.
 

@@ -44,6 +44,12 @@ export interface OneClickDefenseOptions {
   readonly requireAgentWeave?: boolean;
   /** Opt-in self-seal / sibling-module integrity binding for JS/Node (issue #40.5). */
   readonly selfSeal?: boolean;
+  /** Opt-in browser-safe self-seal for browser bundles / renderer scripts (Wave 4b). */
+  readonly browserSelfSeal?: boolean;
+  /** Browser self-seal mode (`"sync-tostring"` default, `"async-module"` for TLA-capable ESM). */
+  readonly browserSelfSealMode?: "sync-tostring" | "async-module";
+  /** Project-level browser/Node verdict forwarded from `hardenProject`. */
+  readonly browserBundleHint?: boolean;
   /** Development-only self-seal variant that lets a debugger attach. */
   readonly selfSealAllowInspector?: boolean;
   /** Opt-in sidecar/entry entanglement strip⇒fail for JS (issue #40). */
@@ -98,6 +104,12 @@ export interface OneClickDefenseReport {
   readonly weaveDecoys: boolean;
   /** True when caller opted into self-seal integrity binding. */
   readonly selfSeal: boolean;
+  /** True when the browser-safe self-seal was installed and finalized (Wave 4b). */
+  readonly browserSelfSeal: boolean;
+  /** Mode of the installed (or requested, when skipped) browser self-seal. */
+  readonly browserSelfSealMode?: "sync-tostring" | "async-module";
+  /** Exact reason a requested browser self-seal was not installed. */
+  readonly browserSelfSealSkipped?: string;
   /** True when caller opted into sidecar entry entanglement. */
   readonly sidecarEntangle: boolean;
   /** True when stage 5 emitted an ed25519-signed manifest. */
@@ -203,6 +215,17 @@ export function defendTarget(
     ...(options.selfSeal !== undefined
       ? { selfSeal: options.selfSeal }
       : {}),
+    ...(options.browserSelfSeal === true
+      ? {
+          browserSelfSeal: true,
+          ...(options.browserSelfSealMode !== undefined
+            ? { browserSelfSealMode: options.browserSelfSealMode }
+            : {}),
+          ...(options.browserBundleHint !== undefined
+            ? { browserBundleHint: options.browserBundleHint }
+            : {}),
+        }
+      : {}),
     ...(options.selfSealAllowInspector === true
       ? { selfSealAllowInspector: true }
       : {}),
@@ -258,6 +281,8 @@ export function defendTarget(
     // For a directory the result describes bindings on protected members,
     // while verifyTarget operates on the directory as a single artifact.
     selfSealEnabled: protection.detectedFormat !== "directory" && protection.selfSeal === true,
+    browserSelfSealEnabled:
+      protection.detectedFormat !== "directory" && protection.browserSelfSealEnabled === true,
     sidecarEntangleEnabled: protection.sidecarEntangle === true,
     wasmExportRenameApplied: protection.wasmExportRenameApplied === true,
   });
@@ -292,15 +317,22 @@ export function defendTarget(
       ? `${baselineSkipped} entry(ies) outside the audit bounds`
       : `parse status ${beforeAudit.reaSimulation.parseStatus}`;
 
+  const releaseExposurePartial = releaseExposure?.status === "partial";
+  const releaseExposureLimitations = releaseExposure?.limitations.length ?? 0;
   const stages: OneClickDefenseStageSummary[] = [
     {
       stage: "1-release-exposure-scan",
-      status: releaseExposureError === undefined ? "passed" : "warn",
+      status:
+        releaseExposureError === undefined && !releaseExposurePartial ? "passed" : "warn",
       headline:
         releaseExposureError !== undefined
           ? `Release exposure scan could not run (${releaseExposureError}); the shield pipeline continues without an exposure report`
           : releaseExposure
-            ? `Inspected ${releaseExposure.filesInspected} file(s); ${releaseExposure.findings.length} raw source-map exposure finding(s) recorded (this stage does not modify the target)`
+            ? `Inspected ${releaseExposure.filesInspected} file(s); ${releaseExposure.findings.length} raw source-map exposure finding(s) recorded${
+                releaseExposurePartial
+                  ? ` — partial scan: ${releaseExposureLimitations} limitation(s) left files uninspected or unparsed`
+                  : ""
+              } (this stage does not modify the target)`
             : "Binary/container target validated for direct shield injection",
     },
     {
@@ -312,8 +344,14 @@ export function defendTarget(
     },
     {
       stage: "3-exhaustion-and-deception-shield",
-      status: "passed",
-      headline: `Injected ${deceptionSummary.decoyFunctionsInjected} tarpit/shadow procedures, ${deceptionSummary.fakeCrossReferencesCreated} SCC XRefs, and ${deceptionSummary.chaffAndEvidenceLuresEmbedded} Evidence Contract lures (preset: ${intensity})`,
+      // `protectionSkipped` means the shield refused to touch the artifact.
+      // Every other consumer (CLI exit code, MCP isError, reporter) already acts
+      // on it, so the stage summary must not keep claiming a passing injection.
+      status: protection.protectionSkipped !== undefined ? "warn" : "passed",
+      headline:
+        protection.protectionSkipped !== undefined
+          ? `Protection skipped: ${protection.protectionSkipped} — no shield was injected, so stage 4 verifies structure only`
+          : `Injected ${deceptionSummary.decoyFunctionsInjected} tarpit/shadow procedures, ${deceptionSummary.fakeCrossReferencesCreated} SCC XRefs, and ${deceptionSummary.chaffAndEvidenceLuresEmbedded} Evidence Contract lures (preset: ${intensity})`,
     },
     {
       stage: "4-counter-rea-invariant-verification",
@@ -340,6 +378,10 @@ export function defendTarget(
       detectedFormat: protection.detectedFormat,
       intensity,
       defenseScore: verification.defenseScore,
+      // Stage 4's verdict belongs beside the score: a consumer that reads only
+      // the manifest must not mistake a score from a failed verification for a
+      // passing run (`overallSuccess` below is the same predicate).
+      verificationPassed: verification.overallPassed,
       counteredReaVectors: protection.counteredReaVectors,
       reaBudgetsTargeted: REA_BUDGET_BREAKER_MATRIX.map((b) => b.id),
       exhaustionSummary,
@@ -360,14 +402,26 @@ export function defendTarget(
     onOutput?.(manifestPath);
     stages.push({
       stage: "5-defense-attestation-manifest",
-      status: "passed",
+      status: verification.overallPassed ? "passed" : "warn",
       headline: `Emitted ${
         manifestSigned ? "ed25519-signed" : "unsigned"
       } Counter-REA attestation manifest${
         manifestSigned ? "" : " (not ed25519-signed)"
-      } to ${manifestPath}`,
+      } to ${manifestPath}${verification.overallPassed ? "" : " (structural verification failed)"}`,
     });
   }
+
+  // The CLI exit code and the MCP `isError` flag key on `overallSuccess` alone.
+  // Stage 4 proves structural checks only, so a shield that refused to touch the
+  // artifact (`protectionSkipped`) must not leave that verdict true: every other
+  // consumer of the field already acts on it, and `bla protect` treats the same
+  // signal as a partial run (cli.ts).
+  //
+  // `protectionWarnings` deliberately stays out of this verdict. `harden.ts`
+  // counts a member as hardened from the per-artifact defend report, and an
+  // advisory warning (a dropped browser binding, a sibling glob that stopped at
+  // its limit) is not a refusal to protect anything.
+  const protectionPartial = protection.protectionSkipped !== undefined;
 
   return {
     blaVersion: BLA_IDENTITY.version,
@@ -376,8 +430,15 @@ export function defendTarget(
     intensity,
     weaveDecoys: options.weaveDecoys === true,
     selfSeal: protection.selfSeal === true,
+    browserSelfSeal: protection.browserSelfSealEnabled === true,
+    ...(protection.browserSelfSealMode !== undefined
+      ? { browserSelfSealMode: protection.browserSelfSealMode }
+      : {}),
+    ...(protection.browserSelfSealSkipped !== undefined
+      ? { browserSelfSealSkipped: protection.browserSelfSealSkipped }
+      : {}),
     sidecarEntangle: protection.sidecarEntangle === true,
-    overallSuccess: verification.overallPassed,
+    overallSuccess: verification.overallPassed && !protectionPartial,
     overallSuccessScope: "hardening-and-structural-checks",
     runtimeEquivalence: verification.runtimeEquivalence,
     stages,

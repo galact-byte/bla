@@ -9,7 +9,7 @@ import type { BenchmarkReport, ShowcaseCaseResult } from "../core/types.js";
 import { getDatabaseSyncClass, isNodeSqliteAvailable } from "../core/sqlite-runtime.js";
 import { packAsarBuffer, unpackAsarBuffer } from "../shields/formats/asar.js";
 import { buildSampleSqliteDatabase } from "../shields/formats/sqlite.js";
-import { buildSafetensorsBuffer, validateSafetensorsBuffer } from "../shields/formats/model.js";
+import { buildSafetensorsBuffer, inspectModelBuffer, validateSafetensorsBuffer } from "../shields/formats/model.js";
 import { buildMappedGoFlutterElfFixture } from "../shields/formats/go-flutter-exhaustion.js";
 import { inspectAndroidDex } from "../shields/formats/mobile-game.js";
 import { inspectErlangBeam } from "../shields/formats/erlang-beam.js";
@@ -317,6 +317,7 @@ export async function runShowcaseBenchmark(
   const tempDir = mkdtempSync(join(tmpdir(), "bla-benchmark-"));
   const seed = options.seed ?? BENCHMARK_SHOWCASE_SEED;
   const cases: ShowcaseCaseResult[] = [];
+  const skippedCaseIds: string[] = [];
 
   try {
     // 1. DX-Ball Sound-Pan Calculation
@@ -477,8 +478,11 @@ export async function runShowcaseBenchmark(
 
     // 6. Local SQLite 3 Entitlement Database (.sqlite)
     // Degrade gracefully on Node < 22.13 / --no-experimental-sqlite: skip this target
-    // rather than hard-failing the entire Counter-REA showcase.
-    if (isNodeSqliteAvailable()) {
+    // rather than hard-failing the entire Counter-REA showcase. Record the skip so
+    // a 15-target run cannot wear the verdict of the advertised 16-target suite.
+    if (!isNodeSqliteAvailable()) {
+      skippedCaseIds.push("sqlite-db");
+    } else {
       const dbPath = join(tempDir, "entitlements.sqlite");
       const outDbPath = join(tempDir, "entitlements.shielded.sqlite");
       writeFileSync(dbPath, buildSampleSqliteDatabase());
@@ -829,12 +833,17 @@ export async function runShowcaseBenchmark(
       const protectedGguf = readFileSync(outGgufPath);
       const layout = parseGgufLayout(protectedGguf);
       const description = layout ? readGgufStringKv(protectedGguf, layout, "general.description") : null;
+      const ggufInfo = inspectModelBuffer(protectedGguf);
+      const afterAudit = auditTarget(outGgufPath);
       const functionalOk =
         layout !== null &&
         layout.tensorCount === 0n &&
         layout.kvCount > 0n &&
         typeof description === "string" &&
-        description.startsWith("[BLA-MODEL-SHIELD]");
+        description.length > 0 &&
+        ggufInfo.validModel &&
+        ggufInfo.blaProtected &&
+        afterAudit.protectionStatus === "BLA_PROTECTED";
       cases.push(buildCaseResult("gguf-model", "GGUF Model Metadata (.gguf)", "REA inspect_model_artifact (GGUF)", res, functionalOk));
     }
 
@@ -846,11 +855,17 @@ export async function runShowcaseBenchmark(
   const totalAfterTokens = cases.reduce((acc, c) => acc + c.after.estimatedTokens, 0);
   const totalBeforeCost = cases.reduce((acc, c) => acc + c.before.estimatedCostUsd, 0);
   const totalAfterCost = cases.reduce((acc, c) => acc + c.after.estimatedCostUsd, 0);
+  const failedCaseIds = cases.filter((c) => !c.functionalCheckPassed).map((c) => c.id);
+  const suiteComplete = skippedCaseIds.length === 0;
 
   return {
     timestamp: new Date().toISOString(),
     blaVersion: BLA_IDENTITY.version,
     cases,
+    overallPassed: failedCaseIds.length === 0 && suiteComplete,
+    failedCaseIds,
+    skippedCaseIds,
+    suiteComplete,
     aggregateTokenMultiplier: Number((totalAfterTokens / Math.max(1, totalBeforeTokens)).toFixed(1)),
     aggregateCostMultiplier: Number((totalAfterCost / Math.max(0.01, totalBeforeCost)).toFixed(1)),
   };

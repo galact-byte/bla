@@ -145,20 +145,20 @@ BLA separa le proiezioni modellate dalle misurazioni reali. Di seguito sono ripo
 | **4. Kernel crittografico WebAssembly (.wasm)** (`wasm`) | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ Superato |
 | **5. Binario nativo ELF64 Rust/Go/Electron/Dart** (`native-elf`) | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ Superato |
 | **6. Database SQLite locale dei diritti (.sqlite)** (`sqlite`) | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ Superato |
-| **7. Modello di IA edge proprietario (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ Superato |
+| **7. Modello di IA edge proprietario (.safetensors)** (`model-safetensors`) | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ Superato |
 | **8. Bytecode Android Dalvik (classes.dex)** (`android-dex`) | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ Superato |
 | **9. PropertyList di bundle Apple (Info.plist)** (`apple-plist`) | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ Superato |
-| **10. Assembly gestito CLR .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ Superato |
+| **10. Assembly gestito CLR .NET (.dll)** (`dotnet-managed`) | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ Superato |
 | **11. Modulo Erlang/OTP BEAM (.beam)** (`erlang-beam`) | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ Superato |
 | **12. Bytecode di contratto EVM (metadati Solidity)** (`evm-bytecode`) | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ Superato |
 | **13. Cattura di rete libpcap (.pcap)** (`pcap-capture`) | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ Superato |
-| **14. Modulo testo NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ Superato |
+| **14. Modulo testo NVIDIA PTX (.ptx)** (`gpu-ptx`) | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ Superato |
 | **15. Tabella di stringhe dei diritti JavaScript (.js)** (`javascript`) | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ Superato |
-| **16. Metadati di modello GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ Superato |
+| **16. Metadati di modello GGUF (.gguf)** (`model-gguf`) | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ Superato |
 
 ### Overhead ingegneristico (misurato)
 
-Su un fixture JS di 21 moduli (61,142 B di sorgente), un benchmark A/B interlacciato (PR [#344](https://github.com/qybaihe/bla/pull/344)) ha ridotto il tempo di build p50 del 36.3% con `bankrupt` (2,169.73 → 1,381.48 ms) e del 35.9% con `balanced` (981.79 → 628.92 ms), con output identico byte per byte. L'avvio + l'esecuzione del processo hanno misurato 52.5 ms senza protezione contro 64.6 ms con `balanced` (rapporto appaiato 1.16×) e 63.9 ms con `bankrupt` (1.32×) — circa 11–12 ms di costo una tantum del preambolo per processo CLI di breve durata. La dimensione dell'artefatto emesso era di 5,000,060 B (81.8×). La CI esegue 249 file di test (1,725+ test) su Ubuntu (Node 22.23.4 & 24), macOS (Node 24) e Windows (Node 24). Riproduci i numeri di build con:
+Su un fixture JS di 21 moduli (61,142 B di sorgente), un benchmark A/B interlacciato (PR [#344](https://github.com/qybaihe/bla/pull/344)) ha ridotto il tempo di build p50 del 36.3% con `bankrupt` (2,169.73 → 1,381.48 ms) e del 35.9% con `balanced` (981.79 → 628.92 ms), con output identico byte per byte. L'avvio + l'esecuzione del processo hanno misurato 52.5 ms senza protezione contro 64.6 ms con `balanced` (rapporto appaiato 1.16×) e 63.9 ms con `bankrupt` (1.32×) — circa 11–12 ms di costo una tantum del preambolo per processo CLI di breve durata. La dimensione dell'artefatto emesso era di 5,000,060 B (81.8×). Riproduci i numeri di build con:
 
 ```bash
 node scripts/bench-harden.mjs --intensity=bankrupt --runs=5
@@ -216,7 +216,7 @@ Mai. Tutte le operazioni vengono eseguite 100% in locale sulla tua macchina.
 ## Documentazione
 
 - [Installazione e configurazione degli agenti](../installation.md)
-- [CLI e catalogo dei 31 strumenti MCP](../cli-and-mcp.md)
+- [CLI e catalogo dei 32 strumenti MCP](../cli-and-mcp.md)
 - [Matrice tecnica di difesa Counter-REA](../../.agents/skills/blind-llm-agents/references/counter-rea-matrix.md)
 - [Report empirico REA e valutazione Red-Blue](../redteam/empirical-rea-validation.md)
 - [Disclaimer](../../DISCLAIMER.md) · [Licenza MIT](../../LICENSE)

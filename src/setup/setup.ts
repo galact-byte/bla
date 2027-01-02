@@ -18,7 +18,7 @@ import {
   type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BLA_IDENTITY } from "../identity.js";
 import {
@@ -156,7 +156,10 @@ function hashMcpEntry(entry: McpServerRegistration): string {
 
 function isBlaOwnedMcpEntry(entry: McpServerRegistration): boolean {
   const executable = entry.command.trim().split(/[\\/]/).pop() ?? "";
-  if (["bla", "bla-agents", "bla-shield"].includes(executable.replace(/\.cmd$/i, ""))) {
+  if (
+    ["bla", "bla-agents", "bla-shield"].includes(executable.replace(/\.cmd$/i, "")) &&
+    entry.args[0] === "mcp"
+  ) {
     return true;
   }
   // Only infer ownership from the package npx actually launches. A substring
@@ -225,8 +228,11 @@ function writeFileAtomicSync(
 ): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
+  const existing = lstatSync(targetPath, { throwIfNoEntry: false });
+  // Only a regular file carries a meaningful permission mode. A symlink's
+  // lstat mode is 0o777 and must not become the new file's mode.
   const mode = options.mode ??
-    (lstatSync(targetPath, { throwIfNoEntry: false })?.mode ?? (0o666 & ~process.umask()));
+    (existing?.isFile() ? existing.mode : (0o666 & ~process.umask()));
   const tmpPath = `${targetPath}.bla-tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
   const fd = openSync(tmpPath, "wx", 0o600);
   try {
@@ -251,6 +257,44 @@ function writeFileAtomicSync(
     }
     throw err;
   }
+}
+
+/**
+ * Returns the first symlinked ancestor or non-regular leaf on the way from
+ * `rootDir` to a skill file, so setup never writes skill content through a
+ * hostile link.
+ */
+function unsafeSkillWritePath(rootDir: string, targetPath: string): string | undefined {
+  const root = resolve(rootDir);
+  const abs = resolve(targetPath);
+  const rel = relative(root, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    const st = lstatSync(abs, { throwIfNoEntry: false });
+    return st && (st.isSymbolicLink() || !st.isFile()) ? abs : undefined;
+  }
+  const parts = rel.split(sep);
+  let current = root;
+  for (let i = 0; i < parts.length; i += 1) {
+    current = join(current, parts[i]!);
+    const st = lstatSync(current, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) return current;
+    const leaf = i === parts.length - 1;
+    if (leaf ? !st.isFile() : !st.isDirectory()) return current;
+  }
+  return undefined;
+}
+
+/**
+ * Anchor for the skill ancestor walk: `home` when the skill directory lives
+ * under it, otherwise the client's own config root (for example `CODEX_HOME`,
+ * which places the Codex skill directory outside `home`).
+ */
+function skillWalkRoot(home: string, client: AgentClientDefinition): string {
+  const homeResolved = resolve(home);
+  const rel = relative(homeResolved, resolve(client.skillDirectory));
+  if (!rel.startsWith("..") && !isAbsolute(rel)) return homeResolved;
+  return dirname(client.configPath);
 }
 
 export function getInstallManifestPath(home: string = homedir()): string {
@@ -502,6 +546,43 @@ export function runSetup(options: SetupRunOptions = {}): SetupRunResult {
     const backupPathCandidate = `${client.configPath}.bla-backup`;
     const skillDirectoryExistedBefore = existsSync(client.skillDirectory);
     const skillExistedBefore = existsSync(skillPath);
+
+    const skillTargets = [
+      skillPath,
+      ...supportSkillFiles.map((file) =>
+        join(client.skillDirectory, ...file.relativePath.split("/")),
+      ),
+    ];
+    let unsafeSkillTarget: string | undefined;
+    try {
+      const walkRoot = skillWalkRoot(home, client);
+      unsafeSkillTarget = skillTargets
+        .map((target) => unsafeSkillWritePath(walkRoot, target))
+        .find((hit) => hit !== undefined);
+    } catch (err) {
+      // An unreadable ancestor fails this client closed instead of aborting
+      // setup for every other selected client.
+      unsafeSkillTarget = `${client.skillDirectory} (${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (unsafeSkillTarget !== undefined) {
+      anyError = true;
+      completedActions.push({
+        clientId: client.id,
+        displayName: client.displayName,
+        format: client.format,
+        configPath: client.configPath,
+        backupPath: null,
+        skillPath,
+        mcpCommand,
+        mcpArgs,
+        clientDetected: client.detected,
+        selectionSource,
+        status: "error",
+        applied: false,
+        error: `Refusing to write skill through a symlink or non-regular path '${unsafeSkillTarget}'`,
+      });
+      continue;
+    }
 
     let configSnapshot: ConfigSnapshot | null;
     try {
@@ -909,19 +990,17 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
       }
     }
 
-    // If MCP removal succeeded (or config had no conflicting BLA entry), check skill removal
-    const canRemoveManifestRecord = !conflictReason && !errorMsg;
-    if (canRemoveManifestRecord && manifestRecord) {
-      delete remainingManifestClients[client.id];
-    }
-
     // A skill may be shared by several clients. Delete it only after every
     // manifest owner has been successfully unregistered, including clients
-    // selected for this same run whose removal has not yet succeeded.
-    // A failed removal also leaves the current client's manifest record intact.
-    const stillOwnedByManifestClient = Object.values(remainingManifestClients).some(
-      (rec) => rec.skillPath === skillPath,
-    );
+    // selected for this same run whose removal has not yet succeeded. This
+    // client still owns the skill while its own removal failed, so its record
+    // keeps the skill alive in that case.
+    const clientRemovalSucceeded = !conflictReason && !errorMsg;
+    const stillOwnedByManifestClient =
+      (manifestRecord !== undefined && !clientRemovalSucceeded) ||
+      Object.entries(remainingManifestClients).some(
+        ([ownerId, rec]) => ownerId !== client.id && rec.skillPath === skillPath,
+      );
 
     if (!stillOwnedByManifestClient && existsSync(skillPath)) {
       try {
@@ -968,6 +1047,22 @@ export function runUninstall(options: UninstallRunOptions = {}): UninstallRunRes
           errorMsg ??
           `Failed to inspect or remove skill '${skillPath}': ${err instanceof Error ? err.message : String(err)}`;
       }
+    }
+
+    // Drop the ownership record only when nothing was left behind. When the
+    // skill file was preserved (the user edited it) and no other client still
+    // owns it, the manifest must keep saying that BLA wrote it: otherwise the
+    // file becomes an orphan that no later setup or uninstall can manage. A
+    // skill shared with another client stays covered by that client's record.
+    const skillStillPresent = existsSync(skillPath);
+    const otherOwnerRemains = Object.entries(remainingManifestClients).some(
+      ([ownerId, rec]) => ownerId !== client.id && rec.skillPath === skillPath,
+    );
+    const canRemoveManifestRecord =
+      clientRemovalSucceeded &&
+      (!skillStillPresent || skillRemoved || otherOwnerRemains);
+    if (canRemoveManifestRecord && manifestRecord) {
+      delete remainingManifestClients[client.id];
     }
 
     if (mcpRemoved) {

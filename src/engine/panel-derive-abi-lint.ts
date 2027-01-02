@@ -21,8 +21,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { parse } from "@babel/parser";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, basename, join, relative, resolve } from "node:path";
 import { findSiblingSealSidecars } from "./seal-commitment-lint.js";
 import { withoutKnownBlaOutputs } from "../core/output-registry.js";
 
@@ -32,7 +33,9 @@ export type PanelDeriveFindingId =
   | "stable-panel-derive-global"
   | "stable-local-derive"
   | "classic-fnv-prime-literal"
-  | "panel-token-sha-oracle";
+  | "panel-token-sha-oracle"
+  | "panel-derive-input-oversized"
+  | "panel-derive-walk-truncated";
 
 export type PanelDeriveSeverity = "warning" | "error";
 
@@ -117,11 +120,23 @@ export function panelLocalDeriveReplacementName(seedRoot: string, original: stri
   return `_blaPdLocal_${hex}`;
 }
 
-function siblingSealHasPanelTokenSha(filePath: string | undefined): boolean {
+/** Sibling seal sidecars are small JSON files; never allocate one whole. */
+const MAX_SIBLING_SEAL_BYTES = 1024 * 1024;
+
+function siblingSealHasPanelTokenSha(
+  filePath: string | undefined,
+  notes?: string[],
+): boolean {
   if (!filePath || filePath === "<memory>") return false;
   try {
     const dir = dirname(resolve(filePath));
     for (const sealPath of findSiblingSealSidecars(dir)) {
+      const st = statSync(sealPath, { throwIfNoEntry: false });
+      if (!st?.isFile()) continue;
+      if (st.size > MAX_SIBLING_SEAL_BYTES) {
+        noteOnce(notes ?? [], `sibling seal ${basename(sealPath)} is larger than ${MAX_SIBLING_SEAL_BYTES} bytes and was not read`);
+        continue;
+      }
       const body = readFileSync(sealPath, "utf8");
       if (PANEL_TOKEN_SHA.test(body)) return true;
     }
@@ -134,6 +149,7 @@ function siblingSealHasPanelTokenSha(filePath: string | undefined): boolean {
 export function lintPanelDeriveAbiSource(
   source: string,
   options: { readonly path?: string } = {},
+  notes?: string[],
 ): PanelDeriveAbiReport {
   const pathLabel = options.path ?? "<memory>";
   const truncated = source.length > 500_000;
@@ -188,6 +204,7 @@ export function lintPanelDeriveAbiSource(
   const hasPanelTokenSha = PANEL_TOKEN_SHA.test(text);
   const siblingOracle = siblingSealHasPanelTokenSha(
     pathLabel.includes("#") ? pathLabel.replace(/#.*$/, "") : pathLabel,
+    notes,
   );
   const hasLocalDerive = localSymbols.size > 0;
   if ((hasPanelTokenSha && hasLocalDerive) || (hasLocalDerive && siblingOracle)) {
@@ -244,12 +261,58 @@ export function lintPanelDeriveAbiSource(
   };
 }
 
-export function lintPanelDeriveAbiFile(filePath: string): PanelDeriveAbiReport {
+/**
+ * A file past this ceiling is not read at all: the gate must never materialise a
+ * multi-GB bundle just to lint a 500k-character window.
+ */
+const MAX_PANEL_INPUT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A file past the read ceiling was never inspected. The gate cannot clear it,
+ * so it says so instead of reading the whole file to lint its window.
+ */
+function buildOversizedInputReport(abs: string, bytes: number): PanelDeriveAbiReport {
+  return {
+    schema: PANEL_DERIVE_ABI_SCHEMA,
+    path: abs,
+    findings: [
+      {
+        id: "panel-derive-input-oversized",
+        severity: "warning",
+        summary:
+          `Panel-derive lint did not inspect ${abs}: it is ${bytes} bytes, past the ` +
+          `${MAX_PANEL_INPUT_BYTES}-byte read ceiling, so no derive oracle was examined.`,
+        evidence: `${bytes} bytes > ${MAX_PANEL_INPUT_BYTES} bytes`,
+      },
+    ],
+    looksExposed: false,
+    shouldRewriteOrRefuse: false,
+    shouldRefuseBankrupt: false,
+    oneLineAdvice:
+      `WARNING: panel-derive-abi lint did not inspect this file (${bytes} bytes is past the ` +
+      `${MAX_PANEL_INPUT_BYTES}-byte read ceiling); split it or lint it directly before treating the artifact as clean.`,
+    stableSymbols: [],
+    localDeriveSymbols: [],
+    truncated: true,
+  };
+}
+
+export function lintPanelDeriveAbiFile(
+  filePath: string,
+  notes?: string[],
+): PanelDeriveAbiReport {
   const abs = resolve(filePath);
-  if (!existsSync(abs)) {
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
     throw new Error(`panel-derive-abi target not found: ${abs}`);
   }
-  return lintPanelDeriveAbiSource(readFileSync(abs, "utf8"), { path: abs });
+  if (!stats.isFile()) {
+    throw new Error(`panel-derive-abi target is not a regular file: ${abs}`);
+  }
+  if (stats.size > MAX_PANEL_INPUT_BYTES) {
+    return buildOversizedInputReport(abs, stats.size);
+  }
+  return lintPanelDeriveAbiSource(readFileSync(abs, "utf8"), { path: abs }, notes);
 }
 
 export interface PanelDeriveRewriteResult {
@@ -287,18 +350,91 @@ export function rewriteStablePanelDeriveSymbols(
       to: panelLocalDeriveReplacementName(seedRoot, "deriveLocal"),
     });
   }
-  // Replace longer names first to avoid partial overlap (none expected, but safe).
+  // SF-18: rewrite identifiers only, at exact Babel token offsets, applied
+  // back-to-front so earlier offsets stay valid. String literals and comments
+  // carrying the same spelling are data, not ABI, and survive byte-exact.
+  // `deriveLocal` keeps its extra guard: a preceding dot is a property access
+  // on some other object and must never be renamed.
+  const byFrom = new Map(renames.map((r) => [r.from, r.to]));
   let code = source;
-  for (const { from, to } of [...renames].sort((a, b) => b.from.length - a.from.length)) {
-    if (from === "deriveLocal") {
-      // Word-boundary safe replace for the local identifier. A preceding dot is
-      // a property access on some other object — legal alongside a local
-      // function of the same name — and renaming it would change the program's
-      // behavior instead of just hiding the stable ABI.
-      code = code.replace(/(?<![\w$.])deriveLocal\b/g, to);
-    } else {
-      code = code.split(from).join(to);
+  try {
+    const ast = parse(source, {
+      sourceType: "unambiguous",
+      allowReturnOutsideFunction: true,
+      errorRecovery: true,
+      plugins: ["decorators-legacy"],
+    });
+    const edits: { readonly start: number; readonly end: number; readonly to: string }[] = [];
+    const seenSpans = new Set<string>();
+    const isNonComputedKey = (type: unknown, parent: Record<string, unknown> | null, key: string | null): boolean =>
+      parent !== null &&
+      key === "key" &&
+      parent.computed !== true &&
+      (type === "ObjectProperty" ||
+        type === "ObjectMethod" ||
+        type === "ClassProperty" ||
+        type === "ClassMethod" ||
+        type === "TSPropertySignature" ||
+        type === "TSMethodSignature");
+    const visit = (
+      node: unknown,
+      parent: Record<string, unknown> | null,
+      key: string | null,
+      grandparent: Record<string, unknown> | null,
+    ): void => {
+      if (node === null || typeof node !== "object") return;
+      const rec = node as Record<string, unknown>;
+      if (rec.type === "Identifier" && typeof rec.name === "string" && typeof rec.start === "number" && typeof rec.end === "number") {
+        const to = byFrom.get(rec.name);
+        if (to !== undefined) {
+          const start = rec.start;
+          const before = start > 0 ? source[start - 1] : "";
+          const isPropertyAccess = before === ".";
+          let replacement: string | null = to;
+          if (isNonComputedKey(parent?.type, parent, key)) {
+            replacement = null;
+          } else if (parent?.type === "ObjectProperty" && parent.shorthand === true && key === "value") {
+            // `{ deriveLocal }` -> `{ deriveLocal: <renamed> }`: keep the
+            // external property key, rename the local binding.
+            replacement = `${rec.name}: ${to}`;
+          } else if (
+            parent?.type === "AssignmentPattern" &&
+            key === "left" &&
+            grandparent?.type === "ObjectProperty" &&
+            grandparent.shorthand === true &&
+            grandparent.value === parent
+          ) {
+            // `const { deriveLocal = fallback } = api` -> keep the key.
+            replacement = `${rec.name}: ${to}`;
+          } else if (rec.name === "deriveLocal" && isPropertyAccess) {
+            replacement = null;
+          }
+          const span = `${start}:${rec.end}`;
+          if (replacement !== null && !seenSpans.has(span)) {
+            seenSpans.add(span);
+            edits.push({ start, end: rec.end, to: replacement });
+          }
+        }
+      }
+      for (const [childKey, value] of Object.entries(rec)) {
+        if (value === null || typeof value !== "object") continue;
+        if (Array.isArray(value)) {
+          for (const child of value) visit(child, rec, null, parent);
+        } else {
+          visit(value, rec, childKey, parent);
+        }
+      }
+    };
+    visit(ast.program ?? ast, null, null, null);
+    edits.sort((a, b) => b.start - a.start);
+    for (const edit of edits) {
+      code = code.slice(0, edit.start) + edit.to + code.slice(edit.end);
     }
+    if (edits.length === 0) return { code: source, rewrote: false, renames: [] };
+  } catch {
+    // Unparseable source: fall back to no rewrite (fail-visible via lint) rather
+    // than corrupting text with a blind textual replace.
+    return { code: source, rewrote: false, renames: [] };
   }
   return { code, rewrote: true, renames };
 }
@@ -351,19 +487,63 @@ const PANEL_JS_EXT = /\.(?:[cm]?[jt]s|tsx?|html?)$/i;
 const PANEL_MAX_FILES = 64;
 const PANEL_MAX_DEPTH = 8;
 
-function walkPanelCandidates(dir: string, depth: number, out: string[]): void {
-  if (out.length >= PANEL_MAX_FILES || depth > PANEL_MAX_DEPTH) return;
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds: a file cap, a depth cap or an
+ * unreadable directory each mean the inventory is incomplete, and an empty
+ * finding list must not read as a clean gate.
+ */
+function buildWalkGapReport(abs: string, notes: readonly string[]): PanelDeriveAbiReport {
+  return {
+    schema: PANEL_DERIVE_ABI_SCHEMA,
+    path: abs,
+    findings: [
+      {
+        id: "panel-derive-walk-truncated",
+        severity: "warning",
+        summary:
+          `Panel-derive discovery did not lint every candidate under ${abs}; the inventory is incomplete, so an empty finding list is not a clean scan.`,
+        evidence: notes.join("; ").slice(0, 400),
+      },
+    ],
+    looksExposed: false,
+    shouldRewriteOrRefuse: false,
+    shouldRefuseBankrupt: false,
+    stableSymbols: [],
+    localDeriveSymbols: [],
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: panel-derive discovery is incomplete (${notes.length} cut-off(s)); raise the walk limits or ` +
+      "lint the remaining files directly before treating the tree as clean.",
+  };
+}
+
+function walkPanelCandidates(
+  dir: string,
+  depth: number,
+  out: string[],
+  notes: string[],
+): void {
+  if (depth > PANEL_MAX_DEPTH) {
+    noteOnce(notes, `walk stopped at the depth limit (${PANEL_MAX_DEPTH}) under ${dir}`);
+    return;
+  }
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    noteOnce(notes, `cannot read ${dir}: ${(error as Error).message}`);
     return;
   }
   for (const entry of entries) {
-    if (out.length >= PANEL_MAX_FILES) return;
+    // Collect one past the cap so the caller can prove more candidates existed.
+    if (out.length > PANEL_MAX_FILES) return;
     if (entry.isDirectory()) {
       if (PANEL_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
-      walkPanelCandidates(join(dir, entry.name), depth + 1, out);
+      walkPanelCandidates(join(dir, entry.name), depth + 1, out, notes);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -388,7 +568,23 @@ export function discoverAndLintPanelDerive(
     return [lintPanelDeriveAbiFile(abs)];
   }
   const candidates: string[] = [];
-  walkPanelCandidates(abs, 0, candidates);
-  // Hardened output is decoys by design; lint what it was built from.
-  return withoutKnownBlaOutputs(candidates).map((p) => lintPanelDeriveAbiFile(p));
+  const notes: string[] = [];
+  walkPanelCandidates(abs, 0, candidates, notes);
+  if (candidates.length > PANEL_MAX_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${PANEL_MAX_FILES})`);
+    candidates.length = PANEL_MAX_FILES;
+  }
+  // Hardened output is decoys by design; lint what it was built from. A single
+  // unreadable candidate is a coverage gap to report, not a reason to abort the
+  // whole scan (an empty result must not read as a clean gate).
+  const reports: PanelDeriveAbiReport[] = [];
+  for (const p of withoutKnownBlaOutputs(candidates)) {
+    try {
+      reports.push(lintPanelDeriveAbiFile(p, notes));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, p) || p}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildWalkGapReport(abs, notes));
+  return reports;
 }

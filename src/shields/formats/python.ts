@@ -20,6 +20,7 @@ import {
   type PythonToken,
 } from "./python-ast-weave.js";
 import { validatePythonPycRoot, weavePythonPycBuffer } from "./python-pyc-weave.js";
+import { layoutForPycMagic } from "./python-pyc-weave.js";
 import { SELF_DIGEST_PLACEHOLDER } from "../runtime/self-seal.js";
 
 export { InvalidPythonSourceError };
@@ -732,7 +733,12 @@ function decodePlainPythonStringLiteral(raw: string, prefixLength: number): stri
     } else if (next >= "0" && next <= "7") {
       let oct = next;
       while (oct.length < 3 && body[i + 1] >= "0" && body[i + 1] <= "7") oct += body[++i];
-      out += String.fromCodePoint(parseInt(oct, 8) & 0xff);
+      // A `str` octal escape yields the code point itself (up to 0o777), not a
+      // single byte: `"\777"` is U+01FF and `"\400"` is U+0100. The `& 0xff`
+      // truncation below is only correct for a *bytes* literal, which this
+      // decoder never sees, so it silently corrupted \400-\777 into the wrong
+      // character while still counting the literal as encoded.
+      out += String.fromCodePoint(parseInt(oct, 8));
     } else if (next === "x" || next === "u" || next === "U") {
       const len = next === "x" ? 2 : next === "u" ? 4 : 8;
       const hex = body.slice(i + 1, i + 1 + len);
@@ -776,8 +782,10 @@ function encodePythonCustomerStrings(
     for (const t of annotationTokens(line.tokens)) skip.add(t);
   }
 
-  // CPython concatenates string literals separated only by whitespace/comments.
-  const significant = tokens.filter((t) => t.kind !== "comment" && t.kind !== "newline");
+  // CPython concatenates string literals separated only by whitespace/comments
+  // within the same logical line (`tokenizePythonSource` already omits newlines
+  // inside brackets and after backslash continuations).
+  const significant = tokens.filter((t) => t.kind !== "comment");
   const isEncodable = (t: PythonToken | undefined): t is PythonToken =>
     t !== undefined &&
     t.kind === "string" &&
@@ -799,13 +807,15 @@ function encodePythonCustomerStrings(
       if (decoded === null) break;
       run.push({ decoded });
       end = t.end;
-      encodedCount++;
       j++;
     }
     if (run.length === 0) continue;
     // Runs bordering an f-string / raw / bytes token participate in a mixed
     // implicit concatenation (`F"{x}" 'glue'` or `b"..." "..."`): leave them intact.
     if (significant[i - 1]?.kind === "string" || significant[j]?.kind === "string") continue;
+    // Count only after the run is accepted: an abandoned run (f-string / bytes
+    // neighbour) stays plaintext, so it must not appear in `stringsEncoded`.
+    encodedCount += run.length;
     // Fold implicitly concatenated plain literals into one call so the decoded AST
     // has the exact single `Constant` node Python compiles for `"a" "b"`.
     const combined = run.map((r) => r.decoded).join("");
@@ -815,7 +825,9 @@ function encodePythonCustomerStrings(
     for (let b = 0; b < plain.length; b++) {
       cipher[b] = plain[b]! ^ (((stateSeed ^ k) + b * 73) & 255);
     }
-    out += source.slice(cursor, token.start) + `${decodeFnName}("${cipher.toString("hex")}", ${k})`;
+    const prev = significant[i - 1];
+    const sep = prev?.kind === "name" && prev.end === token.start ? " " : "";
+    out += source.slice(cursor, token.start) + `${sep}${decodeFnName}("${cipher.toString("hex")}", ${k})`;
     cursor = end;
     i = j - 1;
   }
@@ -1012,16 +1024,16 @@ export function protectPythonSource(
           `        return True`,
           `    _sha256 = None`,
           `    try:`,
-          `        _sha256 = getattr(__import__("_hashlib"), "openssl_sha256", None)`,
+          `        _sha256 = getattr(${builtinsAlias}.__import__("_hashlib"), "openssl_sha256", None)`,
           `    except Exception:`,
           `        _sha256 = None`,
           `    if _sha256 is None:`,
           `        try:`,
-          `            _sha256 = getattr(__import__("_sha256"), "sha256", None)`,
+          `            _sha256 = getattr(${builtinsAlias}.__import__("_sha256"), "sha256", None)`,
           `        except Exception:`,
           `            _sha256 = None`,
           `    if _sha256 is None:`,
-          `        _sha256 = __import__("hashlib").sha256`,
+          `        _sha256 = ${builtinsAlias}.__import__("hashlib").sha256`,
           `    try:`,
           `        with open(_fp, "rb") as _fh:`,
           `            _raw = _fh.read()`,
@@ -1173,6 +1185,19 @@ export function inspectPythonPyc(bytes: Buffer): PythonPycInspectionSummary {
 
   const magicNumber = bytes.readUInt16LE(0);
   const pep552Flags = bytes.readUInt32LE(4);
+
+  // Reject unknown CPython magic numbers — prevents .pyc spoofing where any
+  // file with bytes 0x0d 0x0a at offsets 2-3 is falsely reported valid.
+  if (layoutForPycMagic(magicNumber) === null) {
+    return {
+      validPyc: false,
+      magicNumber,
+      pep552Flags,
+      extractedStrings: [],
+      blaProtected: false,
+    };
+  }
+
   const textView = bytes.subarray(16).toString("latin1");
   const matches = textView.match(/[A-Za-z0-9_[\]:/. -]{6,}/g) ?? [];
 

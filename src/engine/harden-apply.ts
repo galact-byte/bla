@@ -22,26 +22,33 @@
  *   that changed since (the project was rebuilt) is simply a new original.
  */
 
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   constants,
   copyFileSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { physicalPath } from "../core/output-path.js";
 import { resolveBlaStateRoot } from "../core/output-registry.js";
 import { readPackageRuntimeEntries } from "../core/dev-tooling.js";
+import { sanitizeTerminalText } from "../core/terminal-text.js";
+import type { HardenSmokeReport, SmokeCommandResult } from "../core/types.js";
 import {
   isMissingPath,
   lstatUnlinkedPath,
   realpathOnDisk,
   writeRawFileAtomicSync,
 } from "./protector.js";
+import { sha256File } from "./run-evidence.js";
 
 export const HARDEN_APPLY_STATE_SCHEMA = "bla-apply-state/v1" as const;
 const STATE_FILE_NAME = "apply-state.json";
@@ -90,6 +97,18 @@ export interface HardenApplyReport {
   readonly removed?: readonly string[];
   /** Files `restore` left alone because they changed after the promotion. */
   readonly skippedModified?: readonly string[];
+  /**
+   * `restore` could not put every original back (a file changed after apply), so
+   * it kept the backup generation instead of deleting it. The originals of the
+   * files listed in `skippedModified` live only there.
+   */
+  readonly backupsKept?: boolean;
+  /**
+   * `harden --restore --dry-run`: files the preview could not inspect (not a
+   * regular file, or unreadable). The real restore fails on these, so they are
+   * never folded into `skippedModified` or left out of the report.
+   */
+  readonly unreadable?: readonly string[];
   /** Hardened files that are source code, not build output (refusal detail). */
   readonly sourceFiles?: readonly string[];
   /** Where the originals are kept (outside the project). */
@@ -105,7 +124,11 @@ export interface HardenApplyCandidate {
 
 function sha256OfFile(path: string): string {
   requireFile(path);
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+  // Chunked through the shared helper: `apply` hashes every promoted file twice
+  // (mirror output and destination), and a multi-gigabyte build output must not be
+  // buffered whole to compute a digest (the same rule applied to the output
+  // registry, manifests and release plans).
+  return sha256File(path);
 }
 
 function toPosix(path: string): string {
@@ -232,17 +255,73 @@ function removeTree(path: string): void {
 
 const APPLY_LOCK_OWNER = "owner.json";
 
-function lockOwnerPid(lockPath: string): number | undefined {
+interface ApplyLockOwner {
+  readonly pid?: number;
+  readonly token?: string;
+}
+
+function readLockOwner(lockPath: string): ApplyLockOwner | undefined {
   try {
     const owner = JSON.parse(readFileSync(join(lockPath, APPLY_LOCK_OWNER), "utf8")) as {
       pid?: unknown;
+      token?: unknown;
     };
-    return typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid > 0
-      ? owner.pid
-      : undefined;
+    const pid =
+      typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid > 0
+        ? owner.pid
+        : undefined;
+    const token =
+      typeof owner.token === "string" && owner.token.length > 0 ? owner.token : undefined;
+    if (pid === undefined && token === undefined) return undefined;
+    return {
+      ...(pid !== undefined ? { pid } : {}),
+      ...(token !== undefined ? { token } : {}),
+    };
   } catch {
     return undefined;
   }
+}
+
+function lockOwnerPid(lockPath: string): number | undefined {
+  return readLockOwner(lockPath)?.pid;
+}
+
+function describeLockOwner(lockPath: string): string {
+  const ownerPid = lockOwnerPid(lockPath);
+  return ownerPid === undefined
+    ? "The lock has no owner record (an older BLA run); check the saved backups before removing it."
+    : lockOwnerIsGone(ownerPid)
+      ? `The recorded owner process ${ownerPid} has exited; re-run with --clear-stale-lock after checking the saved backups.`
+      : `It is owned by live process ${ownerPid}.`;
+}
+
+interface ApplyLockIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/**
+ * Directory identity of the lock this process just published. If an external
+ * actor removes or corrupts `owner.json` mid-transaction, the inode still
+ * tells our own lock apart from a replacement so release does not strand a
+ * lock that `--clear-stale-lock` would then refuse as unowned. Filesystems
+ * that report `ino === 0` (some Windows volumes) carry no identity and
+ * disable the fallback.
+ */
+function lockDirectoryIdentity(lockPath: string): ApplyLockIdentity | undefined {
+  try {
+    const stats = lstatSync(lockPath);
+    if (!stats.isDirectory() || stats.ino === 0) return undefined;
+    return { dev: stats.dev, ino: stats.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+function isSameLockDirectory(lockPath: string, identity: ApplyLockIdentity | undefined): boolean {
+  if (identity === undefined) return false;
+  const current = lockDirectoryIdentity(lockPath);
+  return current !== undefined && current.dev === identity.dev && current.ino === identity.ino;
 }
 
 function lockOwnerIsGone(pid: number): boolean {
@@ -254,13 +333,125 @@ function lockOwnerIsGone(pid: number): boolean {
   }
 }
 
-function acquireApplyLock(lockPath: string): void {
-  mkdirSync(lockPath, { mode: 0o700 });
-  writeFileSync(
-    join(lockPath, APPLY_LOCK_OWNER),
-    JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
-    "utf8",
+function acquireApplyLock(lockPath: string): string {
+  // Build the lock directory with its owner record inside a private staging
+  // directory, then rename it into place. The visible lock is therefore owned
+  // from its first instant; a crash can no longer leave an unowned lock that
+  // --clear-stale-lock refuses to recover.
+  const token = randomBytes(16).toString("hex");
+  const staging = join(
+    dirname(lockPath),
+    `.${basename(lockPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
   );
+  mkdirSync(staging, { mode: 0o700 });
+  try {
+    writeFileSync(
+      join(staging, APPLY_LOCK_OWNER),
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    if (existsSync(lockPath)) {
+      const exists = new Error(`Lock already exists: ${lockPath}`) as NodeJS.ErrnoException;
+      exists.code = "EEXIST";
+      throw exists;
+    }
+    try {
+      renameSync(staging, lockPath);
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      // Windows reports a rename onto an existing directory as EPERM/EACCES;
+      // treat it as contention so the caller reads the existing owner record.
+      if (err.code !== "EEXIST" && existsSync(lockPath)) err.code = "EEXIST";
+      throw err;
+    }
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+  return token;
+}
+
+function acquireApplyTransactionGuard(
+  stateDirectory: string,
+  options: { readonly clearStaleLock?: boolean },
+): () => void {
+  lstatUnlinkedPath(stateDirectory);
+  mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+  const lockPath = join(stateDirectory, APPLY_LOCK_NAME);
+  lstatUnlinkedPath(lockPath);
+  let lockToken: string;
+  try {
+    lockToken = acquireApplyLock(lockPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const observed = readLockOwner(lockPath);
+    const ownerPid = observed?.pid;
+    if (
+      options.clearStaleLock === true &&
+      ownerPid !== undefined &&
+      lockOwnerIsGone(ownerPid)
+    ) {
+      // Quarantine by atomic rename instead of unlink-then-acquire: two
+      // clearers racing on the same stale lock can only move it once. Verify
+      // the moved record is still the owner we inspected before discarding it;
+      // if a fresh owner slipped in between the read and the rename, put its
+      // lock back and report contention instead of deleting a live lock.
+      const quarantine = join(
+        stateDirectory,
+        `.${basename(lockPath)}.stale-${process.pid}-${randomBytes(6).toString("hex")}`,
+      );
+      try {
+        renameSync(lockPath, quarantine);
+      } catch (renameError) {
+        throw new Error(
+          `Another apply or restore owns ${lockPath}. The stale lock changed while it was being cleared; retry.`,
+          { cause: renameError },
+        );
+      }
+      const moved = readLockOwner(quarantine);
+      if (moved?.token !== observed?.token || moved?.pid !== observed?.pid) {
+        try {
+          if (!existsSync(lockPath)) renameSync(quarantine, lockPath);
+        } catch {
+          /* leave the quarantined lock for manual recovery */
+        }
+        throw new Error(
+          `Another apply or restore owns ${lockPath}. The lock changed while a stale lock was being cleared; retry.`,
+        );
+      }
+      rmSync(quarantine, { recursive: true, force: true });
+      try {
+        lockToken = acquireApplyLock(lockPath);
+      } catch (acquireError) {
+        if ((acquireError as NodeJS.ErrnoException).code !== "EEXIST") throw acquireError;
+        throw new Error(
+          `Another apply or restore owns ${lockPath}. ${describeLockOwner(lockPath)}`,
+          { cause: acquireError },
+        );
+      }
+    } else {
+      throw new Error(`Another apply or restore owns ${lockPath}. ${describeLockOwner(lockPath)}`, {
+        cause: error,
+      });
+    }
+  }
+  const lockIdentity = lockDirectoryIdentity(lockPath);
+  return () => {
+    // Only the owner that published this lock may remove it; if the lock was
+    // replaced while the action ran, leave the new owner's lock intact. A
+    // readable token always decides; only when owner.json is missing or
+    // unreadable do we fall back to the directory inode captured at acquire,
+    // so an externally deleted or corrupted owner record does not strand our
+    // own lock as permanently unowned.
+    const current = readLockOwner(lockPath);
+    if (current?.token !== undefined) {
+      if (current.token === lockToken) rmSync(lockPath, { recursive: true, force: true });
+      return;
+    }
+    if (isSameLockDirectory(lockPath, lockIdentity)) {
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+  };
 }
 
 /**
@@ -273,32 +464,29 @@ export function withApplyTransaction<T>(
   action: () => T,
   options: { readonly clearStaleLock?: boolean } = {},
 ): T {
-  lstatUnlinkedPath(stateDirectory);
-  mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
-  const lockPath = join(stateDirectory, APPLY_LOCK_NAME);
-  lstatUnlinkedPath(lockPath);
-  try {
-    acquireApplyLock(lockPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const ownerPid = lockOwnerPid(lockPath);
-    if (options.clearStaleLock === true && ownerPid !== undefined && lockOwnerIsGone(ownerPid)) {
-      rmSync(lockPath, { recursive: true, force: true });
-      acquireApplyLock(lockPath);
-    } else {
-      const detail =
-        ownerPid === undefined
-          ? "The lock has no owner record (an older BLA run); check the saved backups before removing it."
-          : lockOwnerIsGone(ownerPid)
-            ? `The recorded owner process ${ownerPid} has exited; re-run with --clear-stale-lock after checking the saved backups.`
-            : `It is owned by live process ${ownerPid}.`;
-      throw new Error(`Another apply or restore owns ${lockPath}. ${detail}`, { cause: error });
-    }
-  }
+  const release = acquireApplyTransactionGuard(stateDirectory, options);
   try {
     return action();
   } finally {
-    rmSync(lockPath, { recursive: true, force: true });
+    release();
+  }
+}
+
+/**
+ * Async counterpart of {@link withApplyTransaction}: holds the same transaction
+ * lock until the returned promise settles, so a post-apply smoke gate and any
+ * rollback it triggers stay serialized against concurrent apply/restore runs.
+ */
+export async function withApplyTransactionAsync<T>(
+  stateDirectory: string,
+  action: () => Promise<T>,
+  options: { readonly clearStaleLock?: boolean } = {},
+): Promise<T> {
+  const release = acquireApplyTransactionGuard(stateDirectory, options);
+  try {
+    return await action();
+  } finally {
+    release();
   }
 }
 
@@ -408,16 +596,26 @@ export function suspendAppliedOutputs(
 export function restoreAppliedOriginals(
   projectDirectory: string,
   stateDirectory: string,
-  options: { readonly clearStaleLock?: boolean } = {},
+  options: {
+    readonly clearStaleLock?: boolean;
+    /**
+     * Set only by the in-process post-apply smoke rollback, which already holds
+     * the apply transaction lock across promotion, smoke execution and restore.
+     */
+    readonly transactionAlreadyHeld?: boolean;
+  } = {},
 ): HardenApplyReport {
   try {
     if (loadProjectApplyState(resolve(projectDirectory), stateDirectory) === undefined) {
       return { status: "nothing-to-restore" };
     }
+    if (options.transactionAlreadyHeld === true) {
+      return restoreAppliedOriginalsLocked(projectDirectory, stateDirectory);
+    }
     return withApplyTransaction(
       stateDirectory,
       () => restoreAppliedOriginalsLocked(projectDirectory, stateDirectory),
-      options,
+      { clearStaleLock: options.clearStaleLock },
     );
   } catch (error) {
     return { status: "failed", reason: `Could not restore applied outputs: ${errorMessage(error)}` };
@@ -471,6 +669,22 @@ function restoreAppliedOriginalsLocked(
         removed.push(step.file.relativePath);
       }
     }
+    if (skippedModified.length > 0) {
+      // Commit only when every file came back. A skipped file's original exists
+      // only in this generation, so deleting it here would leave that file
+      // permanently unrestorable while the report still said "restored".
+      return {
+        status: restored.length + removed.length > 0 ? "restored" : "nothing-to-restore",
+        restored,
+        ...(removed.length > 0 ? { removed } : {}),
+        skippedModified,
+        backupsKept: true,
+        backupDirectory: originalsDir,
+        reason:
+          `restore left ${skippedModified.length} file(s) alone because they changed after apply; ` +
+          `their originals are still in the backup generation`,
+      };
+    }
     unlinkDestination(join(stateDirectory, STATE_FILE_NAME));
     // The state entry is gone and all restores succeeded. Clean the committed
     // generation without touching a custom staging directory or orphaned backups.
@@ -497,6 +711,89 @@ function restoreAppliedOriginalsLocked(
   };
 }
 
+export interface HardenApplyBackupAuditReport {
+  readonly status: "clean" | "damaged" | "missing";
+  readonly projectDirectory: string;
+  readonly backupDirectory?: string;
+  readonly checked: readonly {
+    readonly relativePath: string;
+    readonly originalSha256: string | null;
+    readonly ok: boolean;
+    readonly reason?: string;
+  }[];
+  readonly issues: readonly string[];
+}
+
+/**
+ * Read-only check that every backup generation entry still exists and matches
+ * the digest recorded by apply. It never acquires the transaction lock, writes
+ * files or removes anything, so it is safe to run while diagnosing a stuck
+ * apply or lock recovery.
+ */
+export function auditApplyState(
+  projectDirectory: string,
+  stateDirectory: string,
+): HardenApplyBackupAuditReport {
+  const root = resolve(projectDirectory);
+  let state: HardenApplyState | undefined;
+  try {
+    state = loadProjectApplyState(root, stateDirectory);
+  } catch (error) {
+    return {
+      status: "damaged",
+      projectDirectory: root,
+      checked: [],
+      issues: [errorMessage(error)],
+    };
+  }
+  if (state === undefined) {
+    return { status: "missing", projectDirectory: root, checked: [], issues: [] };
+  }
+  const originalsDir = originalsDirectory(stateDirectory, state.backupGeneration);
+  const checked: HardenApplyBackupAuditReport["checked"][number][] = [];
+  const issues: string[] = [];
+  for (const file of state.files) {
+    if (file.originalSha256 === null) {
+      checked.push({ relativePath: file.relativePath, originalSha256: null, ok: true });
+      continue;
+    }
+    try {
+      const backup = confinedPath(originalsDir, file.relativePath);
+      requireFile(backup);
+      const actual = sha256OfFile(backup);
+      if (actual === file.originalSha256) {
+        checked.push({ relativePath: file.relativePath, originalSha256: file.originalSha256, ok: true });
+      } else {
+        const reason = `backup digest mismatch (expected ${file.originalSha256}, got ${actual})`;
+        checked.push({
+          relativePath: file.relativePath,
+          originalSha256: file.originalSha256,
+          ok: false,
+          reason,
+        });
+        issues.push(`${file.relativePath}: ${reason}`);
+      }
+    } catch (error) {
+      const reason = errorMessage(error);
+      checked.push({
+        relativePath: file.relativePath,
+        originalSha256: file.originalSha256,
+        ok: false,
+        reason,
+      });
+      issues.push(`${file.relativePath}: ${reason}`);
+    }
+  }
+  const hasOriginals = state.files.some((file) => file.originalSha256 !== null);
+  return {
+    status: issues.length > 0 ? "damaged" : "clean",
+    projectDirectory: root,
+    ...(hasOriginals ? { backupDirectory: originalsDir } : {}),
+    checked,
+    issues,
+  };
+}
+
 /** Preferred build-output directory names, searched first under a project root. */
 export const BLA_BUILD_OUTPUT_DIR_NAMES = Object.freeze([
   "dist",
@@ -515,15 +812,27 @@ export const BLA_BUILD_OUTPUT_DIR_NAMES = Object.freeze([
 /** True when `relativePath` (POSIX, project-relative) lies in a build-output directory. */
 export function isInsideBuildOutput(
   relativePath: string,
-  projectDirectory: string,
   buildDirNames: readonly string[],
-  buildRoots: readonly string[] = [],
+  options: {
+    readonly buildRoots?: readonly string[];
+    /**
+     * The harden root is itself the build output (`bla harden dist`). The caller
+     * decides this from where the root sits in its project; the directory name
+     * alone is not evidence, because a project folder can carry that name too and
+     * `apply` must never replace that project's sources.
+     */
+    readonly rootIsBuildOutput?: boolean;
+  } = {},
 ): boolean {
   if (!validRelativePath(relativePath)) return false;
   const [topLevel, ...rest] = relativePath.split("/");
-  return (rest.length > 0 && buildDirNames.includes(topLevel!)) ||
-    buildDirNames.includes(resolve(projectDirectory).split(sep).pop() ?? "") ||
-    buildRoots.some((root) => relativePath.startsWith(`${root}/`));
+  // `bin/` holds .NET build output as bin/<Configuration>/<framework>/...; a
+  // hand-written launcher directly under bin/ (bin/cli.js) is source, even when
+  // the package manifest does not declare it as an entry.
+  const isBinLauncher = topLevel === "bin" && rest.length < 2;
+  return (rest.length > 0 && buildDirNames.includes(topLevel!) && !isBinLauncher) ||
+    options.rootIsBuildOutput === true ||
+    (options.buildRoots ?? []).some((root) => relativePath.startsWith(`${root}/`));
 }
 
 /**
@@ -563,6 +872,8 @@ export function applyHardenedOutputs(params: {
   readonly candidates: readonly HardenApplyCandidate[];
   readonly buildDirNames: readonly string[];
   readonly buildRoots?: readonly string[];
+  /** The harden root is the build output itself; see {@link isInsideBuildOutput}. */
+  readonly rootIsBuildOutput?: boolean;
   readonly clearStaleLock?: boolean;
 }, transactionAlreadyHeld = false): HardenApplyReport {
   if (!transactionAlreadyHeld) {
@@ -588,7 +899,10 @@ export function applyHardenedOutputs(params: {
     .map((c) => relOf(c.destinationPath))
     .filter(
       (rel) =>
-        !isInsideBuildOutput(rel, projectRoot, params.buildDirNames, params.buildRoots) ||
+        !isInsideBuildOutput(rel, params.buildDirNames, {
+          buildRoots: params.buildRoots,
+          rootIsBuildOutput: params.rootIsBuildOutput === true,
+        }) ||
         isDeclaredLauncherPath(rel, projectRoot, declaredEntries),
     );
   if (sourceFiles.length > 0) {
@@ -703,5 +1017,505 @@ export function applyHardenedOutputs(params: {
       : {}),
     ...(removed.length > 0 ? { removed } : {}),
     backupDirectory: originalsDir,
+  };
+}
+
+export const DEFAULT_SMOKE_TIMEOUT_MS = 120_000;
+export const MAX_SMOKE_TIMEOUT_MS = 3_600_000;
+const MAX_SMOKE_COMMAND_CHARS = 16_384;
+const MAX_SMOKE_ARGV_ITEMS = 256;
+const SMOKE_OUTPUT_TAIL_CHARS = 8_192;
+const SMOKE_KILL_GRACE_MS = 250;
+const SMOKE_KILL_DRAIN_MS = 2_000;
+
+/**
+ * Validate a caller-supplied smoke timeout (milliseconds). Defaults to
+ * {@link DEFAULT_SMOKE_TIMEOUT_MS} when omitted.
+ */
+export function resolveSmokeTimeoutMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_SMOKE_TIMEOUT_MS;
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_SMOKE_TIMEOUT_MS) {
+    throw new Error(
+      `Smoke timeout must be a positive integer up to ${MAX_SMOKE_TIMEOUT_MS} ms (received '${String(value)}').`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Split a user-supplied smoke command into an argv array without invoking a
+ * shell. Supports single quotes, double quotes and backslash escapes so paths
+ * with spaces work; performs no variable/command expansion, globbing, pipes,
+ * redirection, or `;` / `&&` / `||` chaining — those bytes are passed literally
+ * to `argv[0]`.
+ */
+export function parseSmokeCommand(command: string): string[] {
+  if (typeof command !== "string" || command.trim().length === 0) {
+    throw new Error("Smoke command must be a non-empty string.");
+  }
+  if (command.length > MAX_SMOKE_COMMAND_CHARS) {
+    throw new Error(
+      `Smoke command exceeds the ${MAX_SMOKE_COMMAND_CHARS}-character limit (received ${command.length}).`,
+    );
+  }
+  if (command.includes("\0")) {
+    throw new Error("Smoke command must not contain NUL bytes.");
+  }
+
+  const argv: string[] = [];
+  let current = "";
+  let inToken = false;
+  let i = 0;
+
+  const pushToken = (): void => {
+    argv.push(current);
+    if (argv.length > MAX_SMOKE_ARGV_ITEMS) {
+      throw new Error(`Smoke command exceeds the ${MAX_SMOKE_ARGV_ITEMS}-argument limit.`);
+    }
+    current = "";
+    inToken = false;
+  };
+
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      if (inToken) pushToken();
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) {
+        throw new Error("Unterminated single quote in smoke command.");
+      }
+      inToken = true;
+      current += command.slice(i + 1, end);
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      i += 1;
+      let closed = false;
+      while (i < command.length) {
+        const c = command[i]!;
+        if (c === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (c === "\\") {
+          const next = command[i + 1];
+          if (next === undefined) {
+            throw new Error("Unterminated escape in double-quoted smoke command.");
+          }
+          if (next === "\n") {
+            i += 2;
+            continue;
+          }
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            current += next;
+          } else {
+            current += `\\${next}`;
+          }
+          i += 2;
+          continue;
+        }
+        current += c;
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error("Unterminated double quote in smoke command.");
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      const next = command[i + 1];
+      if (next === undefined) {
+        throw new Error("Trailing backslash in smoke command.");
+      }
+      if (next === "\n") {
+        i += 2;
+        continue;
+      }
+      inToken = true;
+      current += next;
+      i += 2;
+      continue;
+    }
+    inToken = true;
+    current += ch;
+    i += 1;
+  }
+  if (inToken) pushToken();
+
+  if (argv.length === 0 || argv[0]!.length === 0) {
+    throw new Error("Smoke command must name an executable.");
+  }
+  return argv;
+}
+
+const SENSITIVE_SMOKE_ENV_NAME =
+  /(?:^|_)(?:TOKEN|SECRET\w*|PASSWORD|PASSWD|PASSPHRASE|APIKEY|ACCESSKEY|PRIVATEKEY|KEY|CREDENTIALS?|AUTH|AUTHORIZATION|SESSION|COOKIE|JWT|BEARER)(?:_|$)/i;
+/**
+ * `SSH_AUTH_SOCK` and friends hold an agent socket path, not a credential;
+ * withholding them breaks `git` / `ssh` inside an otherwise ordinary smoke run.
+ */
+const SMOKE_ENV_NAME_EXEMPT = /_AUTH_SOCK$/i;
+
+/**
+ * Environment for the smoke child plus how many inherited variables were
+ * withheld. Keeps PATH/SystemRoot and ordinary settings, but never hands the
+ * process arbitrary inherited credentials. Only the count is reported — never
+ * the withheld names or values.
+ */
+export function scrubSmokeEnvWithCount(env: NodeJS.ProcessEnv = process.env): {
+  readonly env: NodeJS.ProcessEnv;
+  readonly scrubbedCount: number;
+} {
+  const out: NodeJS.ProcessEnv = {};
+  let scrubbedCount = 0;
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (!SMOKE_ENV_NAME_EXEMPT.test(name) && SENSITIVE_SMOKE_ENV_NAME.test(name)) {
+      scrubbedCount += 1;
+      continue;
+    }
+    out[name] = value;
+  }
+  return { env: out, scrubbedCount };
+}
+
+/**
+ * Environment for the smoke child: keep PATH/SystemRoot and ordinary settings,
+ * but never hand the process arbitrary inherited credentials.
+ */
+export function scrubSmokeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return scrubSmokeEnvWithCount(env).env;
+}
+
+const WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+
+/**
+ * Resolve a bare executable name against `PATH` without letting Windows
+ * `CreateProcess` search the child's working directory first — the repository
+ * being hardened is `cwd`, so a local `node.exe` would otherwise hijack an
+ * allowlisted bare `node`. `PATH` entries that resolve to `cwd` are skipped.
+ * Returns `undefined` when `executable` carries a path separator or is absent
+ * from `PATH` (the caller then spawns it unchanged so the error is unchanged).
+ */
+export function resolveBareExecutableOnPath(
+  executable: string,
+  options: {
+    readonly cwd: string;
+    readonly pathEnv?: string;
+    readonly pathExt?: string;
+    readonly platform?: NodeJS.Platform;
+  },
+): string | undefined {
+  if (/[\\/]/.test(executable)) return undefined;
+  const platform = options.platform ?? process.platform;
+  const delimiter = platform === "win32" ? ";" : ":";
+  const rawPath = options.pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
+  if (rawPath.length === 0) return undefined;
+  const cwdResolved = resolve(options.cwd);
+  const isCwd = (dir: string): boolean =>
+    platform === "win32" ? dir.toLowerCase() === cwdResolved.toLowerCase() : dir === cwdResolved;
+  const candidates =
+    platform !== "win32" || /\.[^\\/]+$/.test(executable)
+      ? [executable]
+      : (options.pathExt ?? process.env.PATHEXT ?? WINDOWS_DEFAULT_PATHEXT)
+          .split(";")
+          .map((ext) => ext.trim())
+          .filter((ext) => ext.length > 0)
+          .map((ext) => `${executable}${ext}`);
+  for (const entry of rawPath.split(delimiter)) {
+    const trimmed = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (trimmed.length === 0) continue;
+    const dir = resolve(options.cwd, trimmed);
+    if (isCwd(dir)) continue;
+    for (const candidate of candidates) {
+      const full = join(dir, candidate);
+      if (lstatUnlinkedPath(full)?.isFile() === true) return full;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Spawn the user's smoke command with `shell: false` in `cwd`, bounded by
+ * `timeoutMs`. On timeout or abort, kills the child process tree (POSIX process
+ * group via `detached: true`; Windows `taskkill /T /F`) before resolving.
+ */
+export async function runSmokeCommand(params: {
+  readonly command: string;
+  readonly cwd: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<SmokeCommandResult> {
+  const argv = parseSmokeCommand(params.command);
+  const timeoutMs = resolveSmokeTimeoutMs(params.timeoutMs);
+  if (params.signal?.aborted === true) {
+    return {
+      argv,
+      timeoutMs,
+      durationMs: 0,
+      exitCode: null,
+      timedOut: false,
+      aborted: true,
+      error: "Smoke command was cancelled before it started.",
+    };
+  }
+
+  const startedAt = Date.now();
+  const isWindows = process.platform === "win32";
+  const { env: smokeEnv, scrubbedCount } = scrubSmokeEnvWithCount();
+  const scrubbedField = scrubbedCount > 0 ? { scrubbedEnvCount: scrubbedCount } : {};
+  const smokePathEnv = smokeEnv.PATH ?? smokeEnv.Path;
+  let spawnTarget = argv[0]!;
+  if (isWindows) {
+    try {
+      spawnTarget =
+        resolveBareExecutableOnPath(argv[0]!, {
+          cwd: params.cwd,
+          ...(smokePathEnv !== undefined ? { pathEnv: smokePathEnv } : {}),
+        }) ?? argv[0]!;
+    } catch (error) {
+      // PATH resolution can throw on a junction/symlink component or an
+      // unreadable entry. Report it as a failed smoke run (not a rejected
+      // promise) so the caller still rolls promoted files back.
+      return {
+        argv,
+        timeoutMs,
+        durationMs: Date.now() - startedAt,
+        exitCode: null,
+        timedOut: false,
+        error: `Could not resolve smoke command '${argv[0]}': ${errorMessage(error)}`,
+        ...scrubbedField,
+      };
+    }
+  }
+
+  return new Promise<SmokeCommandResult>((resolveResult) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(spawnTarget, argv.slice(1), {
+        cwd: params.cwd,
+        env: smokeEnv,
+        shell: false,
+        detached: !isWindows,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      resolveResult({
+        argv,
+        timeoutMs,
+        durationMs: Date.now() - startedAt,
+        exitCode: null,
+        timedOut: false,
+        error: `Could not spawn smoke command: ${errorMessage(error)}`,
+        ...scrubbedField,
+      });
+      return;
+    }
+
+    let output = "";
+    let outputTruncated = false;
+    const appendOutput = (chunk: Buffer | string): void => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      output += text;
+      if (output.length > SMOKE_OUTPUT_TAIL_CHARS) {
+        output = output.slice(output.length - SMOKE_OUTPUT_TAIL_CHARS);
+        outputTruncated = true;
+      }
+    };
+    child.stdout?.on("data", appendOutput);
+    child.stderr?.on("data", appendOutput);
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let spawnError: string | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
+
+    const killTree = (sig: NodeJS.Signals): void => {
+      const pid = child.pid;
+      if (pid === undefined) return;
+      if (isWindows) {
+        try {
+          const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            shell: false,
+            windowsHide: true,
+            stdio: "ignore",
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch {
+          // Fall through to direct kill.
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // Already exited.
+        }
+        return;
+      }
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // Process group already gone.
+        }
+      }
+    };
+
+    const cleanup = (): void => {
+      clearTimeout(timeoutTimer);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      params.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (exitCode: number | null, termSignal: string | null): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (timedOut || aborted) {
+        // Ensure no descendant in the process group outlives the direct child.
+        killTree("SIGKILL");
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const normalized = output.replace(/\r\n/g, "\n");
+      const sanitized = sanitizeTerminalText(normalized).trimEnd();
+      const error =
+        spawnError ??
+        (aborted ? "Smoke command was cancelled." : undefined);
+      resolveResult({
+        argv,
+        timeoutMs,
+        durationMs: Date.now() - startedAt,
+        exitCode,
+        ...(termSignal !== null ? { signal: termSignal } : {}),
+        timedOut,
+        ...(aborted ? { aborted: true } : {}),
+        ...(error !== undefined ? { error } : {}),
+        ...(sanitized.length > 0 ? { outputTail: sanitized } : {}),
+        ...(outputTruncated ? { outputTruncated: true } : {}),
+        ...scrubbedField,
+      });
+    };
+
+    const terminate = (): void => {
+      killTree("SIGTERM");
+      graceTimer = setTimeout(() => {
+        killTree("SIGKILL");
+        drainTimer = setTimeout(() => {
+          finish(null, "SIGKILL");
+        }, SMOKE_KILL_DRAIN_MS);
+        drainTimer.unref?.();
+      }, SMOKE_KILL_GRACE_MS);
+      graceTimer.unref?.();
+    };
+
+    const onAbort = (): void => {
+      if (settled || timedOut || aborted) return;
+      aborted = true;
+      terminate();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled || timedOut || aborted) return;
+      timedOut = true;
+      terminate();
+    }, timeoutMs);
+
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.once("error", (error) => {
+      spawnError = `Could not spawn smoke command '${argv[0]}': ${errorMessage(error)}`;
+      if (child.pid === undefined) {
+        finish(null, null);
+      }
+    });
+
+    child.once("close", (code, sig) => {
+      finish(code, sig);
+    });
+  });
+}
+
+/**
+ * Run the post-apply smoke command against freshly promoted build output and,
+ * on any non-zero exit, timeout, cancellation, or spawn error, automatically
+ * restore the saved originals via {@link restoreAppliedOriginals}.
+ *
+ * Caller must hold the apply transaction lock for `stateDirectory`.
+ */
+export async function runSmokeGateWithRollback(params: {
+  readonly projectDirectory: string;
+  readonly stateDirectory: string;
+  readonly command: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<HardenSmokeReport> {
+  const result = await runSmokeCommand({
+    command: params.command,
+    cwd: params.projectDirectory,
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    ...(params.signal !== undefined ? { signal: params.signal } : {}),
+  });
+  const passed =
+    result.exitCode === 0 &&
+    !result.timedOut &&
+    result.aborted !== true &&
+    result.error === undefined;
+
+  const common = {
+    ran: true as const,
+    argv: result.argv,
+    timeoutMs: result.timeoutMs,
+    durationMs: result.durationMs,
+    exitCode: result.exitCode,
+    ...(result.signal !== undefined ? { signal: result.signal } : {}),
+    timedOut: result.timedOut,
+    ...(result.error !== undefined ? { error: result.error } : {}),
+    ...(result.outputTail !== undefined ? { outputTail: result.outputTail } : {}),
+    ...(result.outputTruncated === true ? { outputTruncated: true } : {}),
+    ...(result.scrubbedEnvCount !== undefined ? { scrubbedEnvCount: result.scrubbedEnvCount } : {}),
+  };
+
+  if (passed) {
+    return {
+      ...common,
+      rolledBack: false,
+    };
+  }
+
+  const rollback = restoreAppliedOriginals(params.projectDirectory, params.stateDirectory, {
+    transactionAlreadyHeld: true,
+  });
+  const rollbackVerified =
+    (rollback.status === "restored" || rollback.status === "nothing-to-restore") &&
+    (rollback.skippedModified?.length ?? 0) === 0 &&
+    rollback.backupsKept !== true;
+
+  return {
+    ...common,
+    rolledBack: true,
+    rollbackVerified,
+    rollback: {
+      status: rollback.status,
+      ...(rollback.reason !== undefined ? { reason: rollback.reason } : {}),
+      ...(rollback.restored !== undefined ? { restored: rollback.restored } : {}),
+      ...(rollback.removed !== undefined ? { removed: rollback.removed } : {}),
+      ...(rollback.skippedModified !== undefined ? { skippedModified: rollback.skippedModified } : {}),
+      ...(rollback.backupsKept !== undefined ? { backupsKept: rollback.backupsKept } : {}),
+      ...(rollback.backupDirectory !== undefined ? { backupDirectory: rollback.backupDirectory } : {}),
+    },
   };
 }

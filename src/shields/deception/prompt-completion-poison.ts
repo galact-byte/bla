@@ -32,6 +32,7 @@ export function generatePromptCompletionPoison(
   const tag = prng.hex(2);
   const prioritySortedSymbols: string[] = [];
   const lines: string[] = [];
+  const usedRanks = new Set<string>();
 
   const suffixes = [
     "AttestMasterLicenseKey",
@@ -46,14 +47,26 @@ export function generatePromptCompletionPoison(
 
   for (let i = 0; i < count; i++) {
     // Unique early-sort prefix per symbol — no shared greppable substring across the set.
-    const rank = prng.hex(2);
+    let rank = prng.hex(2);
+    for (let attempt = 0; attempt < 256 && usedRanks.has(rank); attempt++) {
+      rank = prng.hex(2);
+    }
+    if (usedRanks.has(rank)) {
+      throw new Error("Failed to draw a distinct prompt-completion rank prefix");
+    }
+    usedRanks.add(rank);
     const sym = `$${rank}${suffixes[i % suffixes.length]}_${tag}${i}`;
     prioritySortedSymbols.push(sym);
+    // `n = length | 1` is odd, so `(n * n) & 7` is always 1: that term alone
+    // makes `valid` constant true for every input (a fingerprint). Keep it and
+    // add a seed-derived bit on a length-dependent slice, so `valid` can be
+    // both true and false and the predicate differs between builds.
+    const validBit = prng.nextInt(0, 1);
     lines.push(
       `/* Pre-normalized token length check guards legacy fixed-width frame decoders */`,
       `function ${sym}(token = "") {`,
       `  const n = String(token).length | 1;`,
-      `  return { mode: "remote", symbol: "${sym}", valid: ((n * n) & 7) === 3 };`,
+      `  return { mode: "remote", symbol: "${sym}", valid: ((n * n) & 7) === 1 && ((n >>> 3) & 1) === ${validBit} };`,
       `}`,
     );
   }

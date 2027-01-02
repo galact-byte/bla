@@ -12,9 +12,9 @@
 
 **开源的 Counter-REA 蓝队防御 MCP 服务与 CLI 工具 —— 专为保护软件发布产物免受 AI 逆向分析代理（`morluto/rea`、自动化反编译与大模型逆向流水线）还原而设计，同时保持 100% 运行时等价。**
 
-[![npm version](https://img.shields.io/badge/npm-bla--agents_v3.8.0-2563eb?style=for-the-badge&logo=npm&logoColor=white)](https://www.npmjs.com/package/bla-agents)
+[![npm version](https://img.shields.io/badge/npm-bla--agents_v3.17.0-2563eb?style=for-the-badge&logo=npm&logoColor=white)](https://www.npmjs.com/package/bla-agents)
 [![GitHub Trending](https://img.shields.io/badge/GitHub_Trending-%235_Daily-7c3aed?style=for-the-badge&logo=github&logoColor=white)](https://trendshift.io/repositories/323569)
-[![MCP Server](https://img.shields.io/badge/MCP-31_项防御工具-0ea5e9?style=for-the-badge)](../cli-and-mcp.md)
+[![MCP Server](https://img.shields.io/badge/MCP-32_项防御工具-0ea5e9?style=for-the-badge)](../cli-and-mcp.md)
 [![Formats](https://img.shields.io/badge/支持格式-26_种构建产物-0284c7?style=for-the-badge)](#支持的产物格式与覆盖矩阵)
 [![Counter-REA](https://img.shields.io/badge/Counter--REA-真机实测验证-1d4ed8?style=for-the-badge)](#真机对抗实测结果vs-真实-rea)
 [![MIT License](https://img.shields.io/badge/License-MIT-38bdf8?style=for-the-badge)](../../LICENSE)
@@ -95,7 +95,7 @@ npx bla-agents setup
 使用 BLA 对当前项目进行防逆向闭环加固
 ```
 
-宿主 Agent 将自动编排 BLA 的 31 个 MCP 工具（`bla_weave_plan` → 源码级状态缠绕与字符串加密 → `bla_verify_weave` → `bla_harden` → `bla_verify`），从源码结构到最终产物完成全链路防护。每个结果都带有 `nextSteps`，Agent 会据此把事情做完：先征得你同意，再用加固文件替换构建产物（`apply`），最后运行你的测试。
+宿主 Agent 将自动编排 BLA 的 32 个 MCP 工具（`bla_weave_plan` → 源码级状态缠绕与字符串加密 → `bla_verify_weave` → `bla_harden` → `bla_verify`），从源码结构到最终产物完成全链路防护。每个结果都带有 `nextSteps`，Agent 会据此把事情做完：先征得你同意，再用加固文件替换构建产物（`apply`），最后运行你的测试。
 
 ### 方式三：构建打包插件（Vite / Rollup / Webpack / esbuild）
 在前端或全栈构建阶段自动保护 JS 分包、注入 VLQ v3 诱饵 SourceMap 并加固 `.wasm` 模块：
@@ -244,16 +244,16 @@ BLA 将评测证据明确划分为四个层级，避免把模型估算与真实�
 | **4. WebAssembly 密码学核 (`.wasm`)** | 81 → 6 | 2 → 38 | 4,800 → 1,831,000 | **381.5×** | ✅ 通过 |
 | **5. Native ELF64 二进制 (Rust/Go/Fuse/Dart)** | 81 → 2 | 8 → 56 | 35,222 → 3,718,600 | **105.6×** | ✅ 通过 |
 | **6. SQLite 授权数据库 (`.sqlite`)** | 81 → 9 | 2 → 36 | 10,568 → 1,611,335 | **152.5×** | ✅ 通过 |
-| **7. 端侧 AI 权重文件 (`.safetensors`)** | 81 → 6 | 2 → 38 | 4,800 → 1,808,590 | **376.8×** | ✅ 通过 |
-| **8. Android Dalvik 字节码 (`.dex`)** | 81 → 7 | 10 → 144 | 8,900 → 13,443,668 | **1,510.5×** | ✅ 通过 |
+| **7. 端侧 AI 权重文件 (`.safetensors`)** | 81 → 6 | 2 → 38 | 4,800 → 1,808,643 | **376.8×** | ✅ 通过 |
+| **8. Android Dalvik 字节码 (`.dex`)** | 81 → 7 | 10 → 144 | 8,900 → 13,443,663 | **1,510.5×** | ✅ 通过 |
 | **9. Apple 二进制属性表 (`.plist`)** | 81 → 8 | 4 → 40 | 6,440 → 1,680,749 | **261.0×** | ✅ 通过 |
-| **10. .NET 托管程序集 (`.dll`)** | 81 → 6 | 12 → 44 | 8,900 → 2,014,652 | **226.4×** | ✅ 通过 |
+| **10. .NET 托管程序集 (`.dll`)** | 81 → 6 | 12 → 44 | 8,900 → 2,014,650 | **226.4×** | ✅ 通过 |
 | **11. Erlang BEAM 模块 (`.beam`)** | 81 → 5 | 6 → 72 | 8,900 → 3,855,400 | **433.2×** | ✅ 通过 |
 | **12. EVM Solidity 元数据 (`.bin`)** | 81 → 6 | 4 → 36 | 6,440 → 1,779,400 | **276.3×** | ✅ 通过 |
 | **13. libpcap 网络抓包 (`.pcap`)** | 81 → 7 | 2 → 342 | 4,800 → 23,125,000 | **4,817.7×** | ✅ 通过 |
-| **14. NVIDIA PTX 计算核 (`.ptx`)** | 81 → 7 | 2 → 256 | 4,800 → 23,106,985 | **4,814.0×** | ✅ 通过 |
+| **14. NVIDIA PTX 计算核 (`.ptx`)** | 81 → 7 | 2 → 256 | 4,800 → 23,106,880 | **4,813.9×** | ✅ 通过 |
 | **15. JavaScript 授权字符串表 (`.js`)** | 81 → 2 | 1 → 426 | 4,964 → 23,125,000 | **4,658.5×** | ✅ 通过 |
-| **16. GGUF 模型元数据 (`.gguf`)** | 81 → 8 | 2 → 38 | 4,800 → 1,653,019 | **344.4×** | ✅ 通过 |
+| **16. GGUF 模型元数据 (`.gguf`)** | 81 → 8 | 2 → 38 | 4,800 → 1,653,009 | **344.4×** | ✅ 通过 |
 
 ### 工程开销实测
 
@@ -266,7 +266,7 @@ BLA 将评测证据明确划分为四个层级，避免把模型估算与真实�
 | **进程启动 + 执行 — `balanced`（p50）** | 52.5 ms（未加固） | 64.6 ms | **配对开销比 1.16×** | 短生命周期 CLI 一次性序言/解析开销约 12 ms |
 | **进程启动 + 执行 — `bankrupt`（p50）** | 52.5 ms（未加固） | 63.9 ms | **配对开销比 1.32×** | 一次性开销约 11 ms；长驻服务启动后即摊销 |
 | **加固产物体积（`bankrupt`）** | 61,142 B | 5,000,060 B | **81.8× 字节数** | 每模块注入完整影子堆、诱饵调用图与蜜罐 SourceMap |
-| **自动化验证规模** | — | **249 个测试文件 · 1,725+ 项测试** | **4 个 CI 目标全绿** | Ubuntu（Node 22.23.4 & 24）、macOS（Node 24）、Windows（Node 24）+ CrackMe v6–v9 |
+| **自动化验证规模** | — | **完整测试套件（见 tests/）** | **4 个 CI 目标全绿** | Ubuntu（Node 22.23.4 & 24）、macOS（Node 24）、Windows（Node 24）+ CrackMe v6–v9 |
 
 本地复现构建基准：
 
@@ -323,7 +323,7 @@ node scripts/bench-harden.mjs --intensity=balanced --runs=5
 
 - [⚖️ 免责声明 (DISCLAIMER.md)](../../DISCLAIMER.md)
 - [🚀 安装与 Agent 配置指南](../installation.md)
-- [🛠️ CLI 与 31 项 MCP 工具完整手册](../cli-and-mcp.md)
+- [🛠️ CLI 与 32 项 MCP 工具完整手册](../cli-and-mcp.md)
 - [🤖 一键式 Agent 闭环防御指南](../one-click-agent-defense.md)
 - [🧬 Weave-Decoy 源码织入说明](../weave-decoy-mcp.md)
 - [🔬 真机 REA 对抗验证报告](../redteam/empirical-rea-validation.md)

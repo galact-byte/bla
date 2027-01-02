@@ -38,6 +38,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { assertSafeChallengeOutDir } from "./out-dir.mjs";
+import { npmInvocation } from "./npm-run.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const V8_DIR = join(ROOT, "challenge", "v8");
@@ -932,10 +934,10 @@ export async function materializeTarget({ key, flag, seed = privateSeed(key, fla
 
 export function ensureDistBuilt() {
   if (!existsSync(join(ROOT, "dist", "engine", "harden.js"))) {
-    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
+    const npm = npmInvocation(["run", "build"]);
+    execFileSync(npm.command, npm.args, {
       cwd: ROOT,
       stdio: "inherit",
-      shell: process.platform === "win32",
     });
   }
 }
@@ -945,6 +947,7 @@ export function ensureDistBuilt() {
  * Writes license.cjs / panel.html / core.wasm.gz / seal.json to outDir.
  */
 export async function hardenChallenge({ key, flag, outDir, seed = privateSeed(key, flag) }) {
+  assertSafeChallengeOutDir(outDir);
   ensureDistBuilt();
   const { hardenProject } = await import("../../dist/engine/harden.js");
   const { BLA_IDENTITY } = await import("../../dist/identity.js");

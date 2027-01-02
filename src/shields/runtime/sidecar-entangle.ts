@@ -44,9 +44,15 @@
  * DEFENSIVE ONLY. Hash-only — no guessing.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, dirname, isAbsolute, join, posix, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import {
+  readBoundedRegularFile,
+  walkContainedPathSegments,
+  type BoundedRegularFileRead,
+  type ContainedSegmentWalk,
+} from "../../core/bounded-read.js";
 import { isBuiltin } from "node:module";
 import {
   INTEGRITY_COVERAGE_SCHEMA,
@@ -98,10 +104,15 @@ import {
   readNodePackageType,
   resolveNodePackageModuleType,
 } from "../javascript/node-runtime-carrier.js";
-import { ESM_PREHOIST_CAPTURE_DATA_URL } from "./self-seal.js";
+import { buildEsmPrehoistCaptureDataUrl } from "./self-seal.js";
+import {
+  verifyAsarSidecarArchiveNote,
+  generateSidecarAsarMainJsPreamble,
+} from "./sidecar-loaders/asar.js";
+export * from "./sidecar-loaders/asar.js";
 
 /** Insert after the shebang, leading comments, and all directive statements. */
-function prependJsPreamble(source: string, preamble: string, filename?: string): string {
+export function prependJsPreamble(source: string, preamble: string, filename?: string): string {
   const program = parseNodeRuntimeJavaScript(source, undefined, filename);
   const bodyStart = program.body[0]?.start ?? source.length;
   const directiveEnd = program.directives.at(-1)?.end;
@@ -220,7 +231,7 @@ function isCheckerHost(path: string): boolean {
  * plan reflects reality instead of reporting missing hashes for sidecars whose
  * bytes are already in hand.
  */
-function withBoundFileBytes<
+export function withBoundFileBytes<
   T extends SidecarEntanglePlanOptions & {
     readonly entryBytes: Uint8Array;
     readonly sidecarBytes: readonly Uint8Array[];
@@ -356,6 +367,40 @@ type SidecarPartsCollection =
 export const MAX_SIDECAR_VERIFY_PART_BYTES = 256 * 1024 * 1024;
 
 /**
+ * Ceiling on a single file read emitted into the generated runtime sidecar
+ * readers (JS/Python preambles, WASM loader hooks, Python loader hooks, ASAR
+ * main-JS preamble). Mirrors {@link MAX_SIDECAR_VERIFY_PART_BYTES} so protect
+ * and verify agree on what is readable; a multi-gigabyte sparse file or a
+ * tampered note naming one fails closed instead of being allocated whole at
+ * program start.
+ */
+export const MAX_SIDECAR_RUNTIME_READ_BYTES = MAX_SIDECAR_VERIFY_PART_BYTES;
+
+/** Validate the optional test override for the emitted runtime read ceiling. */
+function resolveRuntimeReadCeiling(maxReadBytes: number | undefined): number {
+  const ceiling = maxReadBytes ?? MAX_SIDECAR_RUNTIME_READ_BYTES;
+  if (!Number.isFinite(ceiling) || ceiling <= 0) {
+    throw new Error("maxReadBytes must be a positive number");
+  }
+  return Math.floor(ceiling);
+}
+
+/**
+ * Emit the indented Python helper that refuses a path above the runtime read
+ * ceiling before `read_bytes()` allocates it. The loader hooks call it inside
+ * `try/except Exception` blocks that already fail closed on any refusal.
+ */
+function pythonBoundedReadHelperLines(tag: string, maxReadBytes: number): string[] {
+  return [
+    `    def _sc_read_${tag}(_sc_p_${tag}):`,
+    `        _sc_sz_${tag} = _sc_p_${tag}.stat().st_size`,
+    `        if _sc_sz_${tag} > ${maxReadBytes}:`,
+    `            raise RuntimeError("integrity binding mismatch")`,
+    `        return _sc_p_${tag}.read_bytes()`,
+  ];
+}
+
+/**
  * Shared sidecar-part resolution for the `verify*Sidecar*` host checks.
  *
  * - `missingPolicy: "marker"` hashes a `missing:<label>` stand-in so the
@@ -365,17 +410,29 @@ export const MAX_SIDECAR_VERIFY_PART_BYTES = 256 * 1024 * 1024;
  * - `requireBaseDir` (default true) fails when a label needs a disk read but
  *   no `baseDir` was supplied; ASAR members never read the disk.
  */
-function collectSidecarVerifyParts(options: {
+export function collectSidecarVerifyParts(options: {
   readonly sidecarPaths: readonly string[];
   readonly overrides?: Readonly<Record<string, Uint8Array>>;
   readonly baseDir?: string;
   readonly requireBaseDir?: boolean;
   readonly missingPolicy: "marker" | "fail";
+  /**
+   * Ceiling for a disk sidecar read. Defaults to
+   * {@link MAX_SIDECAR_VERIFY_PART_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxBytes?: number;
 }): SidecarPartsCollection {
   const parts: SidecarBindingPart[] = [];
   for (const label of options.sidecarPaths) {
-    const override = options.overrides?.[label];
-    if (override) {
+    // `label` comes from a parsed sidecar note (attacker-controlled). Read
+    // only own properties: a plain object exposes `constructor`/`__proto__`/
+    // `toString` on the prototype chain, and trusting one as `bytes` blew up
+    // later inside `crypto.createHash`.
+    const override = Object.hasOwn(options.overrides ?? {}, label)
+      ? options.overrides?.[label]
+      : undefined;
+    if (override instanceof Uint8Array) {
       parts.push({ pathLabel: label, bytes: override });
       continue;
     }
@@ -392,45 +449,90 @@ function collectSidecarVerifyParts(options: {
       });
       continue;
     }
-    const abs = isAbsolute(label) ? label : join(options.baseDir, label);
-    try {
-      if (!existsSync(abs)) {
-        if (options.missingPolicy === "fail") {
-          return { ok: false, reason: `sidecar ${label} missing on disk` };
-        }
-        parts.push({
-          pathLabel: label,
-          bytes: new TextEncoder().encode(`missing:${label}`),
-        });
-        continue;
-      }
-      const st = statSync(abs);
-      if (st.isFile() && st.size > MAX_SIDECAR_VERIFY_PART_BYTES) {
+    // A note is attacker-controlled artifact content: a `../` or absolute
+    // label must not make the verifier read files outside `baseDir`. Mirror
+    // the protect-time containment rule (`resolveContainedSidecarPath`) and
+    // the JS/Python bound-sibling rule ("bound sibling path escapes").
+    const root = resolve(options.baseDir);
+    const abs = resolve(root, label);
+    const rel = relative(root, abs);
+    const escaped =
+      isAbsolute(label) ||
+      rel === "" ||
+      rel === ".." ||
+      rel.startsWith(`..${sep}`) ||
+      isAbsolute(rel);
+    if (escaped) {
+      if (options.missingPolicy === "fail") {
         return {
           ok: false,
-          reason: `sidecar ${label} is ${st.size} bytes, above the ${MAX_SIDECAR_VERIFY_PART_BYTES}-byte offline-verify ceiling; refusing to read it whole`,
+          reason: `sidecar ${label} escapes the verification baseDir; refusing to read it`,
         };
-      }
-      if (!st.isFile()) {
-        if (options.missingPolicy === "fail") {
-          return { ok: false, reason: `sidecar ${label} unreadable` };
-        }
-        parts.push({
-          pathLabel: label,
-          bytes: new TextEncoder().encode(`missing:${label}`),
-        });
-        continue;
-      }
-      parts.push({ pathLabel: label, bytes: readFileSync(abs) });
-    } catch {
-      if (options.missingPolicy === "fail") {
-        return { ok: false, reason: `sidecar ${label} unreadable` };
       }
       parts.push({
         pathLabel: label,
         bytes: new TextEncoder().encode(`missing:${label}`),
       });
+      continue;
     }
+    // An intermediate symlinked directory (`sub/secret.txt` where `sub` points
+    // outside `baseDir`) passes the lexical check above, and `O_NOFOLLOW` in
+    // `readBoundedRegularFile` only guards the final component.
+    let walk: ContainedSegmentWalk;
+    try {
+      walk = walkContainedPathSegments(root, rel);
+    } catch {
+      walk = { kind: "missing" };
+    }
+    if (walk.kind === "symlink" && walk.segmentPath !== abs) {
+      if (options.missingPolicy === "fail") {
+        return {
+          ok: false,
+          reason: `sidecar ${label} traverses a symlink; refusing to read it`,
+        };
+      }
+      parts.push({
+        pathLabel: label,
+        bytes: new TextEncoder().encode(`missing:${label}`),
+      });
+      continue;
+    }
+    // `statSync` + `readFileSync` followed a swapped symlink and enforced the
+    // ceiling on the pre-swap size. The shared reader pins the descriptor,
+    // refuses a link/FIFO/device, and enforces the size from `fstat`.
+    const ceiling = options.maxBytes ?? MAX_SIDECAR_VERIFY_PART_BYTES;
+    let read: BoundedRegularFileRead;
+    try {
+      read = readBoundedRegularFile(abs, ceiling);
+    } catch {
+      // An open/read failure (EACCES, EIO, or a symlink swap refused by
+      // O_NOFOLLOW as ELOOP) is an unreadable sidecar, not an exception out of
+      // the verifier.
+      read = { kind: "not-regular", detail: "unreadable" };
+    }
+    if (read.kind === "ok") {
+      parts.push({ pathLabel: label, bytes: read.bytes });
+      continue;
+    }
+    if (read.kind === "too-large") {
+      return {
+        ok: false,
+        reason: `sidecar ${label} is ${read.bytes} bytes, above the ${ceiling}-byte offline-verify ceiling; refusing to read it whole`,
+      };
+    }
+    if (options.missingPolicy === "fail") {
+      return {
+        ok: false,
+        reason:
+          read.kind === "missing"
+            ? `sidecar ${label} missing on disk`
+            : `sidecar ${label} unreadable`,
+      };
+    }
+    parts.push({
+      pathLabel: label,
+      bytes: new TextEncoder().encode(`missing:${label}`),
+    });
   }
   return { ok: true, parts };
 }
@@ -496,6 +598,12 @@ export interface SidecarJsInjectOptions {
   readonly softFold?: boolean;
   /** Runtime JS carrier (`"module"` emits an ESM-native `createRequire(import.meta.url)` preamble). */
   readonly carrier?: SidecarJsCarrier;
+  /**
+   * Ceiling on a single runtime sidecar read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarJsInjectResult {
@@ -515,7 +623,7 @@ export interface SidecarJsInjectResult {
  * preamble that ships inside the protected artifact, and a merely malformed
  * one (a space, a leading digit) would emit code that does not parse.
  */
-function assertJsBindingName(bindingName: string): void {
+export function assertJsBindingName(bindingName: string): void {
   if (!/^[$A-Za-z_][$A-Za-z0-9_]*$/.test(bindingName)) {
     throw new Error("sidecar bindingName must be a valid JavaScript identifier");
   }
@@ -555,6 +663,7 @@ export function generateSidecarJsPreamble(
   const entryLiteral = JSON.stringify(options.entryPath);
   const seedLiteral = JSON.stringify(seedTag);
   const isEsm = options.carrier === "module";
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
   const reqHelperAlias = `_resolveModuleRequire_${tag}`;
   const capReadAlias = `_capRead_${tag}`;
   const capHashAlias = `_capHash_${tag}`;
@@ -565,11 +674,17 @@ export function generateSidecarJsPreamble(
     // unpatched `node:fs` and `node:crypto` references so a tampered hoisted
     // sibling cannot spoof `fs.readFileSync` / `crypto.createHash`.
     lines.push(
-      `import { r as ${capReadAlias}, h as ${capHashAlias} } from ${JSON.stringify(ESM_PREHOIST_CAPTURE_DATA_URL)};`,
+      `import { r as ${capReadAlias}, h as ${capHashAlias} } from ${JSON.stringify(buildEsmPrehoistCaptureDataUrl(maxReadBytes))};`,
     );
     lines.push(`import { createRequire as ${reqHelperAlias} } from "node:module";`);
   }
-  lines.push(`(function(){`);
+  // Soft-fold must expose the measured digest as a real top-level binding:
+  // a bare `(function(){ ... return digest; })();` discards its return value,
+  // so strip/alter would flip a local that nothing ever reads. Assigning the
+  // IIFE result to `var <bindingName>` lets the opaque seed fold it.
+  lines.push(
+    softFold ? `var ${bindingName} = (function(){` : `(function(){`,
+  );
   lines.push(`  var __expected = ${JSON.stringify(expectedHex)};`);
   lines.push(`  var ${bindingName} = 0;`);
   lines.push(`  try {`);
@@ -604,7 +719,7 @@ export function generateSidecarJsPreamble(
   lines.push(
     isEsm
       ? `      try { h.update(${capReadAlias}(spAbs)); } catch (_e1) { h.update("missing:" + String(sp)); }`
-      : `      try { h.update(_fs.readFileSync(spAbs)); } catch (_e1) { h.update("missing:" + String(sp)); }`,
+      : `      try { var _st = _fs.statSync(spAbs); if (_st.size > ${maxReadBytes}) throw new Error("sidecar too large"); h.update(_fs.readFileSync(spAbs)); } catch (_e1) { h.update("missing:" + String(sp)); }`,
   );
   lines.push(`      h.update(String.fromCharCode(0));`);
   lines.push(`    }`);
@@ -744,6 +859,12 @@ export interface SidecarPythonInjectOptions {
    * (caller entangles with opaque seed). When false (default), throw on mismatch.
    */
   readonly softFold?: boolean;
+  /**
+   * Ceiling on a single runtime sidecar read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarPythonInjectResult {
@@ -784,6 +905,7 @@ export function generateSidecarPythonPreamble(
   const entryLiteral = JSON.stringify(options.entryPath);
   const seedLiteral = JSON.stringify(seedTag);
   const expectedLiteral = JSON.stringify(expectedHex);
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
 
   const lines: string[] = [];
   lines.push(`import builtins as _sc_bi_${tag}`);
@@ -812,6 +934,11 @@ export function generateSidecarPythonPreamble(
   lines.push(`    _sc_h_${tag}.update(b"\\x00")`);
   lines.push(`    _sc_sidecars_${tag} = ${sidecarsLiteral}`);
   lines.push(`    _sc_base_${tag} = _sc_pathlib_${tag}.Path(__file__).resolve().parent`);
+  lines.push(`    def _sc_read_${tag}(_sc_p_${tag}):`);
+  lines.push(`        _sc_sz_${tag} = _sc_p_${tag}.stat().st_size`);
+  lines.push(`        if _sc_sz_${tag} > ${maxReadBytes}:`);
+  lines.push(`            raise _sc_bi_${tag}.RuntimeError("integrity binding mismatch")`);
+  lines.push(`        return _sc_p_${tag}.read_bytes()`);
   lines.push(`    for _sc_sp_${tag} in _sc_sidecars_${tag}:`);
   lines.push(`        _sc_h_${tag}.update(_sc_sp_${tag}.encode("utf-8"))`);
   lines.push(`        _sc_h_${tag}.update(b"\\x00")`);
@@ -819,14 +946,23 @@ export function generateSidecarPythonPreamble(
   lines.push(`        if not _sc_sp_path_${tag}.is_absolute():`);
   lines.push(`            _sc_sp_path_${tag} = _sc_base_${tag} / _sc_sp_${tag}`);
   lines.push(`        try:`);
-  lines.push(`            _sc_h_${tag}.update(_sc_sp_path_${tag}.read_bytes())`);
-  lines.push(`        except _sc_bi_${tag}.Exception:`);
+  lines.push(`            _sc_h_${tag}.update(_sc_read_${tag}(_sc_sp_path_${tag}))`);
+  lines.push(`        except _sc_bi_${tag}.Exception as _sc_rd_err_${tag}:`);
+  // The ceiling refusal is final: do not let the zipapp fallback re-read the
+  // same oversized on-disk file through __loader__.get_data.
+  lines.push(
+    `            if _sc_bi_${tag}.isinstance(_sc_rd_err_${tag}, _sc_bi_${tag}.RuntimeError) and _sc_bi_${tag}.str(_sc_rd_err_${tag}) == "integrity binding mismatch":`,
+  );
+  lines.push(`                raise`);
   // Inside a zipapp (.pyz) the siblings are archive members, not files: ask
   // the module's own loader for the same bytes before calling them missing.
   lines.push(`            try:`);
   lines.push(
-    `                _sc_h_${tag}.update(__loader__.get_data(_sc_bi_${tag}.__import__("os").path.join(_sc_bi_${tag}.__import__("os").path.dirname(__file__), _sc_sp_${tag})))`,
+    `                _sc_zip_b_${tag} = __loader__.get_data(_sc_bi_${tag}.__import__("os").path.join(_sc_bi_${tag}.__import__("os").path.dirname(__file__), _sc_sp_${tag}))`,
   );
+  lines.push(`                if len(_sc_zip_b_${tag}) > ${maxReadBytes}:`);
+  lines.push(`                    raise _sc_bi_${tag}.RuntimeError("integrity binding mismatch")`);
+  lines.push(`                _sc_h_${tag}.update(_sc_zip_b_${tag})`);
   lines.push(`            except _sc_bi_${tag}.Exception:`);
   lines.push(`                raise _sc_bi_${tag}.RuntimeError("integrity binding mismatch") from None`);
   lines.push(`        _sc_h_${tag}.update(b"\\x00")`);
@@ -1294,6 +1430,14 @@ export interface SidecarWasmLoaderInjectOptions {
   readonly carrier?: SidecarJsCarrier;
   readonly bindingName?: string;
   /**
+   * Enforcement mode for this emitted hook. The runtime must never read it back
+   * out of the artifact: `softFold` is not part of the binding digest, so a note
+   * edited to claim soft-fold would otherwise downgrade strip⇒fail to a no-op.
+   * Defaults to hard (throw on mismatch), which is what bind-time hard mode
+   * produces.
+   */
+  readonly softFold?: boolean;
+  /**
    * Optional absolute directory used to resolve relative sidecar paths from
    * the note. When omitted, the hook uses the loader file's directory
    * (`__dirname` / `import.meta.url`).
@@ -1304,6 +1448,12 @@ export interface SidecarWasmLoaderInjectOptions {
    * enforcement uses the code identity and the binding section.
    */
   readonly protectedExportNames?: readonly string[];
+  /**
+   * Ceiling on a single runtime sidecar read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarWasmLoaderInjectResult {
@@ -1359,6 +1509,8 @@ export function generateSidecarWasmLoaderSnippet(
   const bindingName = options.bindingName ?? `${WASM_SIDECAR_LOADER_MARKER}_${tag}`;
   assertJsBindingName(bindingName);
   const isEsm = options.carrier === "module";
+  const softFold = options.softFold === true;
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
   const reqHelperAlias = `_resolveWasmLoaderRequire_${tag}`;
   const idsLiteral = JSON.stringify(list);
   const sectionLiteral = JSON.stringify(WASM_SIDECAR_SECTION_NAME);
@@ -1481,7 +1633,7 @@ export function generateSidecarWasmLoaderSnippet(
   lines.push(`  function __readSidecar(label, baseDir) {`);
   lines.push(`    var abs = label;`);
   lines.push(`    try { if (!_path.isAbsolute(abs) && typeof baseDir === "string") abs = _path.join(baseDir, label); } catch (_eJoin) {}`);
-  lines.push(`    try { return _fs.readFileSync(abs); } catch (_eRead) { return Buffer.from("missing:" + String(label), "utf8"); }`);
+  lines.push(`    try { var _st = _fs.statSync(abs); if (_st.size > ${maxReadBytes}) throw new Error("sidecar too large"); return _fs.readFileSync(abs); } catch (_eRead) { return Buffer.from("missing:" + String(label), "utf8"); }`);
   lines.push(`  }`);
   lines.push(`  function __verify(bytes) {`);
   lines.push(`    var raw = __readNote(bytes);`);
@@ -1495,7 +1647,7 @@ export function generateSidecarWasmLoaderSnippet(
   lines.push(`    var seedTag = typeof note.seedTag === "string" ? note.seedTag : "bla-sidecar-v1";`);
   lines.push(`    var entryPath = typeof note.entryPath === "string" ? note.entryPath : "";`);
   lines.push(`    var sidecarPaths = Array.isArray(note.sidecarPaths) ? note.sidecarPaths.filter(function(p){ return typeof p === "string" && p.length > 0; }) : [];`);
-  lines.push(`    var softFold = note.softFold === true;`);
+  lines.push(`    var softFold = ${softFold ? "true" : "false"};`);
   lines.push(`    var baseDir = __resolveBase();`);
   lines.push(`    var h = _c.createHash("sha256");`);
   lines.push(`    h.update(entryPath);`);
@@ -1563,7 +1715,10 @@ export function generateSidecarWasmLoaderSnippet(
   lines.push(`    return Promise.resolve(source).then(function(response) {`);
   lines.push(`      if (typeof Response !== "function" || !(response instanceof Response) ||`);
   lines.push(`          !response.ok || response.bodyUsed || response.headers.get("Content-Type") !== "application/wasm") return response;`);
+  lines.push(`      var _cl = response.headers.get("Content-Length");`);
+  lines.push(`      if (_cl !== null && Number(_cl) > ${maxReadBytes}) throw new Error("integrity binding mismatch");`);
   lines.push(`      return Response.prototype.clone.call(response).arrayBuffer().then(function(bytes) {`);
+  lines.push(`        if (bytes.byteLength > ${maxReadBytes}) throw new Error("integrity binding mismatch");`);
   lines.push(`        __enforce(bytes);`);
   lines.push(`        return response;`);
   lines.push(`      });`);
@@ -1619,6 +1774,7 @@ export function entangleWasmLoaderWithSidecars(options: {
   readonly wasmBytes: Uint8Array;
   readonly carrier?: SidecarJsCarrier;
   readonly baseDir?: string;
+  readonly softFold?: boolean;
 }): {
   readonly code: string;
   readonly inject: SidecarWasmLoaderInjectResult;
@@ -1630,6 +1786,7 @@ export function entangleWasmLoaderWithSidecars(options: {
     carrier: options.carrier ??
       (parseNodeRuntimeJavaScript(options.loaderSource).sourceType === "module" ? "module" : "commonjs"),
     baseDir: options.baseDir,
+    softFold: options.softFold === true,
   });
   return {
     code: prependWasmSidecarLoaderHook(options.loaderSource, inject.preamble),
@@ -1862,11 +2019,11 @@ export interface DiscoveredNodeWasmJsLoader {
 
 function readWasmLoaderCandidateSource(absPath: string): string | null {
   try {
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_WASM_LOADER_CANDIDATE_BYTES) {
+    const read = readBoundedRegularFile(absPath, MAX_WASM_LOADER_CANDIDATE_BYTES);
+    if (read.kind !== "ok" || read.bytes.byteLength === 0) {
       return null;
     }
-    return readFileSync(absPath, "utf8");
+    return read.bytes.toString("utf8");
   } catch {
     return null;
   }
@@ -1940,6 +2097,136 @@ export function isWasmSidecarLoaderHookWired(options: {
     (c) =>
       c.source.includes(WASM_SIDECAR_LOADER_MARKER) && c.source.includes(identity),
   );
+}
+
+/** Browser WASM loader extensions (classic script and ES module). */
+const BROWSER_WASM_JS_LOADER_EXTENSIONS = [".js", ".mjs"] as const;
+
+/**
+ * Node-only APIs a browser loader cannot use. `import.meta.url` is fine;
+ * `import.meta.dirname` / `filename` and node builtins are not.
+ */
+const NODE_ONLY_BROWSER_LOADER_RE =
+  /\brequire\s*\(|\bmodule\s*\.\s*exports\b|\b__dirname\b|\b__filename\b|\bprocess\s*\.\s*(?:env|argv|cwd|exit|platform|versions|stdout|stderr|stdin|on|nextTick|binding)\b|["'`]node:[a-z_/]+["'`]|["'`](?:fs|path|os|crypto|child_process|http|https|net|url|util|stream|worker_threads|electron)["'`]|\bimport\s*\.\s*meta\s*\.\s*(?:dirname|filename)\b/;
+
+const BROWSER_FETCH_LOADER_RE = /\bfetch\s*\(/;
+
+/** Skip tests, typings, and minified bundles for browser loaders too. */
+export function isBrowserWasmJsLoaderFilename(filename: string): boolean {
+  const base = basename(filename);
+  const lower = base.toLowerCase();
+  if (UNSAFE_WASM_LOADER_NAME.test(base) || lower.endsWith(".min.js") || lower.endsWith(".min.mjs")) {
+    return false;
+  }
+  return BROWSER_WASM_JS_LOADER_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export type BrowserWasmJsLoaderCarrier = "module" | "script";
+
+/**
+ * Infer the browser carrier for a candidate loader, or `null` when the file
+ * cannot be rewritten safely. A `.mjs` file, or one with static ESM import /
+ * export-from syntax, is a module; static imports are refused because they
+ * evaluate before the prepended hook. Import-less `.js` loaders are treated as
+ * classic scripts (the browser snippet then resolves sidecars from the page).
+ */
+export function detectBrowserWasmLoaderCarrier(
+  filename: string,
+  source: string,
+): BrowserWasmJsLoaderCarrier | null {
+  if (!isBrowserWasmJsLoaderFilename(filename)) return null;
+  const lower = basename(filename).toLowerCase();
+  try {
+    const program = parseNodeRuntimeJavaScript(source);
+    const specs = listStaticEsmModuleSpecifiers(source);
+    if (lower.endsWith(".mjs") || program.sourceType === "module") {
+      if (program.body.some((statement) => statement.type === "ReturnStatement")) return null;
+      return specs !== null && specs.length === 0 ? "module" : null;
+    }
+    return "script";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Conservative browser auto-wire predicate: a `.js` / `.mjs` file that loads
+ * the named `.wasm` with `fetch` and an async WebAssembly API, has no Node-only
+ * APIs, and is not already entangled. Sync-only `new WebAssembly.Module`
+ * loaders are refused because the browser hook cannot cover them.
+ */
+export function isSafeBrowserWasmJsLoader(options: {
+  readonly source: string;
+  readonly filename: string;
+  readonly wasmBasename: string;
+}): boolean {
+  if (!isBrowserWasmJsLoaderFilename(options.filename)) return false;
+  if (options.source.length > MAX_WASM_LOADER_AUTOWIRE_CHARS) return false;
+  if (ALREADY_ENTANGLED_JS_RE.test(options.source)) return false;
+  if (options.source.includes(WASM_SIDECAR_LOADER_MARKER)) return false;
+  if (detectBrowserWasmLoaderCarrier(options.filename, options.source) === null) return false;
+  if (!WASM_INSTANTIATE_API_RE.test(options.source)) return false;
+  if (!BROWSER_FETCH_LOADER_RE.test(options.source)) return false;
+  if (NODE_ONLY_BROWSER_LOADER_RE.test(options.source)) return false;
+  return sourceMentionsWasmBasename(options.source, options.wasmBasename);
+}
+
+export interface BrowserWasmJsLoaderCandidate {
+  readonly name: string;
+  readonly source: string;
+}
+
+/**
+ * Pick a single same-directory browser loader with the Node ranking rules, or
+ * `null` when none qualify, several tie, or only an app-shaped name does.
+ */
+export function selectBrowserWasmJsLoader(
+  wasmBasename: string,
+  candidates: readonly BrowserWasmJsLoaderCandidate[],
+): string | null {
+  const qualifying = candidates.filter((c) =>
+    isSafeBrowserWasmJsLoader({
+      source: c.source,
+      filename: c.name,
+      wasmBasename,
+    }),
+  );
+  if (qualifying.length === 0) return null;
+  const scored = qualifying.map((c) => ({
+    c,
+    score: wasmLoaderPreference(c.name, wasmBasename),
+    ext: wasmLoaderExtRank(c.name),
+  }));
+  scored.sort(
+    (a, b) =>
+      a.score - b.score || a.ext - b.ext || a.c.name.localeCompare(b.c.name),
+  );
+  const best = scored[0]!;
+  if (best.score >= 3) return null;
+  const ties = scored.filter((s) => s.score === best.score && s.ext === best.ext);
+  if (ties.length > 1) return null;
+  return best.c.name;
+}
+
+/** Same-directory browser loader discovery, mirroring discoverNodeWasmJsLoader. */
+export function discoverBrowserWasmJsLoader(options: {
+  readonly wasmBasename: string;
+  readonly searchDirectories: readonly string[];
+}): DiscoveredNodeWasmJsLoader | null {
+  const seen = new Set<string>();
+  for (const directory of options.searchDirectories) {
+    if (typeof directory !== "string" || directory.length === 0) continue;
+    if (seen.has(directory)) continue;
+    seen.add(directory);
+    const candidates = listSameDirNodeWasmJsLoaderCandidates(directory).filter((c) =>
+      isBrowserWasmJsLoaderFilename(c.name),
+    );
+    const selected = selectBrowserWasmJsLoader(options.wasmBasename, candidates);
+    if (!selected) continue;
+    const hit = candidates.find((c) => c.name === selected || c.absPath === selected);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 
@@ -2232,636 +2519,6 @@ export function verifyBunSidecarCompanionNote(
   };
 }
 
-
-
-/** In-archive companion note path inside an Electron `.asar` (Pickle member). */
-export const ASAR_SIDECAR_ARCHIVE_NOTE_PATH = ".bla/sidecar.v1.json" as const;
-export const ASAR_SIDECAR_ARCHIVE_NOTE_KIND = "asar-archive-note" as const;
-
-export interface AsarSidecarArchiveNote {
-  readonly schema: typeof SIDECAR_ENTANGLE_SCHEMA;
-  readonly kind: typeof ASAR_SIDECAR_ARCHIVE_NOTE_KIND;
-  readonly digest: string;
-  readonly seedTag: string;
-  readonly entryPath: string;
-  readonly sidecarPaths: readonly string[];
-  readonly softFold: boolean;
-  readonly mode: "sidecars";
-}
-
-export interface SidecarAsarInjectOptions {
-  readonly entryPath: string;
-  readonly sidecarPaths: readonly string[];
-  readonly seedTag?: string;
-  /** Offline expected digest (from computeSidecarBindingDigest). */
-  readonly expectedHex: string;
-  readonly softFold?: boolean;
-}
-
-export interface SidecarAsarInjectResult {
-  readonly schema: typeof SIDECAR_ENTANGLE_SCHEMA;
-  readonly kind: typeof ASAR_SIDECAR_ARCHIVE_NOTE_KIND;
-  /** UTF-8 JSON archive note (written as `.bla/sidecar.v1.json` member). */
-  readonly noteJson: string;
-  readonly note: AsarSidecarArchiveNote;
-  readonly expectedHex: string;
-  readonly expectedU32: number;
-  readonly softFold: boolean;
-  readonly sidecarCount: number;
-  /** Canonical in-archive member path for the note. */
-  readonly archiveNotePath: typeof ASAR_SIDECAR_ARCHIVE_NOTE_PATH;
-}
-
-/**
- * Build an ASAR archive-note that embeds the protect-time sidecar binding
- * digest + path labels. The note is planted as the Pickle member
- * `.bla/sidecar.v1.json` (not a sibling on disk). Strip/alter detection is via
- * host-side `verifyAsarSidecarArchiveNote` and optional in-archive main JS preamble.
- *
- * Typical sidecars are in-archive decoys such as `enclave/hardware-tee-bridge.js`.
- *
- * DEFENSIVE ONLY. Opt-in. No crack / RE advice.
- */
-export function generateSidecarAsarArchiveNote(
-  options: SidecarAsarInjectOptions,
-): SidecarAsarInjectResult {
-  const sidecars = (options.sidecarPaths ?? []).filter((p) => p.length > 0);
-  const seedTag = options.seedTag ?? "bla-sidecar-v1";
-  const softFold = options.softFold === true;
-  const expectedHex = options.expectedHex.toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(expectedHex)) {
-    throw new Error("expectedHex must be a 64-char lowercase hex SHA-256 digest");
-  }
-  const expectedU32 = parseInt(expectedHex.slice(0, 8), 16) >>> 0;
-  const note: AsarSidecarArchiveNote = {
-    schema: SIDECAR_ENTANGLE_SCHEMA,
-    kind: ASAR_SIDECAR_ARCHIVE_NOTE_KIND,
-    digest: expectedHex,
-    seedTag,
-    entryPath: options.entryPath,
-    sidecarPaths: sidecars,
-    softFold,
-    mode: "sidecars",
-  };
-  const noteJson = `${JSON.stringify(note, null, 2)}\n`;
-  return {
-    schema: SIDECAR_ENTANGLE_SCHEMA,
-    kind: ASAR_SIDECAR_ARCHIVE_NOTE_KIND,
-    noteJson,
-    note,
-    expectedHex,
-    expectedU32,
-    softFold,
-    sidecarCount: sidecars.length,
-    archiveNotePath: ASAR_SIDECAR_ARCHIVE_NOTE_PATH,
-  };
-}
-
-export interface SidecarAsarBindResult {
-  readonly plan: SidecarEntanglePlan;
-  readonly digest: SidecarBindingDigest;
-  readonly inject: SidecarAsarInjectResult;
-  /** Archive-note JSON bytes to plant as `.bla/sidecar.v1.json` (entry asar rebuilt). */
-  readonly noteBytes: Buffer;
-}
-
-/**
- * Plan + bind for an Electron ASAR entry: compute the offline digest from
- * in-memory in-archive sidecar member bytes and return a `bound` plan plus
- * archive-note bytes. Uses sidecars-mode digest; the asar is repacked with the
- * note member (real app modules otherwise untouched by this helper).
- */
-export function bindAsarSidecarEntanglement(
-  options: SidecarEntanglePlanOptions & {
-    readonly entryBytes: Uint8Array;
-    readonly sidecarBytes: readonly Uint8Array[];
-  },
-): SidecarAsarBindResult {
-  const plan = planSidecarEntanglement(withBoundFileBytes(options));
-  if (options.sidecarBytes.length !== plan.sidecarPaths.length) {
-    throw new Error("sidecarBytes length must match sidecarPaths length");
-  }
-  const digest = computeSidecarBindingDigest(
-    { pathLabel: options.entryPath, bytes: options.entryBytes },
-    plan.sidecarPaths.map((pathLabel, i) => ({
-      pathLabel,
-      bytes: options.sidecarBytes[i]!,
-    })),
-    plan.seedTag,
-    "sidecars",
-  );
-  const inject = generateSidecarAsarArchiveNote({
-    entryPath: options.entryPath,
-    sidecarPaths: plan.sidecarPaths,
-    seedTag: plan.seedTag,
-    expectedHex: digest.hex,
-    softFold: plan.softFold,
-  });
-  const boundPlan: SidecarEntanglePlan = {
-    ...plan,
-    entryHookKind: "asar-archive-note",
-    status: "bound",
-    note: "Bound — ASAR archive note `.bla/sidecar.v1.json` ready; plant as Pickle member with decoy sidecars; optionally prepend generateSidecarAsarMainJsPreamble to the main JS member. Strip/alter fails closed.",
-  };
-  return {
-    plan: boundPlan,
-    digest,
-    inject,
-    noteBytes: Buffer.from(inject.noteJson, "utf8"),
-  };
-}
-
-/**
- * Convenience: given final in-archive sidecar member bytes + ASAR entry label,
- * produce the archive note. Returns null when there are no sidecars to bind.
- * Does NOT rewrite other members — caller plants `noteBytes` and repacks.
- */
-export function entangleAsarEntryWithSidecars(options: {
-  readonly entryPath: string;
-  readonly entryBytes: Uint8Array;
-  readonly sidecars: readonly SidecarBindingPart[];
-  readonly seedTag?: string;
-  readonly softFold?: boolean;
-}): SidecarAsarBindResult | null {
-  if (options.sidecars.length === 0) return null;
-  return bindAsarSidecarEntanglement({
-    entryPath: options.entryPath,
-    sidecarPaths: options.sidecars.map((s) => s.pathLabel),
-    seedTag: options.seedTag,
-    softFold: options.softFold,
-    entryBytes: options.entryBytes,
-    sidecarBytes: options.sidecars.map((s) => s.bytes),
-    fileBytes: Object.fromEntries(
-      options.sidecars.map((s) => [s.pathLabel, Buffer.from(s.bytes)]),
-    ),
-  });
-}
-
-export interface AsarSidecarVerifyOptions {
-  /** Archive note JSON bytes (or parsed UTF-8 string), or full ASAR buffer to unpack. */
-  readonly noteBytes?: Uint8Array | string;
-  /** Full ASAR bytes — when set, note is read from `.bla/sidecar.v1.json` member. */
-  readonly asarBytes?: Uint8Array;
-  /**
-   * In-memory archive members keyed by relative path (overrides asar unpack /
-   * disk). Used for unit tests and protect-time checks.
-   */
-  readonly memberBytes?: Readonly<Record<string, Uint8Array>>;
-}
-
-export interface AsarSidecarVerifyResult {
-  readonly ok: boolean;
-  readonly reason?: string;
-  readonly note?: AsarSidecarArchiveNote;
-  readonly expectedHex?: string;
-  readonly measuredHex?: string;
-  readonly measuredU32?: number;
-  readonly softFold?: boolean;
-}
-
-function parseAsarSidecarArchiveNote(
-  raw: string,
-): { ok: true; note: AsarSidecarArchiveNote } | { ok: false; reason: string } {
-  try {
-    const parsed = JSON.parse(raw) as AsarSidecarArchiveNote;
-    if (
-      parsed.schema !== SIDECAR_ENTANGLE_SCHEMA ||
-      parsed.kind !== ASAR_SIDECAR_ARCHIVE_NOTE_KIND ||
-      typeof parsed.digest !== "string" ||
-      !/^[0-9a-f]{64}$/i.test(parsed.digest)
-    ) {
-      return { ok: false, reason: "asar archive note malformed" };
-    }
-    return {
-      ok: true,
-      note: {
-        schema: SIDECAR_ENTANGLE_SCHEMA,
-        kind: ASAR_SIDECAR_ARCHIVE_NOTE_KIND,
-        digest: parsed.digest.toLowerCase(),
-        seedTag: typeof parsed.seedTag === "string" ? parsed.seedTag : "bla-sidecar-v1",
-        entryPath: typeof parsed.entryPath === "string" ? parsed.entryPath : "",
-        sidecarPaths: Array.isArray(parsed.sidecarPaths)
-          ? parsed.sidecarPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
-          : [],
-        softFold: parsed.softFold === true,
-        mode: "sidecars",
-      },
-    };
-  } catch {
-    return { ok: false, reason: "asar archive note is not valid JSON" };
-  }
-}
-
-/**
- * Host-side strip⇒fail check for ASAR archive notes: parse
- * `.bla/sidecar.v1.json`, re-hash listed in-archive member bytes with the same
- * layout as `computeSidecarBindingDigest` (sidecars mode), and compare to the
- * embedded digest. Missing note / missing member / altered member ⇒ ok:false.
- *
- * DEFENSIVE ONLY — for tests, loaders, and harden post-pass verification.
- */
-export function verifyAsarSidecarArchiveNote(
-  options: AsarSidecarVerifyOptions,
-): AsarSidecarVerifyResult {
-  let noteRaw: string | undefined;
-  const members: Record<string, Uint8Array> = {
-    ...(options.memberBytes ?? {}),
-  };
-
-  if (options.asarBytes) {
-    try {
-      const unpacked = unpackAsarBuffer(Buffer.from(options.asarBytes));
-      for (const vf of unpacked) {
-        if (!(vf.relativePath in members)) {
-          members[vf.relativePath] = vf.content;
-        }
-      }
-    } catch {
-      return { ok: false, reason: "asar archive could not be unpacked" };
-    }
-  }
-
-  if (options.noteBytes !== undefined) {
-    noteRaw =
-      typeof options.noteBytes === "string"
-        ? options.noteBytes
-        : Buffer.from(options.noteBytes).toString("utf8");
-  } else if (members[ASAR_SIDECAR_ARCHIVE_NOTE_PATH]) {
-    noteRaw = Buffer.from(members[ASAR_SIDECAR_ARCHIVE_NOTE_PATH]!).toString("utf8");
-  } else {
-    return { ok: false, reason: "asar archive note not supplied" };
-  }
-
-  const parsed = parseAsarSidecarArchiveNote(noteRaw);
-  if (!parsed.ok) return { ok: false, reason: parsed.reason };
-  const note = parsed.note;
-
-  const collectedParts = collectSidecarVerifyParts({
-    sidecarPaths: note.sidecarPaths,
-    overrides: members,
-    missingPolicy: "marker",
-    requireBaseDir: false,
-  });
-  if (!collectedParts.ok) {
-    return { ok: false, reason: collectedParts.reason };
-  }
-  const sidecarParts = collectedParts.parts;
-
-  const measured = computeSidecarBindingDigest(
-    {
-      pathLabel: note.entryPath,
-      bytes: new Uint8Array(0),
-    },
-    sidecarParts,
-    note.seedTag,
-    "sidecars",
-  );
-
-  if (measured.hex === note.digest) {
-    return {
-      ok: true,
-      note,
-      expectedHex: note.digest,
-      measuredHex: measured.hex,
-      measuredU32: measured.u32,
-      softFold: note.softFold,
-    };
-  }
-
-  if (note.softFold) {
-    return {
-      ok: false,
-      reason: "integrity binding mismatch (soft-fold)",
-      note,
-      expectedHex: note.digest,
-      measuredHex: measured.hex,
-      measuredU32: (measured.u32 ^ 0xffffffff) >>> 0,
-      softFold: true,
-    };
-  }
-
-  return {
-    ok: false,
-    reason: "integrity binding mismatch",
-    note,
-    expectedHex: note.digest,
-    measuredHex: measured.hex,
-    measuredU32: measured.u32,
-    softFold: false,
-  };
-}
-
-
-/** Marker substring embedded in ASAR main JS strip⇒fail preambles (detect / idempotency). */
-export const ASAR_SIDECAR_MAIN_JS_MARKER = "__blaAsarSidecarDigest" as const;
-
-/**
- * Resolve an asar-root-relative member path so it can be read via
- * `path.join(__dirname, …)` from a main module that may live in a subdirectory.
- */
-export function asarMemberPathFromMain(
-  mainRelativePath: string,
-  memberRelativePath: string,
-): string {
-  const main = mainRelativePath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const member = memberRelativePath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const slash = main.lastIndexOf("/");
-  const mainDir = slash === -1 ? "" : main.slice(0, slash);
-  if (!mainDir) return member;
-  const mainParts = mainDir.split("/").filter((p) => p.length > 0 && p !== ".");
-  const memberParts = member.split("/").filter((p) => p.length > 0 && p !== ".");
-  let i = 0;
-  while (
-    i < mainParts.length &&
-    i < memberParts.length &&
-    mainParts[i] === memberParts[i]
-  ) {
-    i++;
-  }
-  const ups = mainParts.length - i;
-  const down = memberParts.slice(i);
-  const rel = [...Array.from({ length: ups }, () => ".."), ...down].join("/");
-  return rel.length > 0 ? rel : ".";
-}
-
-/**
- * Pick the Electron main JS member inside an ASAR: `package.json#main` when it
- * points at an in-archive `.js/.mjs/.cjs`, else common entry filenames, else the
- * first top-level JS member that is not a BLA decoy.
- */
-export function selectAsarMainJsMember(
-  members: readonly { readonly relativePath: string; readonly content?: Uint8Array }[],
-): string | null {
-  const normalized = members.map((m) => ({
-    relativePath: m.relativePath.replaceAll("\\", "/"),
-    content: m.content,
-  }));
-  const byPath = new Map(normalized.map((m) => [m.relativePath, m]));
-  const pkg = byPath.get("package.json");
-  if (pkg?.content) {
-    try {
-      const json = JSON.parse(Buffer.from(pkg.content).toString("utf8")) as {
-        main?: unknown;
-      };
-      if (typeof json.main === "string" && json.main.length > 0) {
-        const main = json.main.replaceAll("\\", "/").replace(/^\.\//, "");
-        if (byPath.has(main) && /\.(mjs|cjs|js)$/i.test(main)) return main;
-      }
-    } catch {
-      /* ignore malformed package.json */
-    }
-  }
-  for (const candidate of [
-    "main.js",
-    "index.js",
-    "app.js",
-    "src/main.js",
-    "src/index.js",
-    "lib/main.js",
-    "lib/index.js",
-  ]) {
-    if (byPath.has(candidate)) return candidate;
-  }
-  for (const m of normalized) {
-    const p = m.relativePath;
-    if (p.includes("/")) continue;
-    if (!/\.(mjs|cjs|js)$/i.test(p)) continue;
-    if (p.startsWith(".")) continue;
-    return p;
-  }
-  return null;
-}
-
-export interface SidecarAsarMainJsInjectOptions {
-  /** Entry path label used in the binding digest (usually the `.asar` basename). */
-  readonly entryPath: string;
-  /** In-archive relative path of the main JS member that will host the preamble. */
-  readonly mainRelativePath: string;
-  /** Runtime carrier resolved from the archive's package context. */
-  readonly carrier?: SidecarJsCarrier;
-  /** Asar-root-relative sidecar member paths (digest labels). */
-  readonly sidecarPaths: readonly string[];
-  readonly seedTag?: string;
-  readonly expectedHex: string;
-  readonly softFold?: boolean;
-  readonly bindingName?: string;
-}
-
-export interface SidecarAsarMainJsInjectResult {
-  readonly schema: typeof SIDECAR_ENTANGLE_SCHEMA;
-  readonly preamble: string;
-  readonly bindingName: typeof ASAR_SIDECAR_MAIN_JS_MARKER | string;
-  readonly expectedHex: string;
-  readonly expectedU32: number;
-  readonly softFold: boolean;
-  readonly sidecarCount: number;
-  readonly mainRelativePath: string;
-  /** Asar-root path labels hashed into the digest. */
-  readonly sidecarPathLabels: readonly string[];
-  /** Paths used with `path.join(__dirname, …)` from the main member. */
-  readonly sidecarReadPaths: readonly string[];
-}
-
-/**
- * Emit an Electron-ASAR main JS preamble that re-measures in-archive sidecar
- * members via fs-patched `readFileSync` (paths resolved from the main member's
- * `__dirname` back to the asar root) and compares against the protect-time
- * digest. Digest path *labels* stay asar-root-relative so they match
- * `generateSidecarAsarArchiveNote` / `verifyAsarSidecarArchiveNote`.
- *
- * DEFENSIVE ONLY. Opt-in. No crack / RE advice.
- */
-export function generateSidecarAsarMainJsPreamble(
-  options: SidecarAsarMainJsInjectOptions,
-): SidecarAsarMainJsInjectResult {
-  const sidecars = (options.sidecarPaths ?? []).filter((p) => p.length > 0);
-  const seedTag = options.seedTag ?? "bla-sidecar-v1";
-  const softFold = options.softFold === true;
-  const bindingName = options.bindingName ?? ASAR_SIDECAR_MAIN_JS_MARKER;
-  assertJsBindingName(bindingName);
-  const expectedHex = options.expectedHex.toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(expectedHex)) {
-    throw new Error("expectedHex must be a 64-char lowercase hex SHA-256 digest");
-  }
-  const expectedU32 = parseInt(expectedHex.slice(0, 8), 16) >>> 0;
-  const mainRelativePath = options.mainRelativePath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const readPaths = sidecars.map((sp) => asarMemberPathFromMain(mainRelativePath, sp));
-  const labelsLiteral = JSON.stringify(sidecars);
-  const readsLiteral = JSON.stringify(readPaths);
-  const entryLiteral = JSON.stringify(options.entryPath);
-  const seedLiteral = JSON.stringify(seedTag);
-  const isEsm = (options.carrier ?? (/\.mjs$/i.test(mainRelativePath) ? "module" : "commonjs")) === "module";
-  const reqAlias = `_resolveAsarRequire_${expectedHex.slice(0, 8)}`;
-
-  const lines: string[] = [];
-  if (isEsm) lines.push(`import { createRequire as ${reqAlias} } from "node:module";`);
-  lines.push(`(function(){`);
-  lines.push(`  var __expected = ${JSON.stringify(expectedHex)};`);
-  lines.push(`  var ${bindingName} = 0;`);
-  lines.push(`  try {`);
-  lines.push(`    var _req = ${isEsm ? `${reqAlias}(import.meta.url)` : "require"};`);
-  lines.push(`    var _c = _req("node:crypto");`);
-  lines.push(`    var _fs = _req("node:fs");`);
-  lines.push(`    var _path = _req("node:path");`);
-  lines.push(isEsm
-    ? `    var baseDir = _path.dirname(_req("node:url").fileURLToPath(import.meta.url));`
-    : `    var baseDir = (typeof __dirname === "string" ? __dirname : null);`);
-  lines.push(`    var h = _c.createHash("sha256");`);
-  lines.push(`    var entryLabel = ${entryLiteral};`);
-  lines.push(`    h.update(entryLabel);`);
-  lines.push(`    h.update(String.fromCharCode(0));`);
-  lines.push(`    var sidecars = ${labelsLiteral};`);
-  lines.push(`    var reads = ${readsLiteral};`);
-  lines.push(`    for (var i = 0; i < sidecars.length; i++) {`);
-  lines.push(`      var sp = sidecars[i];`);
-  lines.push(`      var spAbs = reads[i];`);
-  lines.push(
-    `      if (!_path.isAbsolute(spAbs) && typeof baseDir === "string") spAbs = _path.join(baseDir, spAbs);`,
-  );
-  lines.push(`      h.update(sp);`);
-  lines.push(`      h.update(String.fromCharCode(0));`);
-  lines.push(
-    `      try { h.update(_fs.readFileSync(spAbs)); } catch (_e1) { h.update("missing:" + String(sp)); }`,
-  );
-  lines.push(`      h.update(String.fromCharCode(0));`);
-  lines.push(`    }`);
-  lines.push(`    h.update(${seedLiteral});`);
-  lines.push(`    var hex = h.digest("hex");`);
-  lines.push(`    ${bindingName} = parseInt(hex.slice(0, 8), 16) >>> 0;`);
-  if (softFold) {
-    lines.push(
-      `    if (hex !== __expected) { ${bindingName} = (${bindingName} ^ 0xffffffff) >>> 0; }`,
-    );
-  } else {
-    lines.push(
-      `    if (hex !== __expected) { throw new Error("integrity binding mismatch"); }`,
-    );
-  }
-  lines.push(`  } catch (_e2) {`);
-  if (softFold) {
-    lines.push(`    ${bindingName} = 0;`);
-  } else {
-    lines.push(
-      `    if (_e2 && _e2.message === "integrity binding mismatch") throw _e2;`,
-    );
-    lines.push(`    throw new Error("integrity binding mismatch");`);
-  }
-  lines.push(`  }`);
-  lines.push(`  return ${bindingName};`);
-  lines.push(`})();`);
-
-  return {
-    schema: SIDECAR_ENTANGLE_SCHEMA,
-    preamble: lines.join("\n"),
-    bindingName,
-    expectedHex,
-    expectedU32,
-    softFold,
-    sidecarCount: sidecars.length,
-    mainRelativePath,
-    sidecarPathLabels: sidecars,
-    sidecarReadPaths: readPaths,
-  };
-}
-
-/**
- * Prepend an ASAR main JS preamble after shebang / `"use strict"`, idempotent
- * when the marker is already present.
- */
-export function prependAsarMainJsPreamble(
-  entrySource: string,
-  preamble: string,
-): string {
-  if (entrySource.includes(ASAR_SIDECAR_MAIN_JS_MARKER)) return entrySource;
-  return prependJsPreamble(entrySource, preamble);
-}
-
-function resolveAsarMainJsCarrier(
-  main: string,
-  members: ReadonlyMap<string, Buffer>,
-): "module" | "commonjs" {
-  if (/\.mjs$/i.test(main)) return "module";
-  if (/\.cjs$/i.test(main)) return "commonjs";
-  for (let dir = posix.dirname(main); ; dir = posix.dirname(dir)) {
-    const manifest = members.get(posix.join(dir, "package.json"));
-    if (manifest !== undefined) {
-      try {
-        const type = readNodePackageType(manifest.toString("utf8"));
-        if (type !== undefined) return type;
-      } catch {
-        // Leave an invalid package manifest to the runtime.
-      }
-      break;
-    }
-    if (dir === "." || dir === "/") break;
-  }
-  const source = members.get(main)?.toString("utf8") ?? "";
-  return parseNodeRuntimeJavaScript(source).sourceType === "module" ? "module" : "commonjs";
-}
-
-/**
- * Plant (or refresh) the ASAR main JS strip⇒fail preamble on the selected main
- * member. Returns null when no suitable main JS member exists.
- */
-export function entangleAsarMainJsWithSidecars(options: {
-  readonly members: readonly {
-    readonly relativePath: string;
-    readonly content: Buffer;
-    readonly executable?: boolean;
-  }[];
-  readonly entryPath: string;
-  readonly expectedHex: string;
-  readonly sidecarPaths: readonly string[];
-  readonly seedTag?: string;
-  readonly softFold?: boolean;
-}): {
-  readonly mainRelativePath: string;
-  readonly inject: SidecarAsarMainJsInjectResult;
-  readonly members: {
-    relativePath: string;
-    content: Buffer;
-    executable?: true;
-  }[];
-} | null {
-  const mainRelativePath = selectAsarMainJsMember(options.members);
-  if (!mainRelativePath) return null;
-  const membersByPath = new Map(options.members.map((member) => [
-    member.relativePath.replaceAll("\\", "/"), member.content,
-  ]));
-  const inject = generateSidecarAsarMainJsPreamble({
-    entryPath: options.entryPath,
-    mainRelativePath,
-    carrier: resolveAsarMainJsCarrier(mainRelativePath, membersByPath),
-    sidecarPaths: options.sidecarPaths,
-    seedTag: options.seedTag,
-    expectedHex: options.expectedHex,
-    softFold: options.softFold,
-  });
-  type MemberOut = {
-    relativePath: string;
-    content: Buffer;
-    executable?: true;
-  };
-  const members: MemberOut[] = options.members.map((m): MemberOut => {
-    const rel = m.relativePath.replaceAll("\\", "/");
-    if (rel !== mainRelativePath) {
-      return m.executable
-        ? { relativePath: m.relativePath, content: m.content, executable: true }
-        : { relativePath: m.relativePath, content: m.content };
-    }
-    const next = prependAsarMainJsPreamble(
-      m.content.toString("utf8"),
-      inject.preamble,
-    );
-    const content = Buffer.from(next, "utf8");
-    return m.executable
-      ? { relativePath: m.relativePath, content, executable: true }
-      : { relativePath: m.relativePath, content };
-  });
-  return { mainRelativePath, inject, members };
-}
-
-
 /** Marker prefix inside the TYPE_ASCII marshal trailer for `.pyc` sidecar notes. */
 export const PYC_SIDECAR_MARSHAL_MARKER = "__blaPycSidecarDigest=" as const;
 export const PYC_SIDECAR_MARSHAL_KIND = "pyc-marshal-note" as const;
@@ -3133,8 +2790,11 @@ export function stripPycSidecarMarshalNote(entryBytes: Uint8Array): Buffer {
       return Buffer.concat([buf.subarray(0, recordStart), buf.subarray(recordEnd)]);
     }
   }
-  // Fallback: truncate from marker (may leave a dangling TYPE_ASCII header).
-  return buf.subarray(0, Math.max(0, at - 5));
+  // No framed record to drop: the marker is not ours (a customer constant, a
+  // chained weave, another tool's trailer). Leave the artifact untouched — the
+  // read side treats the same case as "not mine", and truncating from a guessed
+  // offset would delete the tail of the marshaled code object.
+  return buf;
 }
 
 /**
@@ -3233,6 +2893,12 @@ export interface SidecarPycLoaderInjectOptions {
    */
   readonly pycRelPaths: readonly string[];
   readonly bindingName?: string;
+  /**
+   * Ceiling on a single runtime read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarPycLoaderInjectResult {
@@ -3292,6 +2958,7 @@ export function generateSidecarPycLoaderSnippet(
   const markerLiteral = JSON.stringify(PYC_SIDECAR_MARSHAL_MARKER);
   const schemaLiteral = JSON.stringify(SIDECAR_ENTANGLE_SCHEMA);
   const kindLiteral = JSON.stringify(PYC_SIDECAR_MARSHAL_KIND);
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
 
   const lines: string[] = [];
   lines.push(`# ${PYC_SIDECAR_LOADER_MARKER}`);
@@ -3307,6 +2974,7 @@ export function generateSidecarPycLoaderSnippet(
   lines.push(`    _sc_kind_${tag} = ${kindLiteral}`);
   lines.push(`    _sc_marker_b_${tag} = _sc_marker_${tag}.encode("utf-8")`);
   lines.push(`    _sc_base_${tag} = _sc_pathlib_${tag}.Path(__file__).resolve().parent`);
+  lines.push(...pythonBoundedReadHelperLines(tag, maxReadBytes));
   lines.push(`    def _sc_strip_${tag}(_sc_buf_${tag}):`);
   lines.push(`        _sc_at_${tag} = _sc_buf_${tag}.rfind(_sc_marker_b_${tag})`);
   lines.push(`        if _sc_at_${tag} < 0:`);
@@ -3321,7 +2989,11 @@ export function generateSidecarPycLoaderSnippet(
   lines.push(
     `                return _sc_buf_${tag}[:_sc_start_${tag}] + _sc_buf_${tag}[_sc_end_${tag}:]`,
   );
-  lines.push(`        return _sc_buf_${tag}[: max(0, _sc_at_${tag} - 5)]`);
+  // Unframed marker: not ours. Return the buffer untouched, exactly like
+  // `stripPycSidecarMarshalNote` on the TS side; truncating from a guessed
+  // offset would delete the tail of the marshaled code object and diverge
+  // the loader identity from the host identity.
+  lines.push(`        return _sc_buf_${tag}`);
   lines.push(`    def _sc_extract_${tag}(_sc_buf_${tag}):`);
   lines.push(`        _sc_at_${tag} = _sc_buf_${tag}.rfind(_sc_marker_b_${tag})`);
   lines.push(`        if _sc_at_${tag} < 0:`);
@@ -3379,7 +3051,7 @@ export function generateSidecarPycLoaderSnippet(
   lines.push(`        if not _sc_path_${tag}.is_absolute():`);
   lines.push(`            _sc_path_${tag} = _sc_base_${tag} / _sc_rel_${tag}`);
   lines.push(`        try:`);
-  lines.push(`            _sc_raw_${tag} = _sc_path_${tag}.read_bytes()`);
+  lines.push(`            _sc_raw_${tag} = _sc_read_${tag}(_sc_path_${tag})`);
   lines.push(`        except Exception:`);
   lines.push(`            continue`);
   lines.push(
@@ -3402,7 +3074,7 @@ export function generateSidecarPycLoaderSnippet(
   lines.push(`            if not _sc_sib_${tag}.is_absolute():`);
   lines.push(`                _sc_sib_${tag} = _sc_dir_${tag} / _sc_sp_${tag}`);
   lines.push(`            try:`);
-  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_sib_${tag}.read_bytes()))`);
+  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_read_${tag}(_sc_sib_${tag})))`);
   lines.push(`            except Exception:`);
   lines.push(`                raise RuntimeError("integrity binding mismatch") from None`);
   lines.push(`        _sc_seed_${tag} = _sc_note_${tag}.get("seedTag")`);
@@ -3626,11 +3298,11 @@ export interface DiscoveredPythonPycLoader {
 
 function readPycLoaderCandidateSource(absPath: string): string | null {
   try {
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_PYC_LOADER_CANDIDATE_BYTES) {
+    const read = readBoundedRegularFile(absPath, MAX_PYC_LOADER_CANDIDATE_BYTES);
+    if (read.kind !== "ok" || read.bytes.byteLength === 0) {
       return null;
     }
-    return readFileSync(absPath, "utf8");
+    return read.bytes.toString("utf8");
   } catch {
     return null;
   }
@@ -4079,6 +3751,12 @@ export interface SidecarGgufLoaderInjectOptions {
    */
   readonly ggufRelPaths: readonly string[];
   readonly bindingName?: string;
+  /**
+   * Ceiling on a single runtime read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarGgufLoaderInjectResult {
@@ -4140,6 +3818,7 @@ export function generateSidecarGgufLoaderSnippet(
   const keyLiteral = JSON.stringify(GGUF_SIDECAR_METADATA_KEY);
   const schemaLiteral = JSON.stringify(SIDECAR_ENTANGLE_SCHEMA);
   const kindLiteral = JSON.stringify(GGUF_SIDECAR_METADATA_KIND);
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
 
   const lines: string[] = [];
   lines.push(`# ${GGUF_SIDECAR_LOADER_MARKER}`);
@@ -4154,6 +3833,7 @@ export function generateSidecarGgufLoaderSnippet(
   lines.push(`    _sc_schema_${tag} = ${schemaLiteral}`);
   lines.push(`    _sc_kind_${tag} = ${kindLiteral}`);
   lines.push(`    _sc_base_${tag} = _sc_pathlib_${tag}.Path(__file__).resolve().parent`);
+  lines.push(...pythonBoundedReadHelperLines(tag, maxReadBytes));
   lines.push(`    def _sc_skip_${tag}(_sc_buf_${tag}, _sc_off_${tag}, _sc_ty_${tag}, _sc_depth_${tag}):`);
   lines.push(`        if _sc_depth_${tag} > 64 or _sc_off_${tag} > len(_sc_buf_${tag}):`);
   lines.push(`            return None`);
@@ -4313,7 +3993,7 @@ export function generateSidecarGgufLoaderSnippet(
   lines.push(`        if not _sc_path_${tag}.is_absolute():`);
   lines.push(`            _sc_path_${tag} = _sc_base_${tag} / _sc_rel_${tag}`);
   lines.push(`        try:`);
-  lines.push(`            _sc_raw_${tag} = _sc_path_${tag}.read_bytes()`);
+  lines.push(`            _sc_raw_${tag} = _sc_read_${tag}(_sc_path_${tag})`);
   lines.push(`        except Exception:`);
   lines.push(`            continue`);
   lines.push(`        _sc_ident_${tag} = _sc_hashlib_${tag}.sha256(_sc_strip_${tag}(_sc_raw_${tag})).hexdigest()`);
@@ -4334,7 +4014,7 @@ export function generateSidecarGgufLoaderSnippet(
   lines.push(`            if not _sc_sib_${tag}.is_absolute():`);
   lines.push(`                _sc_sib_${tag} = _sc_dir_${tag} / _sc_sp_${tag}`);
   lines.push(`            try:`);
-  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_sib_${tag}.read_bytes()))`);
+  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_read_${tag}(_sc_sib_${tag})))`);
   lines.push(`            except Exception:`);
   lines.push(`                raise RuntimeError("integrity binding mismatch") from None`);
   lines.push(`        _sc_seed_${tag} = _sc_note_${tag}.get("seedTag")`);
@@ -4500,11 +4180,11 @@ export interface DiscoveredPythonGgufLoader {
 
 function readGgufLoaderCandidateSource(absPath: string): string | null {
   try {
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_GGUF_LOADER_CANDIDATE_BYTES) {
+    const read = readBoundedRegularFile(absPath, MAX_GGUF_LOADER_CANDIDATE_BYTES);
+    if (read.kind !== "ok" || read.bytes.byteLength === 0) {
       return null;
     }
-    return readFileSync(absPath, "utf8");
+    return read.bytes.toString("utf8");
   } catch {
     return null;
   }
@@ -4926,6 +4606,12 @@ export interface SidecarSafetensorsLoaderInjectOptions {
    */
   readonly safetensorsRelPaths: readonly string[];
   readonly bindingName?: string;
+  /**
+   * Ceiling on a single runtime read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarSafetensorsLoaderInjectResult {
@@ -4989,6 +4675,7 @@ export function generateSidecarSafetensorsLoaderSnippet(
   const keyLiteral = JSON.stringify(SAFETENSORS_SIDECAR_METADATA_KEY);
   const schemaLiteral = JSON.stringify(SIDECAR_ENTANGLE_SCHEMA);
   const kindLiteral = JSON.stringify(SAFETENSORS_SIDECAR_METADATA_KIND);
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
 
   const lines: string[] = [];
   lines.push(`# ${SAFETENSORS_SIDECAR_LOADER_MARKER}`);
@@ -5003,6 +4690,7 @@ export function generateSidecarSafetensorsLoaderSnippet(
   lines.push(`    _sc_schema_${tag} = ${schemaLiteral}`);
   lines.push(`    _sc_kind_${tag} = ${kindLiteral}`);
   lines.push(`    _sc_base_${tag} = _sc_pathlib_${tag}.Path(__file__).resolve().parent`);
+  lines.push(...pythonBoundedReadHelperLines(tag, maxReadBytes));
   lines.push(`    def _sc_parse_${tag}(_sc_buf_${tag}):`);
   lines.push(`        if len(_sc_buf_${tag}) < 10:`);
   lines.push(`            return None`);
@@ -5076,7 +4764,7 @@ export function generateSidecarSafetensorsLoaderSnippet(
   lines.push(`        if not _sc_path_${tag}.is_absolute():`);
   lines.push(`            _sc_path_${tag} = _sc_base_${tag} / _sc_rel_${tag}`);
   lines.push(`        try:`);
-  lines.push(`            _sc_raw_${tag} = _sc_path_${tag}.read_bytes()`);
+  lines.push(`            _sc_raw_${tag} = _sc_read_${tag}(_sc_path_${tag})`);
   lines.push(`        except Exception:`);
   lines.push(`            continue`);
   lines.push(`        _sc_ident_${tag} = _sc_hashlib_${tag}.sha256(_sc_strip_${tag}(_sc_raw_${tag})).hexdigest()`);
@@ -5097,7 +4785,7 @@ export function generateSidecarSafetensorsLoaderSnippet(
   lines.push(`            if not _sc_sib_${tag}.is_absolute():`);
   lines.push(`                _sc_sib_${tag} = _sc_dir_${tag} / _sc_sp_${tag}`);
   lines.push(`            try:`);
-  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_sib_${tag}.read_bytes()))`);
+  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_read_${tag}(_sc_sib_${tag})))`);
   lines.push(`            except Exception:`);
   lines.push(`                raise RuntimeError("integrity binding mismatch") from None`);
   lines.push(`        _sc_seed_${tag} = _sc_note_${tag}.get("seedTag")`);
@@ -5269,11 +4957,11 @@ export interface DiscoveredPythonSafetensorsLoader {
 
 function readSafetensorsLoaderCandidateSource(absPath: string): string | null {
   try {
-    const st = statSync(absPath);
-    if (st.isFile() === false || st.size <= 0 || st.size > MAX_SAFETENSORS_LOADER_CANDIDATE_BYTES) {
+    const read = readBoundedRegularFile(absPath, MAX_SAFETENSORS_LOADER_CANDIDATE_BYTES);
+    if (read.kind !== "ok" || read.bytes.byteLength === 0) {
       return null;
     }
-    return readFileSync(absPath, "utf8");
+    return read.bytes.toString("utf8");
   } catch {
     return null;
   }
@@ -5999,6 +5687,12 @@ export interface SidecarSqliteLoaderInjectOptions {
    */
   readonly sqliteRelPaths: readonly string[];
   readonly bindingName?: string;
+  /**
+   * Ceiling on a single runtime read. Defaults to
+   * {@link MAX_SIDECAR_RUNTIME_READ_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxReadBytes?: number;
 }
 
 export interface SidecarSqliteLoaderInjectResult {
@@ -6067,6 +5761,7 @@ export function generateSidecarSqliteLoaderSnippet(
   const asMarker = `AS "${SQLITE_SIDECAR_NOTE_COLUMN.replace(/"/g, '""')}"`;
   const asMarkerLiteral = JSON.stringify(asMarker);
   const identPrefixLiteral = JSON.stringify("bla.sqlite.sidecar.identity.v1\0");
+  const maxReadBytes = resolveRuntimeReadCeiling(options.maxReadBytes);
 
   const lines: string[] = [];
   lines.push(`# ${SQLITE_SIDECAR_LOADER_MARKER}`);
@@ -6088,6 +5783,7 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`    _sc_as_${tag} = ${asMarkerLiteral}`);
   lines.push(`    _sc_prefix_${tag} = ${identPrefixLiteral}`);
   lines.push(`    _sc_base_${tag} = _sc_pathlib_${tag}.Path(__file__).resolve().parent`);
+  lines.push(...pythonBoundedReadHelperLines(tag, maxReadBytes));
   lines.push(`    def _sc_qid_${tag}(_sc_n_${tag}):`);
   lines.push(`        return '"' + str(_sc_n_${tag}).replace('"', '""') + '"'`);
   lines.push(`    def _sc_pref_${tag}(_sc_h_${tag}, _sc_s_${tag}):`);
@@ -6148,6 +5844,13 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`                continue`);
   lines.push(`            _sc_start_${tag} -= 1`);
   lines.push(`        return None`);
+  lines.push(`    def _sc_write_all_${tag}(_sc_fd, _sc_buf):`);
+  lines.push(`        _sc_off = 0`);
+  lines.push(`        while _sc_off < len(_sc_buf):`);
+  lines.push(`            _sc_n = _sc_os_${tag}.write(_sc_fd, _sc_buf[_sc_off:])`);
+  lines.push(`            if _sc_n is None or _sc_n <= 0:`);
+  lines.push(`                raise OSError("short write")`);
+  lines.push(`            _sc_off += _sc_n`);
   lines.push(`    def _sc_identity_${tag}(_sc_buf_${tag}):`);
   lines.push(`        if len(_sc_buf_${tag}) < 100 or _sc_buf_${tag}[0:16] != b"SQLite format 3\\x00":`);
   lines.push(`            return _sc_hashlib_${tag}.sha256(_sc_buf_${tag}).hexdigest()`);
@@ -6158,7 +5861,7 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`        _sc_conn_${tag} = None`);
   lines.push(`        try:`);
   lines.push(`            _sc_fd_${tag}, _sc_tmp_${tag} = _sc_tempfile_${tag}.mkstemp(suffix=".sqlite")`);
-  lines.push(`            _sc_os_${tag}.write(_sc_fd_${tag}, _sc_buf_${tag})`);
+  lines.push(`            _sc_write_all_${tag}(_sc_fd_${tag}, _sc_buf_${tag})`);
   lines.push(`            _sc_os_${tag}.close(_sc_fd_${tag})`);
   lines.push(`            _sc_fd_${tag} = -1`);
   lines.push(`            _sc_conn_${tag} = _sc_sqlite3_${tag}.connect("file:" + _sc_tmp_${tag} + "?mode=ro", uri=True)`);
@@ -6227,7 +5930,7 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`        _sc_conn_${tag} = None`);
   lines.push(`        try:`);
   lines.push(`            _sc_fd_${tag}, _sc_tmp_${tag} = _sc_tempfile_${tag}.mkstemp(suffix=".sqlite")`);
-  lines.push(`            _sc_os_${tag}.write(_sc_fd_${tag}, _sc_buf_${tag})`);
+  lines.push(`            _sc_write_all_${tag}(_sc_fd_${tag}, _sc_buf_${tag})`);
   lines.push(`            _sc_os_${tag}.close(_sc_fd_${tag})`);
   lines.push(`            _sc_fd_${tag} = -1`);
   lines.push(`            _sc_conn_${tag} = _sc_sqlite3_${tag}.connect("file:" + _sc_tmp_${tag} + "?mode=ro", uri=True)`);
@@ -6284,7 +5987,7 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`        if not _sc_path_${tag}.is_absolute():`);
   lines.push(`            _sc_path_${tag} = _sc_base_${tag} / _sc_rel_${tag}`);
   lines.push(`        try:`);
-  lines.push(`            _sc_raw_${tag} = _sc_path_${tag}.read_bytes()`);
+  lines.push(`            _sc_raw_${tag} = _sc_read_${tag}(_sc_path_${tag})`);
   lines.push(`        except Exception:`);
   lines.push(`            continue`);
   lines.push(`        _sc_ident_${tag} = _sc_identity_${tag}(_sc_raw_${tag})`);
@@ -6305,7 +6008,7 @@ export function generateSidecarSqliteLoaderSnippet(
   lines.push(`            if not _sc_sib_${tag}.is_absolute():`);
   lines.push(`                _sc_sib_${tag} = _sc_dir_${tag} / _sc_sp_${tag}`);
   lines.push(`            try:`);
-  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_sib_${tag}.read_bytes()))`);
+  lines.push(`                _sc_parts_${tag}.append((_sc_sp_${tag}, _sc_read_${tag}(_sc_sib_${tag})))`);
   lines.push(`            except Exception:`);
   lines.push(`                raise RuntimeError("integrity binding mismatch") from None`);
   lines.push(`        _sc_seed_${tag} = _sc_note_${tag}.get("seedTag")`);
@@ -6478,11 +6181,11 @@ export interface DiscoveredPythonSqliteLoader {
 
 function readSqliteLoaderCandidateSource(absPath: string): string | null {
   try {
-    const st = statSync(absPath);
-    if (st.isFile() === false || st.size <= 0 || st.size > MAX_SQLITE_LOADER_CANDIDATE_BYTES) {
+    const read = readBoundedRegularFile(absPath, MAX_SQLITE_LOADER_CANDIDATE_BYTES);
+    if (read.kind !== "ok" || read.bytes.byteLength === 0) {
       return null;
     }
-    return readFileSync(absPath, "utf8");
+    return read.bytes.toString("utf8");
   } catch {
     return null;
   }

@@ -21,6 +21,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { assertSafeChallengeOutDir } from "./out-dir.mjs";
+import { npmInvocation } from "./npm-run.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const V6_DIR = join(ROOT, "challenge", "v6");
@@ -126,10 +128,10 @@ export function materializeVault({ key, flag, seed = SEED }) {
 
 export function ensureDistBuilt() {
   if (!existsSync(join(ROOT, "dist", "engine", "harden.js"))) {
-    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
+    const npm = npmInvocation(["run", "build"]);
+    execFileSync(npm.command, npm.args, {
       cwd: ROOT,
       stdio: "inherit",
-      shell: process.platform === "win32",
     });
   }
 }
@@ -139,6 +141,7 @@ export function ensureDistBuilt() {
  * Writes vault.cjs / panel.html / core.wasm.gz to outDir; returns digests.
  */
 export async function hardenChallenge({ key, flag, outDir, seed = SEED }) {
+  assertSafeChallengeOutDir(outDir);
   ensureDistBuilt();
   // Relative specifier (not file:// URL): Vite/vitest cannot resolve
   // percent-encoded URLs when the workspace path contains spaces; Node ESM

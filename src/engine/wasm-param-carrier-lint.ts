@@ -11,8 +11,18 @@
  */
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { withoutKnownBlaOutputs } from "../core/output-registry.js";
 
 export const WASM_PARAM_CARRIER_SCHEMA = "bla-wasm-param-carrier-lint/v1" as const;
@@ -20,7 +30,8 @@ export const WASM_PARAM_CARRIER_SCHEMA = "bla-wasm-param-carrier-lint/v1" as con
 export type WasmParamCarrierFindingId =
   | "clear-wasm-param-magic"
   | "clear-wasm-cipher-carrier"
-  | "clear-wasm-seal-magic";
+  | "clear-wasm-seal-magic"
+  | "clear-wasm-walk-truncated";
 
 export type WasmParamCarrierSeverity = "warning" | "error";
 
@@ -48,9 +59,9 @@ export interface WasmParamCarrierReport {
 
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 
-/** Tagged footgun magics observed in red-blue rounds (and close cousins). */
+/** Tagged footgun magics observed in red-blue rounds (and close cousins). Case-insensitive (RF-02). */
 const TAGGED_MAGIC =
-  /(?:R[0-9]|BLA|V[0-9]|K[0-9])?(?:PARM|CIPH|SEAL|SALT)/g;
+  /(?:R[0-9]|BLA|V[0-9]|K[0-9])?(?:PARM|CIPH|SEAL|SALT)/gi;
 
 const SKIP_DIR_NAMES = new Set([
   "node_modules",
@@ -137,19 +148,23 @@ export function lintWasmParamCarrierBuffer(
     const magic = match[0]!;
     // Require at least 5 chars (e.g. R3PARM) — bare "SEAL"/"PARM" alone is too noisy.
     if (magic.length < 5) continue;
-    // Must look like a tagged token: starts with letter, rest alnum.
-    if (!/^[A-Z][A-Z0-9]{4,7}$/.test(magic)) continue;
+    // Must look like a tagged token: starts with letter, rest alnum (RF-02:
+    // case-insensitive, so `r3parm` is the same carrier as `R3PARM`).
+    if (!/^[A-Z][A-Z0-9]{4,7}$/i.test(magic)) continue;
     const offset = match.index;
     if (seenOffsets.has(offset)) continue;
 
     // Null pad within 0..2 bytes after magic (R3PARM\0\0 layout).
     const after = offset + magic.length;
     if (after >= scan.length) continue;
-    // Require a null pad immediately after the magic (R3PARM\0\0 layout).
+    // RF-02: allow one separator byte (null pad, space, or newline) between
+    // magic and blob. The binary-blob requirement below stays the precision
+    // gate, so ordinary prose still does not flag.
     const pad0 = scan[after]!;
-    if (pad0 !== 0) continue;
+    const isSeparator = pad0 === 0 || pad0 === 0x20 || pad0 === 0x0a || pad0 === 0x09;
+    if (!isSeparator) continue;
     const pad1 = after + 1 < scan.length ? scan[after + 1]! : 0xff;
-    const blobStart = after + (pad1 === 0 ? 2 : 1);
+    const blobStart = after + (pad1 === 0 || pad1 === 0x20 || pad1 === 0x0a || pad1 === 0x09 ? 2 : 1);
     // CIPH/SEAL carriers often pack ASCII-looking ciphertext; require only that
     // some payload bytes follow. PARM/SALT still need a binary-ish blob so we
     // do not flag English prose.
@@ -225,20 +240,32 @@ function emptyReport(
 
 export function lintWasmParamCarrierFile(filePath: string): WasmParamCarrierReport {
   const abs = resolve(filePath);
-  if (!existsSync(abs)) {
+  const st = statSync(abs, { throwIfNoEntry: false });
+  if (st === undefined) {
     throw new Error(`wasm-param-carrier target not found: ${abs}`);
   }
-  return lintWasmParamCarrierBufferBounded(abs);
+  if (!st.isFile()) {
+    throw new Error(`wasm-param-carrier target is not a regular file: ${abs}`);
+  }
+  return lintWasmParamCarrierBufferBounded(abs, st);
 }
 
 /**
  * Scan at most the first {@link MAX_SCAN_BYTES} through one descriptor. A large
  * `.wasm` must not turn the default `bla lint` into an out-of-memory read.
+ * `O_NONBLOCK` keeps a swap to a FIFO from blocking before `fstat`, and the
+ * descriptor must still be the regular file `statSync` checked.
  */
-function lintWasmParamCarrierBufferBounded(abs: string): WasmParamCarrierReport {
-  const fd = openSync(abs, "r");
+function lintWasmParamCarrierBufferBounded(abs: string, expected: Stats): WasmParamCarrierReport {
+  const fd = openSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new Error(`wasm-param-carrier target is not a regular file: ${abs}`);
+    }
+    if (stats.dev !== expected.dev || stats.ino !== expected.ino) {
+      throw new Error(`wasm-param-carrier target changed while it was being read: ${abs}`);
+    }
     const length = Math.min(stats.size, MAX_SCAN_BYTES);
     const buf = Buffer.allocUnsafe(length);
     let offset = 0;
@@ -256,19 +283,63 @@ function lintWasmParamCarrierBufferBounded(abs: string): WasmParamCarrierReport 
   }
 }
 
-function walkWasmCandidates(dir: string, depth: number, out: string[]): void {
-  if (out.length >= MAX_WASM_FILES || depth > MAX_WALK_DEPTH) return;
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds: a file cap, a depth cap or an
+ * unreadable directory each mean the inventory is incomplete, and an empty
+ * finding list must not read as a clean gate.
+ */
+function buildWalkGapReport(abs: string, notes: readonly string[]): WasmParamCarrierReport {
+  return {
+    schema: WASM_PARAM_CARRIER_SCHEMA,
+    path: abs,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "clear-wasm-walk-truncated",
+        severity: "warning",
+        summary:
+          `WASM param-carrier discovery did not lint every .wasm candidate under ${abs}; the inventory is incomplete, so an empty finding list is not a clean scan.`,
+        evidence: notes.join("; ").slice(0, 400),
+        offset: 0,
+        magic: "",
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: WASM param-carrier discovery is incomplete (${notes.length} cut-off(s)); raise the walk limits or ` +
+      "lint the remaining modules directly before treating the tree as clean.",
+  };
+}
+
+function walkWasmCandidates(
+  dir: string,
+  depth: number,
+  out: string[],
+  notes: string[],
+): void {
+  if (depth > MAX_WALK_DEPTH) {
+    noteOnce(notes, `walk stopped at the depth limit (${MAX_WALK_DEPTH}) under ${dir}`);
+    return;
+  }
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    noteOnce(notes, `cannot read ${dir}: ${(error as Error).message}`);
     return;
   }
   for (const entry of entries) {
-    if (out.length >= MAX_WASM_FILES) return;
+    // Collect one past the cap so the caller can prove more candidates existed.
+    if (out.length > MAX_WASM_FILES) return;
     if (entry.isDirectory()) {
       if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) continue;
-      walkWasmCandidates(join(dir, entry.name), depth + 1, out);
+      walkWasmCandidates(join(dir, entry.name), depth + 1, out, notes);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -289,9 +360,25 @@ export function discoverAndLintWasmParamCarriers(
     return [lintWasmParamCarrierFile(abs)];
   }
   const candidates: string[] = [];
-  walkWasmCandidates(abs, 0, candidates);
-  // Hardened output is decoys by design; lint what it was built from.
-  return withoutKnownBlaOutputs(candidates).map((p) => lintWasmParamCarrierFile(p));
+  const notes: string[] = [];
+  walkWasmCandidates(abs, 0, candidates, notes);
+  if (candidates.length > MAX_WASM_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${MAX_WASM_FILES})`);
+    candidates.length = MAX_WASM_FILES;
+  }
+  // Hardened output is decoys by design; lint what it was built from. A single
+  // unreadable candidate is a coverage gap to report, not a reason to abort the
+  // whole scan (an empty result must not read as a clean gate).
+  const reports: WasmParamCarrierReport[] = [];
+  for (const p of withoutKnownBlaOutputs(candidates)) {
+    try {
+      reports.push(lintWasmParamCarrierFile(p));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, p) || p}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildWalkGapReport(abs, notes));
+  return reports;
 }
 
 export function wasmParamCarrierRefuseMessage(

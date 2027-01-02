@@ -4,14 +4,17 @@
  * Aggregates every bankrupt refuse lint that harden already runs at project
  * level, plus advisory lane / panel-derive discovery (protect still refuses
  * those per-file). Agents call this via `bla lint` / MCP `bla_lint` instead of
- * eight separate tools.
+ * the individual `bla_lint_*` tools.
  *
  * Honesty: gates close *packaging* footguns. They do **not** claim white-box
  * secrecy against full WASM RE / online guessing / SMT (R8–R12 residual).
  */
 
-import { basename, relative, resolve, sep } from "node:path";
-import { listKnownBlaOutputs } from "../core/output-registry.js";
+import { createHash } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { loadBlaConfig, type BlaProjectConfig } from "../core/config.js";
+import { listKnownBlaOutputsWithStatus } from "../core/output-registry.js";
 import { compileExcludeMatcher } from "../core/exclude.js";
 import { BLA_BUILD_OUTPUT_DIR_NAMES, isInsideBuildOutput } from "./harden-apply.js";
 import { sanitizeTerminalText } from "../core/terminal-text.js";
@@ -70,6 +73,7 @@ import {
   type PlaintextSecretReport,
 } from "./plaintext-secret-lint.js";
 import {
+  buildIntegrityCoverageGapReport,
   discoverAndLintIntegrityCoverage,
   integrityCoverageRefuseMessage,
   type IntegrityCoverageFileReport,
@@ -104,6 +108,21 @@ export type PackagingGateId =
   | "integrity-coverage"
   | "bind-scope"
   | "release-hygiene";
+
+/**
+ * Whether one gate finished. `gateCounts` answers "how many findings", not "did
+ * the gate see the tree": a walk that hit its depth/entry budget, an unreadable
+ * subtree, or a size-window cutoff produces the same empty finding list as a
+ * clean tree. Gating on `truncated === false` is the machine-readable form of
+ * that answer for a CI job reading `bla lint --json`.
+ */
+export interface PackagingGateCoverage {
+  readonly gate: PackagingGateId;
+  /** Reports the gate returned (one per file, or one per tree it walked). */
+  readonly reports: number;
+  /** True when any report was cut off (walk budget, unreadable subtree, size window). */
+  readonly truncated: boolean;
+}
 
 /** One concrete hit behind a gate finding — what was matched and where. */
 export interface PackagingGateEvidence {
@@ -228,6 +247,8 @@ export interface PackagingGatesReport {
   readonly remediationPlan: readonly PackagingGateRemediation[];
   readonly shouldRefuseBankrupt: boolean;
   readonly gateCounts: Readonly<Record<PackagingGateId, number>>;
+  /** Per-gate coverage: did each gate that ran actually finish its walk? */
+  readonly coverage: readonly PackagingGateCoverage[];
   readonly oneLineAdvice: string;
   readonly honestyNote: string;
   /**
@@ -236,11 +257,15 @@ export interface PackagingGatesReport {
    * files they were built from. Present only when non-empty.
    */
   readonly skippedHardenedOutputs?: readonly string[];
+  /** True when `skippedHardenedOutputs` stopped at its cap and understates the tree. */
+  readonly skippedHardenedOutputsTruncated?: boolean;
   /**
    * Linted files left out by `exclude` (project-relative, capped at 24). Their
    * findings and raw `details` entries are omitted from this report.
    */
   readonly excluded?: readonly string[];
+  /** True when `excluded` stopped at its cap and omits more matched files. */
+  readonly excludedTruncated?: boolean;
   /** Raw per-gate reports for agents that need detail. */
   readonly details: {
     readonly seals: readonly SealCommitmentReport[];
@@ -282,11 +307,10 @@ const BUILD_INPUT_EXT_RE = /\.(?:[cm]?[jt]sx?|html?)$/i;
  */
 function foldBuildInputTwins(
   findings: readonly PackagingGateFinding[],
-  absDir: string,
   counts: Record<PackagingGateId, number>,
 ): PackagingGateFinding[] {
   const shipped = (f: PackagingGateFinding): boolean =>
-    isInsideBuildOutput(f.relativePath, absDir, BLA_BUILD_OUTPUT_DIR_NAMES);
+    isInsideBuildOutput(f.relativePath, BLA_BUILD_OUTPUT_DIR_NAMES);
   const keyOf = (f: PackagingGateFinding): string =>
     JSON.stringify([
       f.gate,
@@ -341,6 +365,42 @@ function emptyCounts(): Record<PackagingGateId, number> {
     "integrity-coverage": 0,
     "bind-scope": 0,
     "release-hygiene": 0,
+  };
+}
+
+/**
+ * The structural slice of a per-lint report coverage needs. Gates differ (some
+ * report `findings`, bind-scope reports `reasons`, integrity-coverage reports a
+ * matrix), so every field is optional and only truncation evidence is read.
+ */
+interface CoverageSource {
+  readonly findings?: readonly unknown[];
+  readonly reasons?: readonly unknown[];
+  readonly truncated?: boolean;
+}
+
+function isCutOffFinding(finding: unknown): boolean {
+  if (typeof finding !== "object" || finding === null) return false;
+  const record = finding as { readonly id?: unknown; readonly kind?: unknown };
+  const label =
+    typeof record.id === "string" ? record.id : typeof record.kind === "string" ? record.kind : "";
+  // Sibling gates name their gap findings `*-walk-truncated`,
+  // `*-scan-truncated`, `*-discovery-truncated`, `lane-walk-truncated`, ...
+  return /truncat|walk-gap|discovery-incomplete/i.test(label);
+}
+
+function gateCoverage(
+  gate: PackagingGateId,
+  reports: readonly CoverageSource[],
+): PackagingGateCoverage {
+  return {
+    gate,
+    reports: reports.length,
+    truncated: reports.some(
+      (report) =>
+        report.truncated === true ||
+        (report.findings ?? report.reasons ?? []).some(isCutOffFinding),
+    ),
   };
 }
 
@@ -474,6 +534,12 @@ function buildGateRemediationMeta(
         sourceRefactorRecipe: `Call MCP \`bla_encrypt_strings\` on \`${rel}\` with your project seed to XOR-mask the cleartext literals listed in \`evidence\`, then re-run \`bla_lint\`. It replaces whole string literals and \`\`…\`\` templates without \`\${}\`; a secret inside an interpolated template, a regular expression or an HTML attribute must be moved into a plain string literal (or out of the shipped file) by hand first. This gate is lint-only: \`bla_harden\` does not refuse on it. At \`maximum\`/\`bankrupt\` it splits string and template text of 3–256 characters itself, and a secret-looking value of up to 4,096 characters wherever it is written (string, template, object key, regular expression); whatever it could not reach (HTML attributes, tagged templates, class member names, TypeScript object keys and \`as const\` values, longer values) is listed in \`artifacts[].plaintextSurvivors\`.`,
       };
     case "integrity-coverage":
+      if (evidenceIds.has("integrity-coverage-discovery-incomplete")) {
+        return {
+          owner: "agent-source-refactor",
+          sourceRefactorRecipe: `Inspect the paths under \`${rel}\` named in \`evidence\`: make unreadable directories listable, point the lint at the build-output directory (or pass unrelated deep trees in \`exclude\`), and re-run the lint so the integrity-coverage inventory is complete; no failing matrix was detected.`,
+        };
+      }
       return {
         owner: "mcp-tool-call",
         recommendedMcpTool: "bla_harden",
@@ -491,6 +557,70 @@ function buildGateRemediationMeta(
         sourceRefactorRecipe: `Delete or exclude leaked environment artifact \`${rel}\` (SOLUTION/writeup notes, populated \`.env\`, SSH/PEM private keys, or \`.pdb\`/\`.dSYM\`/\`.dwp\` debug databases) from the release directory before hardening.`,
       };
   }
+}
+
+function loadPackagingGatesTargetConfig(
+  absTarget: string,
+): { config: BlaProjectConfig; sourcePath: string | null } {
+  const configDir =
+    existsSync(absTarget) && statSync(absTarget).isDirectory()
+      ? absTarget
+      : dirname(absTarget);
+  let loaded = loadBlaConfig(configDir);
+  if (
+    loaded.sourcePath === null &&
+    (BLA_BUILD_OUTPUT_DIR_NAMES as readonly string[]).includes(basename(configDir))
+  ) {
+    loaded = loadBlaConfig(dirname(configDir));
+  }
+  return loaded;
+}
+
+/**
+ * Rebases `exclude` globs anchored at the config's directory onto the directory
+ * that is actually scanned. The raw patterns are kept alongside the rebased ones.
+ */
+export function rebasePackagingExcludePatterns(
+  patterns: readonly string[] | undefined,
+  configDir: string,
+  scanDir: string,
+): string[] {
+  const out = new Set<string>();
+  const root = resolve(configDir);
+  const scan = resolve(scanDir);
+  for (const raw of patterns ?? []) {
+    out.add(raw);
+    if (root === scan) continue;
+    const normalized = raw.trim().replaceAll("\\", "/");
+    if (normalized.length === 0) continue;
+    const resolvedPattern = resolve(root, normalized);
+    const rel = relative(scan, resolvedPattern);
+    if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) {
+      const rebased = (rel || basename(resolvedPattern)).split(sep).join("/");
+      if (rebased.length > 0) out.add(rebased);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Project config for a packaging-gates target (its directory, the parent of a
+ * single-file target, or the project above a build-output directory), with
+ * config-root-anchored `exclude` globs rebased onto the scan root so
+ * `dist/vendor.js` still matches when linting `dist/` directly. A pre-loaded
+ * explicit config (`--config`) takes precedence over target lookup.
+ */
+export function resolvePackagingGatesConfig(
+  target: string,
+  loadedConfig?: { readonly config: BlaProjectConfig; readonly sourcePath: string | null },
+): { readonly config: BlaProjectConfig; readonly exclude: string[] } {
+  const absDir = resolve(target);
+  const loaded = loadedConfig?.sourcePath ? loadedConfig : loadPackagingGatesTargetConfig(absDir);
+  const configDir = loaded.sourcePath !== null ? dirname(loaded.sourcePath) : absDir;
+  return {
+    config: loaded.config,
+    exclude: rebasePackagingExcludePatterns(loaded.config.exclude, configDir, absDir),
+  };
 }
 
 /**
@@ -534,7 +664,19 @@ export function scanPackagingGates(
       scanAllFiles: options.plaintextSecretScanAll === true,
     }),
   );
-  const integrityCoverage = keep(discoverAndLintIntegrityCoverage(absDir));
+  const integrityCoverageGaps: string[] = [];
+  const integrityCoverageReports = discoverAndLintIntegrityCoverage(absDir, {
+    onUnreadableDirectory: (path) => {
+      if (integrityCoverageGaps.length < 32) integrityCoverageGaps.push(path);
+    },
+    onTruncated: (reason) => {
+      if (integrityCoverageGaps.length < 32) integrityCoverageGaps.push(reason);
+    },
+  });
+  if (integrityCoverageGaps.length > 0) {
+    integrityCoverageReports.push(buildIntegrityCoverageGapReport(absDir, integrityCoverageGaps));
+  }
+  const integrityCoverage = keep(integrityCoverageReports);
   const bindScope = keep(discoverAndLintBindScope(absDir));
   const releaseHygiene = keep(discoverAndLintReleaseHygiene(absDir));
 
@@ -717,7 +859,7 @@ export function scanPackagingGates(
     });
   }
   for (const r of integrityCoverage) {
-    if (r.ok && !r.shouldRefuseBankrupt) continue;
+    if (r.ok && !r.shouldRefuseBankrupt && !r.truncated) continue;
     counts["integrity-coverage"] += 1;
     findings.push({
       gate: "integrity-coverage",
@@ -728,11 +870,21 @@ export function scanPackagingGates(
         ? integrityCoverageRefuseMessage(r, r.path)
         : undefined,
       oneLineAdvice: r.oneLineAdvice,
-      findingCount: r.reasons.length,
-      ...(() => {
-        const evidence = summarizeEvidence(r.reasons);
-        return evidence !== undefined ? { evidence } : {};
-      })(),
+      findingCount: r.truncated ? Math.max(1, r.reasons.length) : r.reasons.length,
+      ...(r.truncated
+        ? {
+            evidence: [
+              {
+                id: "integrity-coverage-discovery-incomplete",
+                severity: "warning" as const,
+                detail: sanitizeTerminalText(r.oneLineAdvice).slice(0, 160),
+              },
+            ],
+          }
+        : (() => {
+            const evidence = summarizeEvidence(r.reasons);
+            return evidence !== undefined ? { evidence } : {};
+          })()),
     });
   }
   for (const r of bindScope) {
@@ -784,7 +936,7 @@ export function scanPackagingGates(
     return new Set((raw ?? f.evidence ?? []).map((e) => e.id));
   };
 
-  const listedFindings = foldBuildInputTwins(findings, absDir, counts);
+  const listedFindings = foldBuildInputTwins(findings, counts);
   const enrichedFindings: PackagingGateFinding[] = listedFindings.map((f) => {
     const meta = buildGateRemediationMeta(f.gate, f.relativePath, evidenceIdsOf(f));
     return {
@@ -834,18 +986,21 @@ export function scanPackagingGates(
     };
   });
 
-  const skippedHardenedOutputs = listKnownBlaOutputs(absDir);
+  const skippedListing = listKnownBlaOutputsWithStatus(absDir);
+  const skippedHardenedOutputs = [...skippedListing.listed];
   const foldedSources = enrichedFindings.reduce(
     (n, f) => n + (f.sameFindingInSource?.length ?? 0),
     0,
   );
   const excluded = [...excludedPaths].sort();
+  const excludedTruncated = excluded.length > 24;
+  const reportedExcluded = excluded.slice(0, 24);
   const skippedNote =
     (skippedHardenedOutputs.length > 0
-      ? ` ${skippedHardenedOutputs.length} BLA-hardened output file(s) were not linted (see skippedHardenedOutputs) — lint the files they were built from.`
+      ? ` ${skippedListing.truncated ? "At least " : ""}${skippedHardenedOutputs.length} BLA-hardened output file(s) were not linted (see skippedHardenedOutputs${skippedListing.truncated ? ", which lists the first 24" : ""}) — lint the files they were built from.`
       : "") +
-    (excluded.length > 0
-      ? ` ${excluded.length} linted file(s) matched exclude and were left out of the report (see excluded).`
+    (reportedExcluded.length > 0
+      ? ` ${excludedTruncated ? "At least " : ""}${reportedExcluded.length} linted file(s) matched exclude and were left out of the report (see excluded${excludedTruncated ? ", which lists the first 24" : ""}).`
       : "") +
     (foldedSources > 0
       ? ` ${foldedSources} finding(s) repeat in the source a build-output file was made from; they are listed once, on the file that ships (sameFindingInSource).`
@@ -867,6 +1022,24 @@ export function scanPackagingGates(
 
   const gateCounts = emptyCounts();
   for (const finding of enrichedFindings) gateCounts[finding.gate] += 1;
+  const coverage: PackagingGateCoverage[] = [
+    gateCoverage("seal-commitment", seals),
+    gateCoverage("wasm-param-carrier", wasmParams),
+    gateCoverage("js-aes-unwrap", jsAes),
+    gateCoverage("js-wasm-hydrate-dump", jsHydrateDump),
+    gateCoverage("wasm-xor-mask-sidecar", wasmXorMask),
+    gateCoverage("wasm-seal-xor-known-plaintext", wasmSealXor),
+    ...(includeProtectTime
+      ? [
+          gateCoverage("lane-independence", lanes),
+          gateCoverage("panel-derive", panelDerive),
+        ]
+      : []),
+    gateCoverage("plaintext-secret", plaintextSecrets),
+    gateCoverage("integrity-coverage", integrityCoverage),
+    gateCoverage("bind-scope", bindScope),
+    gateCoverage("release-hygiene", releaseHygiene),
+  ];
   return {
     schema: PACKAGING_GATES_SCHEMA,
     directory: absDir,
@@ -876,10 +1049,17 @@ export function scanPackagingGates(
     remediationPlan,
     shouldRefuseBankrupt: blocking.length > 0,
     gateCounts,
+    coverage,
     oneLineAdvice,
     honestyNote: HONESTY_NOTE,
     ...(skippedHardenedOutputs.length > 0 ? { skippedHardenedOutputs } : {}),
-    ...(excluded.length > 0 ? { excluded: excluded.slice(0, 24) } : {}),
+    ...(skippedListing.truncated ? { skippedHardenedOutputsTruncated: true } : {}),
+    ...(reportedExcluded.length > 0
+      ? {
+          excluded: reportedExcluded,
+          ...(excludedTruncated ? { excludedTruncated: true } : {}),
+        }
+      : {}),
     details: {
       seals,
       wasmParams,
@@ -1056,6 +1236,20 @@ export function formatPackagingGatesReport(report: PackagingGatesReport): string
     report.oneLineAdvice,
     report.honestyNote,
   ];
+  const truncatedGates = report.coverage
+    .filter((entry) => entry.truncated)
+    .map((entry) => entry.gate);
+  if (truncatedGates.length > 0) {
+    lines.push(
+      `WARNING: coverage truncated for ${truncatedGates.map((gate) => sanitizeTerminalText(gate)).join(", ")} — findings for those gates may be incomplete.`,
+    );
+  }
+  if (report.skippedHardenedOutputsTruncated === true) {
+    lines.push("WARNING: skippedHardenedOutputs lists only the first 24 files.");
+  }
+  if (report.excludedTruncated === true) {
+    lines.push("WARNING: excluded lists only the first 24 files.");
+  }
   if (report.findings.length === 0) {
     lines.push("  (no findings)");
     return lines.join("\n");
@@ -1066,6 +1260,21 @@ export function formatPackagingGatesReport(report: PackagingGatesReport): string
       `  [${tag}] ${f.gate} · ${sanitizeTerminalText(f.relativePath)} · ${f.findingCount} finding(s)`,
     );
     lines.push(`    ${sanitizeTerminalText(f.oneLineAdvice)}`);
+    if (f.enforcedByHarden !== undefined) {
+      lines.push(`    enforcedByHarden: ${f.enforcedByHarden}`);
+    }
+    if (f.recommendedMcpTool !== undefined) {
+      lines.push(`    recommended tool: ${sanitizeTerminalText(f.recommendedMcpTool)}`);
+    }
+    if (f.evidence !== undefined && f.evidence.length > 0) {
+      lines.push("    evidence:");
+      for (const row of f.evidence) {
+        const where =
+          typeof row.line === "number" && row.line >= 1 ? `line ${row.line}` : "line unknown";
+        const detail = row.detail !== undefined ? `: ${sanitizeTerminalText(row.detail)}` : "";
+        lines.push(`      - [${sanitizeTerminalText(row.id)}] ${where}${detail}`);
+      }
+    }
     if (f.sameFindingInSource !== undefined && f.sameFindingInSource.length > 0) {
       lines.push(
         `    same finding in its source: ${f.sameFindingInSource.map((s) => sanitizeTerminalText(s)).join(", ")}`,
@@ -1091,6 +1300,14 @@ export function formatPackagingGatesReport(report: PackagingGatesReport): string
  * informational findings become `note`, and paths are emitted with forward
  * slashes so GitHub can match them to repository files.
  */
+function packagingGateFingerprint(ruleId: string, relativePath: string): string {
+  // Keep the identity on the rule + file only: finding counts and advice text
+  // change between runs and must not reopen or churn code-scanning alerts.
+  return createHash("sha256")
+    .update(`${ruleId}\0${relativePath.replaceAll("\\", "/")}`)
+    .digest("hex");
+}
+
 export function buildPackagingGatesSarif(report: PackagingGatesReport): SarifLog {
   const rulesMap = new Map<
     string,
@@ -1098,36 +1315,65 @@ export function buildPackagingGatesSarif(report: PackagingGatesReport): SarifLog
       id: string;
       name: string;
       shortDescription: { text: string };
+      help: { text: string };
+      helpUri: string;
       defaultConfiguration: { level: "error" | "warning" | "note" };
     }
   >();
+  const helpUri = `${BLA_IDENTITY.repositoryUrl}/blob/main/docs/cli-and-mcp.md#reading-a-lint-report`;
   const results: SarifLog["runs"][0]["results"][number][] = [];
+  // Same ordering sarif.ts uses: a rule's default level must reflect the worst
+  // finding it carries. Taking it from the first finding alone understated a
+  // gate that refuses on one file when a milder finding for the same gate was
+  // seen first.
+  const levelRank: Record<"note" | "warning" | "error", number> = {
+    note: 0,
+    warning: 1,
+    error: 2,
+  };
 
   for (const f of report.findings) {
     const ruleId = `BLA-LINT-${f.gate.toUpperCase().replace(/[^A-Z0-9]+/g, "-")}`;
+    // A non-refusing finding is not automatically informational: cut-off and
+    // oversized-input warnings must stay visible to a code-scanning reader.
     const level: "error" | "warning" | "note" = f.shouldRefuseBankrupt
       ? "error"
-      : "note";
-    if (!rulesMap.has(ruleId)) {
+      : (f.evidence ?? []).some((e) => e.severity === "warning")
+        ? "warning"
+        : "note";
+    const existingRule = rulesMap.get(ruleId);
+    if (!existingRule) {
       rulesMap.set(ruleId, {
         id: ruleId,
         name: `PackagingGate_${f.gate}`,
         shortDescription: {
-          text: `BLA packaging gate '${f.gate}' (${f.shouldRefuseBankrupt ? "bankrupt refusal" : "informational"})`,
+          text: `BLA packaging gate '${f.gate}' (${f.shouldRefuseBankrupt ? "bankrupt refusal" : level === "warning" ? "warning" : "informational"})`,
         },
+        help: { text: sanitizeTerminalText(f.remediationRecipe ?? f.oneLineAdvice) },
+        helpUri,
         defaultConfiguration: { level },
       });
+    } else if (levelRank[level] > levelRank[existingRule.defaultConfiguration.level]) {
+      existingRule.defaultConfiguration = { level };
     }
+    const startLine = f.evidence?.find(
+      (evidence) =>
+        typeof evidence.line === "number" && Number.isInteger(evidence.line) && evidence.line >= 1,
+    )?.line;
     results.push({
       ruleId,
       level,
       message: {
         text: `${f.gate}: ${f.findingCount} finding(s) — ${sanitizeTerminalText(f.oneLineAdvice)}`,
       },
+      partialFingerprints: {
+        "blaPackagingGate/v1": packagingGateFingerprint(ruleId, f.relativePath),
+      },
       locations: [
         {
           physicalLocation: {
             artifactLocation: { uri: sarifArtifactUri(f.relativePath) },
+            ...(startLine !== undefined ? { region: { startLine } } : {}),
           },
         },
       ],

@@ -12,6 +12,8 @@
  */
 
 
+import { parse } from "@babel/parser";
+import * as t from "@babel/types";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { walkBounded } from "../core/walk.js";
@@ -27,7 +29,9 @@ export type LaneIndependenceFindingId =
   | "chained-per-index-compare"
   | "split-segment-lane-compare"
   | "lane-scan-truncated"
-  | "lane-walk-truncated";
+  | "lane-table-scan-truncated"
+  | "lane-walk-truncated"
+  | "lane-input-oversized";
 
 export type LaneIndependenceSeverity = "error" | "warning";
 
@@ -44,6 +48,14 @@ export interface LaneIndependenceFinding {
  * hiding it (same contract as `plaintext-scan-truncated`).
  */
 export const MAX_SCAN_CHARS = 400_000;
+
+/**
+ * Bytes admitted for a single lint target. The character window bounds what the
+ * matcher inspects, not what the process allocates, so a file past this ceiling
+ * is refused before the read and reported instead of materialised whole (the
+ * same contract as `bind-scope.json`'s `oversized-contract`).
+ */
+export const MAX_LANE_INPUT_BYTES = 8 * 1024 * 1024;
 
 export interface LaneIndependenceReport {
   readonly schema: typeof LANE_INDEPENDENCE_SCHEMA;
@@ -178,14 +190,30 @@ function escapeForRegExp(text: string): string {
 }
 
 /**
+ * The table/use caps are a second scan window on top of the character window.
+ * A cap hit means later tables were not inspected, so the report must name it
+ * instead of leaving `truncated: false` on a gate that refuses artifacts.
+ */
+interface TableWindowState {
+  tablesTruncated: boolean;
+  usesTruncated: boolean;
+}
+
+/**
  * An integer table that is compared element by element (`=== T[i]`, `T[i] ^`,
  * `T.every(…)`) next to a per-character read or a secret-named identifier.
  * Returns the table literal, or undefined.
  */
-function findPerLaneCompareTable(text: string): string | undefined {
+function findPerLaneCompareTable(
+  text: string,
+  state: TableWindowState,
+): string | undefined {
   let examined = 0;
   for (const match of text.matchAll(NAMED_INT_TABLE)) {
-    if (examined >= MAX_TABLES_EXAMINED) break;
+    if (examined >= MAX_TABLES_EXAMINED) {
+      state.tablesTruncated = true;
+      break;
+    }
     examined += 1;
     const name = match[1] ?? match[2];
     const literal = match[3] ?? "";
@@ -197,7 +225,10 @@ function findPerLaneCompareTable(text: string): string | undefined {
     );
     let seen = 0;
     for (const use of text.matchAll(uses)) {
-      if (seen >= MAX_TABLE_USES_EXAMINED) break;
+      if (seen >= MAX_TABLE_USES_EXAMINED) {
+        state.usesTruncated = true;
+        break;
+      }
       seen += 1;
       const at = use.index ?? 0;
       const matched = use[0];
@@ -216,7 +247,10 @@ function findPerLaneCompareTable(text: string): string | undefined {
   }
   examined = 0;
   for (const match of text.matchAll(INLINE_INT_TABLE)) {
-    if (examined >= MAX_TABLES_EXAMINED) break;
+    if (examined >= MAX_TABLES_EXAMINED) {
+      state.tablesTruncated = true;
+      break;
+    }
     examined += 1;
     const literal = match[1] ?? "";
     if (isAllZeroTable(literal)) continue;
@@ -244,14 +278,20 @@ const EVERY_INDEXED_TARGET =
 const GENERIC_COLLECTION_EVERY =
   /\b(?:bytes?|parts?|chunks?|segments?)\s*\.\s*(?:every|all)\s*\([\s\S]{0,200}?(?:===?\s*[\w$.]+\s*\[\s*[\w$]+\s*\]|\]\s*===?)/gi;
 
-function findIndependentLaneReduce(text: string): string | undefined {
+function findIndependentLaneReduce(
+  text: string,
+  state: TableWindowState,
+): string | undefined {
   const direct = text.match(LANE_AND_REDUCE) ?? text.match(EVERY_INDEXED_LANE);
   if (direct) return direct[0];
   for (const pattern of [EVERY_INDEXED_TARGET, GENERIC_COLLECTION_EVERY]) {
     pattern.lastIndex = 0;
     let examined = 0;
     for (const match of text.matchAll(pattern)) {
-      if (examined >= MAX_TABLE_USES_EXAMINED) break;
+      if (examined >= MAX_TABLE_USES_EXAMINED) {
+        state.usesTruncated = true;
+        break;
+      }
       examined += 1;
       const at = match.index ?? 0;
       const window = text.slice(Math.max(0, at - 80), at + match[0].length + 80);
@@ -307,11 +347,17 @@ const CHAINED_PER_INDEX_COMPARE = new RegExp(
 const SPLIT_SEGMENT_LANE_COMPARE =
   /(?<![\w$])([A-Za-z_$][\w$]*)\s*(?:\)\s*)?\.\s*split\s*\(\s*['"][^'"]+['"]\s*\)[\s\S]{0,300}?\b(\w+)\s*\[\s*0\s*\]\s*===?\s*['"][^'"]+['"]\s*(?:&&|\band\b)[\s\S]{0,160}?\b\2\s*\[\s*1\s*\]\s*===?\s*['"][^'"]+['"]/gi;
 
-function findSplitSegmentCompare(text: string): string | undefined {
+function findSplitSegmentCompare(
+  text: string,
+  state: TableWindowState,
+): string | undefined {
   SPLIT_SEGMENT_LANE_COMPARE.lastIndex = 0;
   let examined = 0;
   for (const match of text.matchAll(SPLIT_SEGMENT_LANE_COMPARE)) {
-    if (examined >= MAX_TABLE_USES_EXAMINED) break;
+    if (examined >= MAX_TABLE_USES_EXAMINED) {
+      state.usesTruncated = true;
+      break;
+    }
     examined += 1;
     if (isSecretLikeIdentifier(match[1] ?? "")) return match[0];
   }
@@ -337,7 +383,121 @@ function finding(
  * (harden) or exit 2 (CLI). A source longer than `MAX_SCAN_CHARS` also yields a
  * "warning" finding that names the unscanned tail; a warning never refuses.
  */
+/**
+ * SF-18: AST pass for chained per-index compares through computed access
+ * (`key["charCodeAt"](0) === 65`), which regex misses. Returns the chained
+ * count on a clean parse (0 when comments/strings were the only evidence),
+ * or null when the source does not parse (regex verdict stands).
+ */
+function detectAstChainedPerIndex(source: string): number | null {
+  let ast: ReturnType<typeof parse>;
+  try {
+    ast = parse(source, {
+      sourceType: "unambiguous",
+      allowReturnOutsideFunction: true,
+      errorRecovery: false,
+      plugins: ["decorators-legacy"],
+    });
+  } catch {
+    return null;
+  }
+  const isPerIndexCompare = (node: Record<string, unknown>): boolean => {
+    if (node.type !== "BinaryExpression") return false;
+    if (node.operator !== "===" && node.operator !== "==") return false;
+    const side = (n: unknown): boolean => {
+      if (n === null || typeof n !== "object") return false;
+      const rec = n as Record<string, unknown>;
+      // <secret>["charCodeAt"](<int>) / <secret>.charCodeAt(<int>) / <secret>[<int>]
+      if (rec.type === "CallExpression") {
+        const callee = rec.callee as Record<string, unknown> | undefined;
+        if (callee?.type !== "MemberExpression") return false;
+        const obj = callee.object as Record<string, unknown> | undefined;
+        if (obj?.type !== "Identifier" || typeof obj.name !== "string") return false;
+        if (!isSecretLikeIdentifier(obj.name)) return false;
+        const prop = callee.property as Record<string, unknown> | undefined;
+        const name =
+          callee.computed === true && prop?.type === "StringLiteral" && typeof prop.value === "string"
+            ? prop.value
+            : prop?.type === "Identifier" && typeof prop.name === "string"
+              ? prop.name
+              : "";
+        return name === "charCodeAt" || name === "codePointAt";
+      }
+      if (rec.type === "MemberExpression" && rec.computed === true) {
+        const obj = rec.object as Record<string, unknown> | undefined;
+        if (obj?.type !== "Identifier" || typeof obj.name !== "string") return false;
+        if (!isSecretLikeIdentifier(obj.name)) return false;
+        const prop = rec.property as Record<string, unknown> | undefined;
+        return prop?.type === "NumericLiteral";
+      }
+      return false;
+    };
+    return side(node.left) || side(node.right);
+  };
+  let best = 0;
+  // Part of a chain already counted from its top, which no sub-chain exceeds.
+  const counted = new Set<unknown>();
+  const countChain = (top: Record<string, unknown>): number => {
+    let count = 0;
+    const operands: unknown[] = [top];
+    while (operands.length > 0) {
+      const node = operands.pop() as Record<string, unknown>;
+      if (node.type === "LogicalExpression" && node.operator === "&&") {
+        counted.add(node);
+        operands.push(node.left, node.right);
+      } else if (isPerIndexCompare(node)) count += 1;
+    }
+    return count;
+  };
+  // The stack is explicit: bundled code nests deeper than the call stack allows.
+  const pending: unknown[] = [ast.program];
+  while (pending.length > 0) {
+    const node = pending.pop() as t.Node | null | undefined;
+    if (node == null) continue;
+    const fields = node as unknown as Record<string, unknown>;
+    if (node.type === "LogicalExpression" && !counted.has(node)) {
+      best = Math.max(best, countChain(fields));
+    }
+    for (const key of t.VISITOR_KEYS[node.type] ?? []) {
+      const child = fields[key];
+      if (Array.isArray(child)) for (const item of child) pending.push(item);
+      else pending.push(child);
+    }
+  }
+  return best;
+}
+
+/**
+ * One harden run lints the same text three times (the project gate, the weave
+ * verifier, the per-artifact protector). The report depends on the text alone,
+ * so recent ones are kept, up to a bound on the source characters held.
+ */
+const MAX_CACHED_SOURCE_CHARS = 8_000_000;
+const reportCache = new Map<string, LaneIndependenceReport>();
+let cachedSourceChars = 0;
+
+/** Callers own what they get: editing a report must not change a later verdict. */
+function copyReport(report: LaneIndependenceReport): LaneIndependenceReport {
+  return { ...report, findings: report.findings.map((entry) => ({ ...entry })) };
+}
+
 export function lintLaneIndependence(source: string): LaneIndependenceReport {
+  const cached = reportCache.get(source);
+  if (cached !== undefined) return copyReport(cached);
+  const report = scanLaneIndependence(source);
+  if (source.length <= MAX_CACHED_SOURCE_CHARS) {
+    for (const oldest of reportCache.keys()) {
+      if (cachedSourceChars + source.length <= MAX_CACHED_SOURCE_CHARS) break;
+      reportCache.delete(oldest);
+      cachedSourceChars -= oldest.length;
+    }
+    reportCache.set(source, copyReport(report));
+    cachedSourceChars += source.length;
+  }
+  return report;
+}
+
+function scanLaneIndependence(source: string): LaneIndependenceReport {
   const findings: LaneIndependenceFinding[] = [];
   const sourceChars = source.length;
   const truncated = sourceChars > MAX_SCAN_CHARS;
@@ -354,7 +514,11 @@ export function lintLaneIndependence(source: string): LaneIndependenceReport {
     });
   }
 
-  const compareTable = findPerLaneCompareTable(text);
+  const tableWindow: TableWindowState = {
+    tablesTruncated: false,
+    usesTruncated: false,
+  };
+  const compareTable = findPerLaneCompareTable(text, tableWindow);
   if (compareTable !== undefined) {
     findings.push(
       finding(
@@ -365,7 +529,7 @@ export function lintLaneIndependence(source: string): LaneIndependenceReport {
     );
   }
 
-  const laneReduce = findIndependentLaneReduce(text);
+  const laneReduce = findIndependentLaneReduce(text, tableWindow);
   if (laneReduce !== undefined) {
     findings.push(
       finding(
@@ -398,18 +562,23 @@ export function lintLaneIndependence(source: string): LaneIndependenceReport {
     );
   }
 
-  if (CHAINED_PER_INDEX_COMPARE.test(text)) {
+  // SF-18: on a clean parse the AST decides this rule (computed access counts,
+  // comment-only text does not). Unparseable sources keep the regex verdict.
+  const astChain = detectAstChainedPerIndex(text);
+  const chainedHit =
+    astChain === null ? CHAINED_PER_INDEX_COMPARE.test(text) : astChain >= 3;
+  if (chainedHit) {
     const m = text.match(CHAINED_PER_INDEX_COMPARE);
     findings.push(
       finding(
         "chained-per-index-compare",
         "Chained per-index charCodeAt/bracket comparisons joined with &&/and — allows byte-by-byte key recovery without whole-key mixing.",
-        m?.[0] ?? "",
+        m?.[0] ?? "AST chained per-index compares",
       ),
     );
   }
 
-  const splitSegments = findSplitSegmentCompare(text);
+  const splitSegments = findSplitSegmentCompare(text, tableWindow);
   if (splitSegments !== undefined) {
     findings.push(
       finding(
@@ -418,6 +587,16 @@ export function lintLaneIndependence(source: string): LaneIndependenceReport {
         splitSegments,
       ),
     );
+  }
+
+  const tableWindowTruncated = tableWindow.tablesTruncated || tableWindow.usesTruncated;
+  if (tableWindowTruncated) {
+    findings.push({
+      id: "lane-table-scan-truncated",
+      severity: "warning",
+      summary: `Lane-independence table inspection stopped at its cap (${MAX_TABLES_EXAMINED} tables / ${MAX_TABLE_USES_EXAMINED} uses); later tables were not inspected.`,
+      evidence: `tables=${MAX_TABLES_EXAMINED} uses=${MAX_TABLE_USES_EXAMINED}`,
+    });
   }
 
   const errorFindings = findings.filter((f) => f.severity === "error");
@@ -433,10 +612,11 @@ export function lintLaneIndependence(source: string): LaneIndependenceReport {
     looksLaneIndependent: errorFindings.length > 0,
     scannedChars: Math.min(sourceChars, MAX_SCAN_CHARS),
     sourceChars,
-    truncated,
-    oneLineAdvice: truncated
-      ? `${baseAdvice} NOTE: only the first ${MAX_SCAN_CHARS} of ${sourceChars} characters were scanned; the tail was not inspected.`
-      : baseAdvice,
+    truncated: truncated || tableWindowTruncated,
+    oneLineAdvice:
+      truncated || tableWindowTruncated
+        ? `${baseAdvice} NOTE: ${truncated ? `only the first ${MAX_SCAN_CHARS} of ${sourceChars} characters were scanned; the tail was not inspected.` : `table inspection stopped at ${MAX_TABLES_EXAMINED} tables / ${MAX_TABLE_USES_EXAMINED} uses; later tables were not inspected.`}`
+        : baseAdvice,
   };
 }
 
@@ -504,6 +684,9 @@ function walkJsGateCandidates(dir: string, notes: string[]): string[] {
           : `cannot read ${path}: ${error.message}`,
       );
     },
+    onTruncated: () => {
+      noteOnce(notes, `walk stopped at the file limit (${MAX_JS_FILES})`);
+    },
   });
 }
 
@@ -539,13 +722,51 @@ function buildWalkHonestyReport(
   };
 }
 
+/**
+ * A file past the read ceiling was never inspected. The gate cannot clear it,
+ * so it says so rather than reading the whole file to lint a 400k window.
+ */
+function buildOversizedInputReport(
+  file: string,
+  bytes: number,
+): LaneIndependenceReport & { readonly path: string } {
+  return {
+    schema: LANE_INDEPENDENCE_SCHEMA,
+    path: file,
+    findings: [
+      {
+        id: "lane-input-oversized",
+        severity: "warning",
+        summary:
+          `Lane-independence lint did not inspect ${file}: it is ${bytes} bytes, past the ` +
+          `${MAX_LANE_INPUT_BYTES}-byte read ceiling, so no lane was examined.`,
+        evidence: `${bytes} bytes > ${MAX_LANE_INPUT_BYTES} bytes`,
+      },
+    ],
+    looksLaneIndependent: false,
+    scannedChars: 0,
+    sourceChars: bytes,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: lane-independence lint did not inspect this file (${bytes} bytes is past the ` +
+      `${MAX_LANE_INPUT_BYTES}-byte read ceiling); split it or lint it directly before treating the artifact as clean.`,
+  };
+}
+
 /** File wrapper matching other packaging lints. */
 export function lintLaneIndependenceFile(filePath: string): LaneIndependenceReport & {
   readonly path: string;
 } {
   const abs = resolve(filePath);
-  if (!existsSync(abs)) {
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
     throw new Error(`lane-independence target not found: ${abs}`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`lane-independence target is not a regular file: ${abs}`);
+  }
+  if (stats.size > MAX_LANE_INPUT_BYTES) {
+    return buildOversizedInputReport(abs, stats.size);
   }
   const report = lintLaneIndependence(readFileSync(abs, "utf8"));
   return { ...report, path: abs };
@@ -569,9 +790,6 @@ export function discoverAndLintLaneIndependence(
   // Hardened output is decoys by design; lint what it was built from.
   const notes: string[] = [];
   const candidates = withoutKnownBlaOutputs(walkJsGateCandidates(abs, notes));
-  if (candidates.length >= MAX_JS_FILES) {
-    noteOnce(notes, `walk stopped at the file limit (${MAX_JS_FILES})`);
-  }
   const reports: Array<LaneIndependenceReport & { readonly path: string }> = [];
   for (const p of candidates) {
     try {

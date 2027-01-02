@@ -6,34 +6,43 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { detectArtifactFormat, isTypeScriptDeclarationPath } from "../core/detector.js";
 import {
   generateProjectSeed,
+  isUsableSeed,
   loadBlaConfig,
   resolveProjectSeed,
   type BlaProjectConfig,
 } from "../core/config.js";
-import { physicalPath } from "../core/output-path.js";
+import { assertSafeOutDir, physicalPath } from "../core/output-path.js";
 import { compileExcludeMatcher } from "../core/exclude.js";
 
 export { compileExcludeMatcher };
-import { classifyBrowserBundles } from "./browser-bundle.js";
+import { classifyBrowserBundlesWithStatus } from "./browser-bundle.js";
 import { isKnownBlaOutput, registerBlaOutput, resolveBlaStateRoot } from "../core/output-registry.js";
 import { lintPlaintextSecretsFile } from "./plaintext-secret-lint.js";
 import {
   BLA_BUILD_OUTPUT_DIR_NAMES,
+  DEFAULT_SMOKE_TIMEOUT_MS,
+  MAX_SMOKE_TIMEOUT_MS,
   applyHardenedOutputs,
   collectApplyCandidates,
   isInsideBuildOutput,
   listAppliedFiles,
+  parseSmokeCommand,
   resolveApplyStateDirectory,
+  resolveSmokeTimeoutMs,
   restoreAppliedOriginals,
+  runSmokeGateWithRollback,
   suspendAppliedOutputs,
   withApplyTransaction,
+  withApplyTransactionAsync,
   type HardenApplyReport,
 } from "./harden-apply.js";
 import { sanitizeTerminalText } from "../core/terminal-text.js";
+import { formatSmokeGateLines } from "../ui/reporter.js";
 import { walkBounded } from "../core/walk.js";
 import {
   isDevToolingFile,
@@ -41,7 +50,7 @@ import {
   readPythonDeclaredEntryModules,
   readPackageToolingScripts,
 } from "../core/dev-tooling.js";
-import type { ArtifactFormat, ProtectionIntensity } from "../core/types.js";
+import type { ArtifactFormat, HardenSmokeReport, ProtectionIntensity } from "../core/types.js";
 import { BLA_IDENTITY } from "../identity.js";
 import {
   defendTarget,
@@ -50,7 +59,7 @@ import {
 import {
   formatSupportsLaneIndependenceLint,
   laneIndependenceRefuseMessage,
-  lintLaneIndependence,
+  lintLaneIndependenceFile,
   type LaneIndependenceReport,
 } from "./lane-independence-lint.js";
 import {
@@ -76,10 +85,11 @@ import {
 } from "./release-hygiene-lint.js";
 import {
   evaluateHardenProjectPackagingBlocks,
+  rebasePackagingExcludePatterns,
 } from "./packaging-gates.js";
+import { hasAsarSidecarRuntimePreamble } from "../shields/runtime/sidecar-loaders/asar.js";
 import {
   ASAR_SIDECAR_ARCHIVE_NOTE_PATH,
-  ASAR_SIDECAR_MAIN_JS_MARKER,
   BUN_SIDECAR_COMPANION_SUFFIX,
   derivePublicSidecarSeedTag,
   entangleAsarEntryWithSidecars,
@@ -96,7 +106,9 @@ import {
   generateSidecarWasmLoaderSnippet,
   prependWasmSidecarLoaderHook,
   selectNodeWasmJsLoader,
+  selectBrowserWasmJsLoader,
   detectWasmJsLoaderCarrier,
+  detectBrowserWasmLoaderCarrier,
   isNodeWasmJsLoaderFilename,
   computeWasmSidecarCodeIdentity,
   WASM_SIDECAR_LOADER_MARKER,
@@ -132,6 +144,7 @@ import {
   SQLITE_SIDECAR_LOADER_MARKER,
   verifyAsarSidecarArchiveNote,
 } from "../shields/runtime/sidecar-entangle.js";
+import { generateSidecarWasmBrowserLoaderSnippet } from "../shields/runtime/wasm-browser-sidecar-loader.js";
 import { packAsarBuffer, unpackAsarBuffer } from "../shields/formats/asar.js";
 import { inspectWasmBinary, isAbiMandatedWasmExport } from "../shields/formats/wasm.js";
 import { detectJsCarrierForSource } from "../shields/javascript/ast-shield.js";
@@ -140,12 +153,21 @@ import {
   finalizeSelfSealSelfDigest,
   verifySelfSealSelfDigest,
 } from "../shields/runtime/self-seal.js";
+import type { BrowserSelfSealMode } from "../shields/runtime/browser-self-seal.js";
+import { readBoundedRegularFile } from "../core/bounded-read.js";
 import {
+  MAX_COVERAGE_MATRIX_BYTES,
   buildInterleavedCoverageMatrix,
   sha256Hex,
   withoutHostSelfCoverage,
+  type CoverageMatrix,
 } from "./integrity-coverage.js";
-import { lstatUnlinkedPath, realpathOnDisk, writeFileAtomicSync } from "./protector.js";
+import {
+  lstatUnlinkedPath,
+  realpathOnDisk,
+  writeFileAtomicSync,
+  writeRawFileAtomicSync,
+} from "./protector.js";
 import {
   computeHardenRunId,
   HARDEN_SUMMARY_FILE_NAME,
@@ -261,6 +283,10 @@ interface DiscoverySkipLedger {
   readonly hardenedOutputs: string[];
   /** Protectable files the caller's `exclude` list left out. */
   readonly excluded: string[];
+  /** Exact excluded count, independent of the capped sample above. */
+  excludedCount: number;
+  /** Symlinks and non-regular entries the walk skipped (`path (kind)`). */
+  readonly nonRegular: string[];
 }
 
 export interface DiscoveredArtifact {
@@ -285,6 +311,26 @@ export interface HardenArtifactSummary {
   /** Size of the hardened file as it will ship, in bytes (absent on dry-run / failure). */
   readonly outputBytes?: number;
   readonly error?: string;
+  /**
+   * Why the shield left this artifact byte-exact instead of hardening it (a
+   * code-signed or pre-packed native binary, an Electron bundle `Info.plist`
+   * carrying `ElectronAsarIntegrity`, an Authenticode-signed .NET assembly).
+   * `success` is `false`; the artifact ships unprotected unless the caller
+   * follows the remedy named here.
+   */
+  readonly protectionSkipped?: string;
+  /**
+   * Advisories the shield raised while still writing hardened output (for
+   * example a stale `ElectronAsarIntegrity` hash after repacking an `.asar`
+   * inside a macOS `.app` bundle).
+   */
+  readonly protectionWarnings?: readonly string[];
+  /** True when the browser-safe self-seal was installed and finalized on this artifact (Wave 4b). */
+  readonly browserSelfSealEnabled?: boolean;
+  /** Mode of the installed (or requested, when skipped) browser self-seal. */
+  readonly browserSelfSealMode?: BrowserSelfSealMode;
+  /** Exact reason a requested browser self-seal was not installed on this artifact. */
+  readonly browserSelfSealSkipped?: string;
   /**
    * WASM only: exports this run renamed (`from` → `to`). Anything that calls
    * one by its old name is now broken until it is updated from this map.
@@ -313,21 +359,37 @@ export interface HardenArtifactSummary {
    * what is left there is what the shield cannot reach — HTML attributes,
    * tagged templates, class member names, the keys and `as const` values of a
    * TypeScript source, anything longer. `stealth` and `balanced` do not
-   * encode strings at all. Previews are clipped.
+   * encode strings at all. Sample previews carry a short digest prefix, not
+   * the literal itself, so the report never repeats the secret.
    */
   readonly plaintextSurvivors?: {
     readonly count: number;
     readonly samples: readonly {
       readonly id: string;
+      /**
+       * Short SHA-256 prefix of the scanned literal text; never the literal
+       * itself. When `digestTruncated` is true the digest covers only the first
+       * 200 characters (the prefix the survivor scan matches).
+       */
       readonly preview: string;
+      /** Full character length of the surviving literal, even when clipped for hashing. */
+      readonly chars: number;
+      /** Hex SHA-256 of the scanned literal text; see `digestTruncated`. */
+      readonly sha256: string;
+      /** True when `chars` exceeds the 200-character scanned prefix that `sha256` covers. */
+      readonly digestTruncated?: true;
       readonly line?: number;
     }[];
   };
   /**
-   * Why there is no `plaintextSurvivors` verdict for this artifact, when the scan
-   * itself never ran. Without it an artifact above the scan caps, or one the
-   * process could not read, reports exactly like a scanned artifact that kept
-   * nothing — the one thing this report must not do.
+   * Why the `plaintextSurvivors` verdict for this artifact is absent or
+   * incomplete: the scan never ran (input/output above the byte caps, or
+   * unreadable), or it stopped at the scanner's character/nesting window
+   * (`skipped-scan-window-truncated`). In the truncated case `plaintextSurvivors`
+   * may still list hits from the scanned head while the tail was never
+   * inspected. Without this field an unscanned or half-scanned artifact reports
+   * exactly like a scanned artifact that kept nothing — the one thing this
+   * report must not do.
    */
   readonly plaintextSurvivorScan?: PlaintextSurvivorScanSkip;
 }
@@ -335,6 +397,7 @@ export interface HardenArtifactSummary {
 export type PlaintextSurvivorScanSkip =
   | "skipped-input-too-large"
   | "skipped-output-too-large"
+  | "skipped-scan-window-truncated"
   | "skipped-unreadable";
 
 export interface HardenProjectOptions {
@@ -351,6 +414,12 @@ export interface HardenProjectOptions {
   readonly weaveDecoys?: boolean;
   /** Opt-in self-seal / sibling-module integrity binding for JS/Node (issue #40.5). */
   readonly selfSeal?: boolean;
+  /** Emit honey source maps (CLI `--no-honey-maps` / `.blarc` `honeySourceMaps`). Default true. */
+  readonly honeySourceMaps?: boolean;
+  /** Opt-in browser-safe self-seal for browser bundles / renderer scripts (Wave 4b). Default false. */
+  readonly browserSelfSeal?: boolean;
+  /** Browser self-seal mode (`"sync-tostring"` default; `"async-module"` requires TLA-capable ESM). */
+  readonly browserSelfSealMode?: BrowserSelfSealMode;
   /** Apply/restore: clear a lock whose recorded owner process has exited. */
   readonly clearStaleLock?: boolean;
   /** Development-only self-seal variant that lets a debugger attach. */
@@ -411,6 +480,23 @@ export interface HardenProjectOptions {
   readonly apply?: boolean;
   /** Override the per-user directory that holds apply backups (tests / CI caches). */
   readonly applyStateRoot?: string;
+  /**
+   * Opt-in post-apply smoke command (CLI `--smoke-cmd`, MCP `smoke_cmd`).
+   * Requires `apply: true` and refuses `dryRun: true`. Parsed into argv and
+   * spawned with `shell: false` in the project root after promotion; on non-zero
+   * exit, timeout, cancellation, or spawn error, the promoted files are rolled
+   * back via `restoreAppliedOriginals` and `overallSuccess` is false. Passing
+   * smoke is a user-chosen probe, never a proof of equivalence
+   * (`functionalIntegrityVerified` stays false). Runs asynchronously — call
+   * `hardenProjectAsync` (the CLI and MCP `bla_harden` do so automatically).
+   */
+  readonly smokeCmd?: string;
+  /**
+   * Timeout in milliseconds for `smokeCmd` (CLI `--smoke-timeout`, MCP
+   * `smoke_timeout`). Positive integer up to 3,600,000 ms (default 120,000 ms).
+   * Requires `smokeCmd`.
+   */
+  readonly smokeTimeoutMs?: number;
   readonly maxArtifacts?: number;
   /**
    * Skip the first N discovered artifacts. Pair it with `maxArtifacts` to page a
@@ -484,6 +570,21 @@ export interface HardenProjectReport {
   readonly oneSentenceUsage: string;
   readonly weaveDecoys: boolean;
   readonly selfSeal: boolean;
+  /** True when the caller opted into the browser-safe self-seal (`browser_self_seal`). */
+  readonly browserSelfSeal?: boolean;
+  /** True when at least one artifact received a finalized browser self-seal. Absent when none did. */
+  readonly browserSelfSealEnabled?: boolean;
+  /** Effective browser self-seal mode when `browserSelfSeal` was requested. */
+  readonly browserSelfSealMode?: BrowserSelfSealMode;
+  /**
+   * Artifacts for which a requested browser self-seal could not be installed
+   * (non-browser target, classic script / CommonJS with `async-module`, …), each
+   * with the exact reason. A skipped binding receives no defense-score credit.
+   */
+  readonly browserSelfSealSkipped?: readonly {
+    readonly relativePath: string;
+    readonly reason: string;
+  }[];
   /** True when caller opted into sidecar entry entanglement. */
   readonly sidecarEntangle: boolean;
   /**
@@ -539,6 +640,18 @@ export interface HardenProjectReport {
     readonly reason: string;
   }[];
   /**
+   * True when the browser/Node classification did not read every HTML page it
+   * found — it hit the 64-page cap, or a page was unreadable or above the
+   * 8 MiB scan ceiling — so a browser bundle may have been classified as Node.
+   * The verdicts are still usable, but they are not a complete scan.
+   */
+  readonly browserBundleHtmlScanTruncated?: boolean;
+  /**
+   * Candidate scripts the browser/Node classifier could not read (unreadable,
+   * non-regular or above its 8 MiB scan cap), so their verdict is incomplete.
+   */
+  readonly browserBundleUnscannedScripts?: readonly string[];
+  /**
    * Python module that now checks its hardened sibling files when it is
    * imported (sidecar entanglement). The check needs those files as shipped:
    * loose on disk or inside a zipapp. A bytecode-only tree or a frozen bundle
@@ -570,6 +683,11 @@ export interface HardenProjectReport {
   readonly skippedSourceFiles?: number;
   /** Files discovery left out because they are already BLA output (see `HardenDiscoveryResult`). */
   readonly skippedHardenedOutputs?: readonly string[];
+  /**
+   * Symlinks and other non-regular entries discovery skipped (`path (kind)`).
+   * They were not followed or hardened, so they ship as-is.
+   */
+  readonly skippedNonRegular?: readonly string[];
   /** Protectable files left out by the `exclude` list: they ship unprotected. */
   readonly excluded?: readonly string[];
   /**
@@ -620,6 +738,12 @@ export interface HardenProjectReport {
   /** Outcome of the `apply` promotion (present whenever `apply` was requested). */
   readonly apply?: HardenApplyReport;
   /**
+   * Outcome of the opt-in post-apply smoke gate (`smokeCmd` / `--smoke-cmd`).
+   * Present only when a smoke command was requested and ran after promotion.
+   * A passing smoke command is a user-chosen probe, never a proof of equivalence.
+   */
+  readonly smoke?: HardenSmokeReport;
+  /**
    * Protectable artifacts outside every build-output directory that an `apply`
    * run left alone (project-relative). Harden them without `apply` if they ship.
    */
@@ -667,10 +791,22 @@ export interface HardenDiscoveryResult {
    */
   readonly skippedHardenedOutputs?: readonly string[];
   /**
+   * Symlinks and other non-regular entries the bounded walk skipped
+   * (`path (kind)`, project-relative, capped). They were not followed or
+   * hardened, so they ship as-is.
+   */
+  readonly skippedNonRegular?: readonly string[];
+  /**
    * Protectable files left out because they match the caller's `exclude` list
    * (project-relative, capped). They ship unprotected.
    */
   readonly excluded?: readonly string[];
+  /**
+   * Uncapped number of excluded protectable files observed during this pass.
+   * When `truncated` is true, unseen files beyond the walk boundary are not
+   * included in this count.
+   */
+  readonly excludedCount?: number;
 }
 
 function isProtectableFormat(format: ArtifactFormat): boolean {
@@ -750,6 +886,7 @@ function collectRootArtifacts(
   skipped: DiscoverySkipLedger,
   stateRoot: string | undefined,
   isExcluded: ((relativePath: string) => boolean) | undefined,
+  allowedFormats: ReadonlySet<ArtifactFormat> | undefined,
 ): DiscoveredArtifact[] {
   const formats = new Map<string, ArtifactFormat>();
   const relOf = (full: string): string =>
@@ -771,6 +908,11 @@ function collectRootArtifacts(
       const code = (error as NodeJS.ErrnoException).code;
       readErrors.push(`${path.split(sep).join("/")}: ${code ?? error.message}`);
     },
+    onSkipped: (path, kind) => {
+      if (skipped.nonRegular.length < MAX_REPORTED_SKIPPED_TOOLING) {
+        skipped.nonRegular.push(`${relOf(path)} (${kind})`);
+      }
+    },
     accept: (full, name) => {
       if (excludeDir && (full === excludeDir || full.startsWith(excludeDir + sep))) {
         return false;
@@ -779,7 +921,19 @@ function collectRootArtifacts(
       // every TypeScript consumer of the package.
       if (isTypeScriptDeclarationPath(name)) return false;
       if (!lstatUnlinkedPath(full)?.isFile()) return false;
-      const format = detectArtifactFormat(full);
+      let format: ArtifactFormat;
+      try {
+        format = detectArtifactFormat(full);
+      } catch (error) {
+        // Format detection opens the file; walkBounded does not catch accept
+        // errors. Name the unreadable artifact alongside directory read errors
+        // instead of aborting the inventory or silently dropping the file.
+        const code = (error as NodeJS.ErrnoException).code;
+        readErrors.push(
+          `${full.split(sep).join("/")}: ${code ?? (error as Error).message}`,
+        );
+        return false;
+      }
       if (!isProtectableFormat(format)) return false;
       // Skip already-shielded outputs to avoid re-hardening loops.
       if (/\.shielded(\.|$)/i.test(name)) return false;
@@ -788,11 +942,13 @@ function collectRootArtifacts(
       if (name.endsWith(".bla-sidecar.v1.json")) return false;
       // The caller's explicit keep-out list: reported, never silently dropped.
       if (isExcluded?.(relOf(full)) === true) {
+        skipped.excludedCount += 1;
         if (skipped.excluded.length < MAX_REPORTED_SKIPPED_TOOLING) {
           skipped.excluded.push(relOf(full));
         }
         return false;
       }
+      if (allowedFormats && !allowedFormats.has(format)) return false;
       // Output of an earlier run written anywhere else (`bla_defend` with an
       // explicit output path, build output promoted by `apply`): hardening it
       // again hardens the decoys, and the packaging gates then refuse them.
@@ -841,7 +997,12 @@ function collectRootArtifacts(
  */
 export function discoverHardenableArtifacts(
   directory: string = process.cwd(),
-  options: { readonly maxArtifacts?: number; readonly offset?: number; readonly outputDirectory?: string } = {},
+  options: {
+    readonly maxArtifacts?: number;
+    readonly offset?: number;
+    readonly outputDirectory?: string;
+    readonly formats?: readonly ArtifactFormat[];
+  } = {},
 ): readonly DiscoveredArtifact[] {
   return discoverHardenTargets(directory, options).artifacts;
 }
@@ -866,12 +1027,17 @@ export function discoverHardenTargets(
     readonly stateRoot?: string;
     /** Paths / globs to leave out (see `compileExcludeMatcher`). */
     readonly exclude?: readonly string[];
+    /** Optional protectable-format filter applied before pagination. */
+    readonly formats?: readonly ArtifactFormat[];
   } = {},
 ): HardenDiscoveryResult {
   const abs = resolve(directory);
   const maxArtifacts = Math.max(1, Math.floor(options.maxArtifacts ?? MAX_DISCOVERED_ARTIFACTS));
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
   const excludeDir = options.outputDirectory ? resolve(options.outputDirectory) : undefined;
+  const allowedFormats = options.formats && options.formats.length > 0
+    ? new Set(options.formats)
+    : undefined;
   // Collect one past the page end so truncated/nextOffset stay honest.
   const { artifacts: all, readErrors, skipped } = collectHardenableArtifacts(
     abs,
@@ -881,6 +1047,7 @@ export function discoverHardenTargets(
     options.stateRoot,
     compileExcludeMatcher(options.exclude),
     options.configuredBuildRoot,
+    allowedFormats,
   );
   const page = all.slice(offset, offset + maxArtifacts);
   const truncated = all.length > offset + maxArtifacts;
@@ -897,7 +1064,9 @@ export function discoverHardenTargets(
     ...(skipped.hardenedOutputs.length > 0
       ? { skippedHardenedOutputs: skipped.hardenedOutputs.slice() }
       : {}),
+    ...(skipped.nonRegular.length > 0 ? { skippedNonRegular: skipped.nonRegular.slice() } : {}),
     ...(skipped.excluded.length > 0 ? { excluded: skipped.excluded.slice() } : {}),
+    ...(skipped.excludedCount > 0 ? { excludedCount: skipped.excludedCount } : {}),
   };
 }
 
@@ -909,6 +1078,7 @@ function collectHardenableArtifacts(
   stateRoot?: string,
   isExcluded?: (relativePath: string) => boolean,
   configuredRoot?: string,
+  allowedFormats?: ReadonlySet<ArtifactFormat>,
 ): {
   readonly artifacts: readonly DiscoveredArtifact[];
   readonly readErrors: readonly string[];
@@ -921,11 +1091,25 @@ function collectHardenableArtifacts(
     sourceFiles: 0,
     hardenedOutputs: [],
     excluded: [],
+    excludedCount: 0,
+    nonRegular: [],
   };
   if (stats.isFile()) {
+    // Refuse to re-harden an output BLA already wrote, the same way the
+    // directory walk skips it (hardening the decoys then makes the packaging
+    // gates refuse them). A single-file target gets a clear error instead of
+    // silently producing a doubly-shielded artifact.
+    if (isKnownBlaOutput(abs, stateRoot)) {
+      throw new Error(
+        `Refusing to harden ${abs}: it is BLA output (recorded in the output registry). Hardening output hardens the decoys; protect the source it was built from instead.`,
+      );
+    }
     const format = detectArtifactFormat(abs);
     if (!isProtectableFormat(format)) {
       throw new Error(`Unsupported artifact format at ${abs}`);
+    }
+    if (allowedFormats && !allowedFormats.has(format)) {
+      return { artifacts: [], readErrors: [], skipped };
     }
     return {
       artifacts: [{ path: abs, format, relativePath: basename(abs) }],
@@ -964,6 +1148,7 @@ function collectHardenableArtifacts(
         skipped,
         stateRoot,
         isExcluded,
+        allowedFormats,
       ),
     );
   }
@@ -981,6 +1166,7 @@ function collectHardenableArtifacts(
         skipped,
         stateRoot,
         isExcluded,
+        allowedFormats,
       ),
     );
   }
@@ -1031,13 +1217,22 @@ function findPlaintextSurvivors(
     if (statSync(outputPath).size > MAX_SURVIVOR_OUTPUT_BYTES) {
       return { skipped: "skipped-output-too-large" };
     }
-    const flagged = lintPlaintextSecretsFile(artifact.path, {
+    const lintReport = lintPlaintextSecretsFile(artifact.path, {
       allowPlaintextString: true,
-    }).findings.filter((f) => f.severity === "error");
-    if (flagged.length === 0) return {};
+    });
+    // The scanner stops at its character window and emits only a warning for
+    // the uninspected tail. Keeping only error findings turned an incomplete
+    // scan into an empty "no survivors" verdict, so carry the gap explicitly.
+    const scanWindowTruncated = lintReport.findings.some(
+      (f) => f.id === "plaintext-scan-truncated",
+    );
+    const flagged = lintReport.findings.filter((f) => f.severity === "error");
+    if (flagged.length === 0) {
+      return scanWindowTruncated ? { skipped: "skipped-scan-window-truncated" } : {};
+    }
     const hardened = readFileSync(outputPath, "utf8");
     const seen = new Set<string>();
-    const samples: { id: string; preview: string; line?: number }[] = [];
+    const samples: NonNullable<HardenArtifactSummary["plaintextSurvivors"]>["samples"][number][] = [];
     let count = 0;
     for (const finding of flagged) {
       // Findings clip long literals to 200 chars + "…".
@@ -1050,14 +1245,22 @@ function findPlaintextSurvivors(
       if (!hardened.includes(needle)) continue;
       count += 1;
       if (samples.length < MAX_SURVIVOR_SAMPLES) {
+        const digest = createHash("sha256").update(needle, "utf8").digest("hex");
+        const chars = finding.literalChars ?? needle.length;
         samples.push({
           id: finding.id,
-          preview: needle.length > 20 ? `${needle.slice(0, 20)}…` : needle,
+          preview: `${digest.slice(0, 12)}…`,
+          chars,
+          sha256: digest,
+          ...(chars > needle.length ? { digestTruncated: true as const } : {}),
           ...(finding.line !== undefined ? { line: finding.line } : {}),
         });
       }
     }
-    return count > 0 ? { survivors: { count, samples } } : {};
+    return {
+      ...(count > 0 ? { survivors: { count, samples } } : {}),
+      ...(scanWindowTruncated ? { skipped: "skipped-scan-window-truncated" as const } : {}),
+    };
   } catch {
     return { skipped: "skipped-unreadable" };
   }
@@ -1466,16 +1669,59 @@ function resolveRuntimeEntries(absDir: string): ReadonlySet<string> {
   return entries;
 }
 
-/**
- * One-sentence Counter-REA hardening: discover every protectable build artifact
- * under a project/build directory and run the full audit→defend→verify pipeline
- * with the bankrupt profile. Modelled on REA's `npx rea-agents setup` simplicity.
- *
- * Usage: `bla harden .` / MCP `bla_harden` with `{ "directory": "." }`
- */
-export function hardenProject(
-  rawOptions: HardenProjectOptions = {},
-): HardenProjectReport {
+export { DEFAULT_SMOKE_TIMEOUT_MS, MAX_SMOKE_TIMEOUT_MS, parseSmokeCommand };
+
+interface ExecuteHardenApplyParams {
+  readonly absDir: string;
+  readonly stateDirectory: string;
+  readonly stagingRoot: string;
+  readonly rawOptions: HardenProjectOptions;
+  readonly projectConfig: BlaProjectConfig | undefined;
+  readonly configuredRoot: string | undefined;
+  readonly buildDirNames: readonly string[];
+  readonly buildRoots: readonly string[];
+  readonly rootIsBuildOutput: boolean;
+}
+
+type PreparedHardenProject =
+  | { readonly kind: "report"; readonly report: HardenProjectReport }
+  | {
+      readonly kind: "apply";
+      readonly dryRun: boolean;
+      readonly stateDirectory: string;
+      readonly clearStaleLock: boolean;
+      readonly applyParams: ExecuteHardenApplyParams;
+    };
+
+function validateHardenSmokeOptions(options: HardenProjectOptions): void {
+  const hasCmd = options.smokeCmd !== undefined;
+  const hasTimeout = options.smokeTimeoutMs !== undefined;
+  if (!hasCmd && !hasTimeout) return;
+  if (hasTimeout && !hasCmd) {
+    throw new Error("--smoke-timeout / smokeTimeoutMs requires --smoke-cmd / smokeCmd.");
+  }
+  if (options.apply !== true) {
+    throw new Error(
+      "--smoke-cmd requires --apply (MCP: smoke_cmd requires apply: true); a smoke command gates promoted build output.",
+    );
+  }
+  if (options.dryRun === true) {
+    throw new Error(
+      "--smoke-cmd cannot be combined with --dry-run (MCP: dry_run: true); a preview promotes nothing to smoke-test.",
+    );
+  }
+  resolveSmokeTimeoutMs(options.smokeTimeoutMs);
+  parseSmokeCommand(options.smokeCmd!);
+}
+
+function prepareHardenProject(rawOptionsInput: HardenProjectOptions): PreparedHardenProject {
+  let rawOptions = rawOptionsInput;
+  // Match MCP `bla_harden`, `encryptStrings`, and `applyBindScope`: an empty or
+  // whitespace-only output root means "use the default", not `process.cwd()`.
+  if (rawOptions.outputDirectory !== undefined && rawOptions.outputDirectory.trim().length === 0) {
+    const { outputDirectory: _emptyOutput, ...withoutEmptyOutput } = rawOptions;
+    rawOptions = withoutEmptyOutput;
+  }
   const absDir = resolve(rawOptions.directory ?? process.cwd());
   const projectStat = lstatUnlinkedPath(absDir);
   lstatUnlinkedPath(resolveBlaStateRoot(rawOptions.applyStateRoot));
@@ -1497,11 +1743,14 @@ export function hardenProject(
           "restore the originals first (bla harden --restore / bla_harden { restore: true }), or rebuild the project.",
       );
     }
-    return withNextSteps(
-      rememberHardenedOutputs(hardenProjectCore(rawOptions, {}), rawOptions.applyStateRoot),
-      rawOptions,
-      absDir,
-    );
+    return {
+      kind: "report",
+      report: withNextSteps(
+        rememberHardenedOutputs(hardenProjectCore(rawOptions, {}), rawOptions.applyStateRoot),
+        rawOptions,
+        absDir,
+      ),
+    };
   }
 
   if (Math.max(0, Math.floor(rawOptions.offset ?? 0)) > 0) {
@@ -1518,6 +1767,9 @@ export function hardenProject(
   }
 
   const stagingRoot = resolve(rawOptions.outputDirectory ?? join(stateDirectory, "staging"));
+  // Same admission as the mirror root: staging is written to before promotion,
+  // so a caller-supplied root must clear the shared gate first.
+  if (rawOptions.outputDirectory !== undefined) assertSafeOutDir(stagingRoot);
   lstatUnlinkedPath(stagingRoot);
   const projectConfig = loadProjectConfigFor(absDir);
   const configuredRoot = configuredBuildRoot(absDir, projectConfig);
@@ -1526,6 +1778,7 @@ export function hardenProject(
   const buildDirNames: readonly string[] = parentRoot === absDir
     ? [...BLA_BUILD_OUTPUT_DIR_NAMES, basename(absDir)]
     : BLA_BUILD_OUTPUT_DIR_NAMES;
+  const rootIsBuildOutput = hardenRootIsBuildOutput(absDir, parentRoot);
   const buildPaths = [...BLA_BUILD_OUTPUT_DIR_NAMES.map((name) => join(absDir, name)),
     ...(configuredRoot === undefined ? [] : [configuredRoot])];
   for (const buildPath of buildPaths) lstatUnlinkedPath(buildPath);
@@ -1541,44 +1794,123 @@ export function hardenProject(
       (rawOptions.outputDirectory !== undefined && overlaps(physicalState))) {
     throw new Error("Apply staging and backup storage must stay separate from the build tree and from each other.");
   }
-  const executeApply = (): HardenProjectReport =>
-    executeHardenApply({
+  return {
+    kind: "apply",
+    dryRun,
+    stateDirectory,
+    clearStaleLock: rawOptions.clearStaleLock === true,
+    applyParams: {
       absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots,
-    });
-  return dryRun
-    ? executeApply()
-    : withApplyTransaction(stateDirectory, executeApply, {
-        clearStaleLock: rawOptions.clearStaleLock === true,
-      });
+      rootIsBuildOutput,
+    },
+  };
 }
 
-function executeHardenApply(params: {
-  readonly absDir: string;
-  readonly stateDirectory: string;
-  readonly stagingRoot: string;
-  readonly rawOptions: HardenProjectOptions;
-  readonly projectConfig: BlaProjectConfig | undefined;
-  readonly configuredRoot: string | undefined;
-  readonly buildDirNames: readonly string[];
-  readonly buildRoots: readonly string[];
-}): HardenProjectReport {
-  const { absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots } = params;
+/**
+ * One-sentence Counter-REA hardening: discover every protectable build artifact
+ * under a project/build directory and run the full audit→defend→verify pipeline
+ * with the bankrupt profile. Modelled on REA's `npx rea-agents setup` simplicity.
+ *
+ * Usage: `bla harden .` / MCP `bla_harden` with `{ "directory": "." }`
+ *
+ * For the opt-in post-apply smoke gate (`smokeCmd`), call
+ * {@link hardenProjectAsync}; the CLI and MCP `bla_harden` do so automatically.
+ */
+export function hardenProject(
+  rawOptions: HardenProjectOptions = {},
+): HardenProjectReport {
+  validateHardenSmokeOptions(rawOptions);
+  if (rawOptions.smokeCmd !== undefined) {
+    throw new Error(
+      "smokeCmd runs a child process with timeout and process-tree cleanup and is asynchronous; call hardenProjectAsync() (the CLI and MCP bla_harden use it automatically).",
+    );
+  }
+  const prepared = prepareHardenProject(rawOptions);
+  if (prepared.kind === "report") return prepared.report;
+  return prepared.dryRun
+    ? executeHardenApply(prepared.applyParams)
+    : withApplyTransaction(
+        prepared.stateDirectory,
+        () => executeHardenApply(prepared.applyParams),
+        { clearStaleLock: prepared.clearStaleLock },
+      );
+}
+
+/**
+ * Async counterpart of {@link hardenProject} that additionally supports the
+ * opt-in post-apply smoke gate (`smokeCmd` / `smokeTimeoutMs`). Without
+ * `smokeCmd` it delegates straight to {@link hardenProject}.
+ */
+export async function hardenProjectAsync(
+  rawOptions: HardenProjectOptions = {},
+): Promise<HardenProjectReport> {
+  validateHardenSmokeOptions(rawOptions);
+  if (rawOptions.smokeCmd === undefined) {
+    return hardenProject(rawOptions);
+  }
+  const prepared = prepareHardenProject(rawOptions);
+  if (prepared.kind === "report") return prepared.report;
+  return withApplyTransactionAsync(
+    prepared.stateDirectory,
+    () => executeHardenApplyWithSmoke(prepared.applyParams),
+    { clearStaleLock: prepared.clearStaleLock },
+  );
+}
+
+const PARENT_PROJECT_MANIFEST_NAMES: readonly string[] = [
+  "package.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "Cargo.toml",
+  "go.mod",
+  "CMakeLists.txt",
+  "Makefile",
+  ".blarc",
+  "bla.config.json",
+];
+
+/**
+ * Whether the harden root is itself a build-output directory the caller pointed
+ * at (`bla harden dist`). The directory name alone is not evidence: a project
+ * folder can be called `dist` too, and `apply` must not replace that project's
+ * sources. A build directory is produced by the project above it, so require the
+ * parent to be that project — a project manifest (Node, Python, Rust, Go, C/C++,
+ * or BLA config), or a configured build root naming this directory.
+ */
+function hardenRootIsBuildOutput(absDir: string, parentConfiguredRoot: string | undefined): boolean {
+  if (!(BLA_BUILD_OUTPUT_DIR_NAMES as readonly string[]).includes(basename(absDir))) return false;
+  if (parentConfiguredRoot === absDir) return true;
+  const parentDir = dirname(absDir);
+  return PARENT_PROJECT_MANIFEST_NAMES.some((name) => existsSync(join(parentDir, name)));
+}
+
+type PromotedHardenApply =
+  | { readonly kind: "report"; readonly report: HardenProjectReport }
+  | {
+      readonly kind: "promoted";
+      readonly base: HardenProjectReport;
+      readonly applyReport: HardenApplyReport;
+    };
+
+function promoteHardenApply(params: ExecuteHardenApplyParams): PromotedHardenApply {
+  const { absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots, rootIsBuildOutput } = params;
   const dryRun = rawOptions.dryRun === true;
   const relOfProject = (path: string): string => relative(absDir, path).split(sep).join("/");
-  const coreOptions: HardenProjectOptions = { ...rawOptions, outputDirectory: stagingRoot };
-  const refuse = (reason: string, sourceFiles?: readonly string[]): HardenProjectReport => {
+  const { smokeCmd: _smokeCmd, smokeTimeoutMs: _smokeTimeoutMs, ...coreBaseOptions } = rawOptions;
+  const coreOptions: HardenProjectOptions = { ...coreBaseOptions, outputDirectory: stagingRoot };
+  const refuse = (reason: string, sourceFiles?: readonly string[]): PromotedHardenApply => {
     const preview = hardenProjectCore({ ...coreOptions, dryRun: true }, { buildOutputOnly: true });
-    return withNextSteps(
-      {
+    return {
+      kind: "report",
+      report: {
         ...preview,
         dryRun,
         overallSuccess: false,
         wouldOverwrite: [],
         apply: { status: "refused", reason, ...(sourceFiles ? { sourceFiles } : {}) },
       },
-      rawOptions,
-      absDir,
-    );
+    };
   };
   // Originals first: discovery and the lints must see what the build produced,
   // not the hardened bytes of the previous promotion. `suspension.resume()`
@@ -1599,7 +1931,7 @@ function executeHardenApply(params: {
     });
     const outside = promotable.artifacts
       .map((a) => a.relativePath.split(sep).join("/"))
-      .filter((rel) => !isInsideBuildOutput(rel, absDir, buildDirNames, buildRoots));
+      .filter((rel) => !isInsideBuildOutput(rel, buildDirNames, { buildRoots, rootIsBuildOutput }));
     const incomplete = "Apply requires a complete discovery. Raise maxArtifacts or harden a narrower build directory.";
     const unreadable = "Apply could not read the full build tree. Resolve the discovery read errors and try again.";
     if (!dryRun && (promotable.truncated || promotable.readErrors.length > 0)) {
@@ -1624,8 +1956,9 @@ function executeHardenApply(params: {
               outputExisted: true,
             };
           });
-          return withNextSteps(
-            {
+          return {
+            kind: "report",
+            report: {
               ...preview,
               discoveredCount: plannedArtifacts.length,
               overallSuccess: false,
@@ -1638,9 +1971,7 @@ function executeHardenApply(params: {
                 applied: previouslyApplied,
               },
             },
-            rawOptions,
-            absDir,
-          );
+          };
         }
       }
       return refuse(
@@ -1669,8 +2000,9 @@ function executeHardenApply(params: {
 
     if (dryRun) {
       const preview = hardenProjectCore(coreOptions, { buildOutputOnly: true });
-      return withNextSteps(
-        {
+      return {
+        kind: "report",
+        report: {
           ...preview,
           // The staging tree is BLA-private state, not something of the user's.
           wouldOverwrite: preview.artifacts.map((a) => a.inputPath),
@@ -1680,9 +2012,7 @@ function executeHardenApply(params: {
           },
           ...(notPromoted.length > 0 ? { notPromoted } : {}),
         },
-        rawOptions,
-        absDir,
-      );
+      };
     }
 
     if (rawOptions.outputDirectory === undefined) {
@@ -1694,7 +2024,7 @@ function executeHardenApply(params: {
       hardenProjectCore(coreOptions, { buildOutputOnly: true, writtenOutputPaths }),
       rawOptions.applyStateRoot,
     );
-    const base = {
+    const base: HardenProjectReport = {
       ...report,
       wouldOverwrite: [] as readonly string[],
       ...(notPromoted.length > 0 ? { notPromoted } : {}),
@@ -1704,8 +2034,9 @@ function executeHardenApply(params: {
       return refuse(unreadable);
     }
     if (!report.overallSuccess) {
-      return withNextSteps(
-        {
+      return {
+        kind: "report",
+        report: {
           ...base,
           apply: {
             status: "refused",
@@ -1716,9 +2047,15 @@ function executeHardenApply(params: {
                 : "; the build output is unchanged."),
           },
         },
-        rawOptions,
-        absDir,
+      };
+    }
+    if (report.integrityCoveragePath !== undefined) {
+      const stagedMatrix = stageApplyCoverageMatrix(
+        report.integrityCoveragePath,
+        report.outputDirectory,
+        rootIsBuildOutput,
       );
+      if (stagedMatrix !== undefined) writtenOutputPaths.add(stagedMatrix);
     }
     const applyReport = applyHardenedOutputs({
       projectDirectory: absDir,
@@ -1726,6 +2063,7 @@ function executeHardenApply(params: {
       runId: report.runId,
       buildDirNames,
       buildRoots,
+      rootIsBuildOutput,
       candidates: collectApplyCandidates({
         projectDirectory: absDir,
         outputRoot: report.outputDirectory,
@@ -1733,15 +2071,57 @@ function executeHardenApply(params: {
       }),
     }, true);
     promoted = applyReport.status === "applied";
-    return withNextSteps(
-      { ...base, overallSuccess: promoted, apply: applyReport },
-      rawOptions,
-      absDir,
-    );
+    if (!promoted) {
+      return { kind: "report", report: { ...base, overallSuccess: false, apply: applyReport } };
+    }
+    return { kind: "promoted", base, applyReport };
   } finally {
     if (promoted) suspension?.discard();
     else suspension?.resume();
   }
+}
+
+function executeHardenApply(params: ExecuteHardenApplyParams): HardenProjectReport {
+  const outcome = promoteHardenApply(params);
+  if (outcome.kind === "report") {
+    return withNextSteps(outcome.report, params.rawOptions, params.absDir);
+  }
+  return withNextSteps(
+    { ...outcome.base, overallSuccess: true, apply: outcome.applyReport },
+    params.rawOptions,
+    params.absDir,
+  );
+}
+
+async function executeHardenApplyWithSmoke(params: ExecuteHardenApplyParams): Promise<HardenProjectReport> {
+  const outcome = promoteHardenApply(params);
+  if (outcome.kind === "report") {
+    return withNextSteps(outcome.report, params.rawOptions, params.absDir);
+  }
+  const { rawOptions, absDir, stateDirectory } = params;
+  const smoke = await runSmokeGateWithRollback({
+    projectDirectory: absDir,
+    stateDirectory,
+    command: rawOptions.smokeCmd!,
+    ...(rawOptions.smokeTimeoutMs !== undefined ? { timeoutMs: rawOptions.smokeTimeoutMs } : {}),
+    ...(rawOptions.signal !== undefined ? { signal: rawOptions.signal } : {}),
+  });
+  const passed =
+    smoke.exitCode === 0 &&
+    !smoke.timedOut &&
+    !smoke.rolledBack &&
+    smoke.error === undefined;
+  return withNextSteps(
+    {
+      ...outcome.base,
+      overallSuccess: passed,
+      apply: outcome.applyReport,
+      smoke,
+      ...(rawOptions.signal?.aborted === true ? { cancelled: true } : {}),
+    },
+    rawOptions,
+    absDir,
+  );
 }
 
 /**
@@ -1905,9 +2285,38 @@ function withNextSteps(
     steps.push(
       'A file the shield cannot process at all (a parse error, syntax it does not support) can be left out on purpose: repeat with it in "exclude". It then ships unprotected and is listed under excluded — never exclude a file just to get past a packaging refusal.',
     );
+  } else if (report.smoke?.rolledBack === true) {
+    const smoke = report.smoke;
+    const cause = smoke.timedOut
+      ? `timed out after ${smoke.timeoutMs} ms (child process tree killed)`
+      : smoke.error !== undefined
+        ? `could not run (${smoke.error})`
+        : `exited with code ${smoke.exitCode ?? "null"}`;
+    const restoredCount = smoke.rollback?.restored?.length ?? 0;
+    const removedCount = smoke.rollback?.removed?.length ?? 0;
+    if (smoke.rollbackVerified === true) {
+      steps.push(
+        `Smoke command ${cause}; the promoted build output was rolled back automatically (${restoredCount} original file(s) restored${removedCount > 0 ? `, ${removedCount} apply-created file(s) removed` : ""}, SHA-256 verified). Nothing from this promotion remains in the build output.`,
+      );
+    } else {
+      const skipped = smoke.rollback?.skippedModified ?? [];
+      const detail =
+        smoke.rollback?.reason ??
+        (skipped.length > 0
+          ? `${skipped.length} file(s) changed during the smoke run and were left alone: ${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}`
+          : "see smoke.rollback");
+      steps.push(
+        `Smoke command ${cause}; automatic rollback did NOT fully verify (${detail}${smoke.rollback?.backupDirectory !== undefined ? `; originals remain in ${smoke.rollback.backupDirectory}` : ""}). Inspect the build output before shipping.`,
+      );
+    }
+    steps.push(
+      'Find the artifact or hot path behind the failure and harden again with that file in "exclude" (CLI --exclude; it then ships unprotected) or at a lower "intensity", keeping --smoke-cmd / smoke_cmd so the next promotion is gated too.',
+    );
   } else if (report.apply?.status === "applied") {
     steps.push(
-      `The build output now holds the hardened files (${(report.apply.applied ?? []).slice(0, 4).join(", ")}${(report.apply.applied?.length ?? 0) > 4 ? ", …" : ""}). Run the project's own tests or a smoke run against it before shipping — BLA checks structure, not your behaviour. If something breaks or a hot path is too slow: restore, then harden again at a lower intensity or with that one file in "exclude", and say so.`,
+      report.smoke?.ran === true
+        ? `The build output now holds the hardened files (${(report.apply.applied ?? []).slice(0, 4).join(", ")}${(report.apply.applied?.length ?? 0) > 4 ? ", …" : ""}) and the smoke command exited 0. A smoke command is a user-chosen probe, not a proof of equivalence — functionalIntegrityVerified stays false, so still run the project's full test suite before shipping.`
+        : `The build output now holds the hardened files (${(report.apply.applied ?? []).slice(0, 4).join(", ")}${(report.apply.applied?.length ?? 0) > 4 ? ", …" : ""}). Run the project's own tests or a smoke run against it before shipping — BLA checks structure, not your behaviour. If something breaks or a hot path is too slow: restore, then harden again at a lower intensity or with that one file in "exclude", and say so.`,
     );
     steps.push(
       "Every rebuild regenerates unprotected output: harden with apply again after each build (for example from the postbuild script).",
@@ -1918,8 +2327,13 @@ function withNextSteps(
   } else if (report.overallSuccess) {
     const configured = configuredBuildRoot(absDir, loadProjectConfigFor(absDir));
     const buildRoots = configured ? [relative(absDir, configured).split(sep).join("/")] : [];
+    const parentConfiguredRoot = configuredBuildRoot(dirname(absDir), loadProjectConfigFor(dirname(absDir)));
+    const rootIsBuildOutput = hardenRootIsBuildOutput(absDir, parentConfiguredRoot);
     const allInBuildOutput = report.artifacts.every((a) =>
-      isInsideBuildOutput(a.relativePath.split(sep).join("/"), absDir, BLA_BUILD_OUTPUT_DIR_NAMES, buildRoots),
+      isInsideBuildOutput(a.relativePath.split(sep).join("/"), BLA_BUILD_OUTPUT_DIR_NAMES, {
+        buildRoots,
+        rootIsBuildOutput,
+      }),
     );
     steps.push(
       `Not shipped yet: ${report.outputDirectory} is a partial mirror holding only the ${report.hardenedCount} hardened file(s). The build output is unchanged and still unprotected, and the mirror cannot run on its own (untouched assets are not copied into it).`,
@@ -1935,6 +2349,28 @@ function withNextSteps(
       allInBuildOutput && !paged
         ? "Then run the project's own tests or a smoke run against the promoted build before shipping — BLA checks structure, not your behaviour. If something breaks or a hot path is too slow: restore, then harden again at a lower intensity or with that one file in exclude, and say so."
         : "Then run the project's own tests or a smoke run against that staged copy before shipping — BLA checks structure, not your behaviour. If something breaks or a hot path is too slow: harden again at a lower intensity or with that one file in exclude, and say so.",
+    );
+  }
+  const skippedArtifacts = report.artifacts.filter((a) => a.protectionSkipped !== undefined);
+  if (skippedArtifacts.length > 0 && report.dryRun !== true) {
+    const named = skippedArtifacts
+      .slice(0, 3)
+      .map((a) => `${a.relativePath} (${a.protectionSkipped})`)
+      .join("; ");
+    steps.push(
+      `${skippedArtifacts.length} artifact(s) were left byte-exact and are NOT protected: ${named}${skippedArtifacts.length > 3 ? `; … (${skippedArtifacts.length - 3} more in artifacts[].protectionSkipped)` : ""}. Follow each reason (for example harden before codesign / Authenticode signing, or harden the unpacked build output before packing), then re-run.`,
+    );
+  }
+  const warnedArtifacts = report.artifacts.filter(
+    (a) => a.protectionWarnings !== undefined && a.protectionWarnings.length > 0,
+  );
+  if (warnedArtifacts.length > 0 && report.dryRun !== true) {
+    const named = warnedArtifacts
+      .slice(0, 3)
+      .map((a) => `${a.relativePath} (${(a.protectionWarnings ?? []).join(" ")})`)
+      .join("; ");
+    steps.push(
+      `${warnedArtifacts.length} artifact(s) were hardened with warning(s): ${named}${warnedArtifacts.length > 3 ? `; … (${warnedArtifacts.length - 3} more in artifacts[].protectionWarnings)` : ""}.`,
     );
   }
   const renamedWasm = report.artifacts.filter(
@@ -1962,10 +2398,80 @@ function withNextSteps(
           : `Intensity ${report.intensity} does not encode string literals: harden at maximum or bankrupt, or mask them first with bla_encrypt_strings.`),
     );
   }
+  const truncatedSurvivors = report.artifacts.filter(
+    (a) => a.success && a.plaintextSurvivorScan === "skipped-scan-window-truncated",
+  );
+  if (truncatedSurvivors.length > 0) {
+    steps.push(
+      `The plaintext-survivor scan was truncated for ${truncatedSurvivors.length} artifact(s) — ${truncatedSurvivors
+        .slice(0, 3)
+        .map((a) => a.relativePath)
+        .join(", ")}${truncatedSurvivors.length > 3 ? ", …" : ""} (skipped-scan-window-truncated): only the scanned head was checked, so any plaintextSurvivors listed for them are a lower bound and secrets past the scan window (or below the template-nesting limit) are not reported. Inspect the tail by hand or split the bundle and harden again; do not treat it as a clean secret scan.`,
+    );
+  }
+  const unscannedSurvivors = report.artifacts.filter(
+    (a) =>
+      a.success &&
+      a.plaintextSurvivorScan !== undefined &&
+      a.plaintextSurvivorScan !== "skipped-scan-window-truncated",
+  );
+  if (unscannedSurvivors.length > 0) {
+    const reasons = [...new Set(unscannedSurvivors.map((a) => String(a.plaintextSurvivorScan)))];
+    steps.push(
+      `The plaintext-survivor scan did not run for ${unscannedSurvivors.length} artifact(s) — ${unscannedSurvivors
+        .slice(0, 3)
+        .map((a) => a.relativePath)
+        .join(", ")}${unscannedSurvivors.length > 3 ? ", …" : ""} (${reasons.join("; ")}), so this run says nothing about whether readable secrets survive in them. Split or lower those inputs and harden again, or read the output by hand; do not treat it as a clean secret scan.`,
+    );
+  }
+  if ((report.discoveryReadErrors?.length ?? 0) > 0) {
+    const unreadable = report.discoveryReadErrors ?? [];
+    steps.push(
+      `Discovery could not read ${unreadable.length} path(s) (${unreadable
+        .slice(0, 3)
+        .join("; ")}${unreadable.length > 3 ? "; …" : ""}), so the inventory may be incomplete and anything under them ships unprotected. Resolve the read errors and re-run harden before treating the tree as covered.`,
+    );
+  }
   if (report.integrityBindingSkipped !== undefined && report.integrityBindingSkipped.length > 0) {
     const skipped = report.integrityBindingSkipped;
+    const browserHint =
+      report.browserSelfSeal !== true && skipped.some((b) => /browser bundle/i.test(b.reason))
+        ? ' For browser bundles, "browser_self_seal": true (CLI --browser-self-seal) installs a browser-safe tamper binding instead — it raises tamper cost but cannot provide white-box secrecy.'
+        : "";
     steps.push(
-      `The integrity binding (self_seal / sidecar_entangle) does not cover ${skipped.length} artifact(s) — ${skipped.slice(0, 3).map((b) => b.relativePath).join(", ")}${skipped.length > 3 ? ", …" : ""}; integrityBindingSkipped gives the reason for each. They are still hardened, but tampering with them is not detected at load time (for a web build use server-side checks and Subresource Integrity).`,
+      `The integrity binding (self_seal / sidecar_entangle) does not cover ${skipped.length} artifact(s) — ${skipped.slice(0, 3).map((b) => b.relativePath).join(", ")}${skipped.length > 3 ? ", …" : ""}; integrityBindingSkipped gives the reason for each. They are still hardened, but tampering with them is not detected at load time (for a web build use server-side checks and Subresource Integrity).${browserHint}`,
+    );
+  }
+  if (report.browserSelfSealEnabled === true && report.dryRun !== true) {
+    const sealed = report.artifacts.filter((a) => a.browserSelfSealEnabled === true);
+    const mode = report.browserSelfSealMode ?? "sync-tostring";
+    const coverage =
+      mode === "async-module"
+        ? "every byte of the ES module (fetched via import.meta.url and hashed with crypto.subtle at top-level await — requires a TLA-capable ESM host and same-origin fetch; if fetch or crypto.subtle is unavailable it soft-skips)"
+        : "the shield's own bootstrap plus top-level customer function declarations via Function.prototype.toString (functions nested inside an IIFE or top-level statements outside those functions are not covered — use \"async-module\" on ESM for whole-file coverage)";
+    steps.push(
+      `browser_self_seal (${mode}) is active on ${sealed.length} browser artifact(s) (${sealed.slice(0, 3).map((a) => a.relativePath).join(", ")}${sealed.length > 3 ? ", …" : ""}), covering ${coverage}. Finish bundling and minifying BEFORE hardening and do not edit or reformat the hardened files afterwards: any covered byte change flips the opaque-predicate seed and corrupts masked strings. Client-side self-checks raise tamper cost only — they cannot provide white-box secrecy against an attacker who controls the JS engine, so keep real secrets and entitlement decisions on the server.`,
+    );
+  }
+  if (report.browserSelfSealSkipped !== undefined && report.browserSelfSealSkipped.length > 0) {
+    const skipped = report.browserSelfSealSkipped;
+    const detail = skipped
+      .slice(0, 3)
+      .map((b) => `${b.relativePath} (${b.reason})`)
+      .join("; ");
+    steps.push(
+      `browser_self_seal was NOT installed on ${skipped.length} artifact(s): ${detail}${skipped.length > 3 ? `; … (${skipped.length - 3} more in browserSelfSealSkipped)` : ""}. Those artifacts received no defense-score credit for the binding.`,
+    );
+  }
+  if (report.browserBundleHtmlScanTruncated === true) {
+    steps.push(
+      "The browser/Node classification did not read every HTML page: it hit the 64-page cap, or a page could not be read (unreadable or above the 8 MiB scan ceiling), so a front-end bundle may have been classified as Node. Hardening still succeeded, but re-run with a smaller tree, bring oversized or unreadable HTML pages under 8 MiB and readable, or harden the front-end chunks separately if a binding was added where a page cannot load it.",
+    );
+  }
+  if ((report.browserBundleUnscannedScripts ?? []).length > 0) {
+    const names = report.browserBundleUnscannedScripts!;
+    steps.push(
+      `The browser/Node classification could not read ${names.length} candidate script(s): ${names.slice(0, 3).join(", ")}${names.length > 3 ? " …" : ""}. Their verdict is incomplete; a browser bundle missed this way can receive a Node integrity binding its page cannot load. Harden those files separately or reduce them below 8 MiB.`,
     );
   }
   if (report.outputSize !== undefined) {
@@ -2072,6 +2578,12 @@ function withNextSteps(
       `${already.length} file(s) were left alone because they are already BLA output from an earlier run (${already.slice(0, 3).join(", ")}${already.length > 3 ? ", …" : ""}); hardened output is never hardened twice. Do not edit or lint them — work on the files they were built from.`,
     );
   }
+  if (report.skippedNonRegular !== undefined && report.skippedNonRegular.length > 0) {
+    const entries = report.skippedNonRegular;
+    steps.push(
+      `Discovery skipped ${entries.length} non-regular entry/entries (${entries.slice(0, 3).join(", ")}${entries.length > 3 ? ", …" : ""}). Symlinks and special files are not followed or hardened, so they ship as-is; replace them with regular files if they are part of the release, or confirm they do not belong in the package.`,
+    );
+  }
   if (report.notPromoted !== undefined && report.notPromoted.length > 0) {
     steps.push(
       `${report.notPromoted.length} protectable file(s) outside the build output were left alone (${report.notPromoted.slice(0, 3).join(", ")}). If they ship, harden them without apply and package the hardened copies.`,
@@ -2087,6 +2599,15 @@ function withNextSteps(
     );
   }
   if (
+    report.selfSeal === true &&
+    report.hardenedCount > 0 &&
+    options.selfSealAllowInspector !== true
+  ) {
+    steps.push(
+      'Self-seal measures the host process as well as the files. In hard-fail mode the hardened entry throws "integrity check failed" when it is launched with --inspect* or --debug*, a preload (NODE_OPTIONS=--require / --import / -r), a patched Function.prototype.toString or node:fs, or an active node:inspector session. Deploy without those flags; for a debug build pass "self_seal_allow_inspector": true (CLI --self-seal-allow-inspector), which drops the env fingerprint.',
+    );
+  }
+  if (
     report.dryRun !== true &&
     report.hardenedCount > 0 &&
     isUntrackedInGitWorkTree(report.outputDirectory)
@@ -2099,7 +2620,12 @@ function withNextSteps(
   return steps.length > 0 ? { ...report, nextSteps: steps } : report;
 }
 
-/** The project config that applies to a harden target (its directory, or the project above a build dir). */
+/**
+ * The project config that applies to a harden target (its directory, or the
+ * project above a build dir). A config found above the target anchors `exclude`
+ * at the project root, so those globs are rebased onto the target directory:
+ * `dist/vendor.js` still matches when hardening `dist/` directly.
+ */
 function loadProjectConfigFor(absDir: string): BlaProjectConfig | undefined {
   if (!existsSync(absDir)) return undefined;
   const configDir = statSync(absDir).isDirectory() ? absDir : dirname(absDir);
@@ -2110,7 +2636,13 @@ function loadProjectConfigFor(absDir: string): BlaProjectConfig | undefined {
   if (directLoaded.sourcePath !== null) return directLoaded.config;
   if ((BLA_BUILD_OUTPUT_DIR_NAMES as readonly string[]).includes(basename(configDir))) {
     const parentLoaded = loadProjectConfigFor(dirname(configDir));
-    if (parentLoaded !== undefined) return parentLoaded;
+    if (parentLoaded !== undefined) {
+      if (parentLoaded.exclude === undefined) return parentLoaded;
+      return {
+        ...parentLoaded,
+        exclude: rebasePackagingExcludePatterns(parentLoaded.exclude, dirname(configDir), configDir),
+      };
+    }
   }
   return undefined;
 }
@@ -2138,6 +2670,75 @@ function mergedExcludeList(
   return [...new Set([...(projectCfg?.exclude ?? []), ...(rawOptions.exclude ?? [])])];
 }
 
+function stageApplyCoverageMatrix(
+  matrixPath: string,
+  outputRoot: string,
+  rootIsBuildOutput: boolean,
+): string | undefined {
+  if (rootIsBuildOutput) return matrixPath;
+  // The matrix is project-derived content: read it through the bounded,
+  // no-follow reader under the same size cap discovery enforced. A matrix that
+  // was swapped for a link or another file after the run wrote it is not staged.
+  let read: ReturnType<typeof readBoundedRegularFile>;
+  try {
+    read = readBoundedRegularFile(matrixPath, MAX_COVERAGE_MATRIX_BYTES);
+  } catch {
+    // `readBoundedRegularFile` lets an `openSync` failure (EACCES, EPERM, a
+    // Windows sharing violation) throw; treat it the same as an unreadable
+    // staged matrix instead of aborting the apply run.
+    return undefined;
+  }
+  if (read.kind !== "ok") return undefined;
+  let matrix: CoverageMatrix;
+  try {
+    matrix = JSON.parse(read.bytes.toString("utf8")) as CoverageMatrix;
+  } catch {
+    return undefined;
+  }
+  const fileOf = (key: string): string => {
+    const idx = key.indexOf("#site");
+    return idx > 0 ? key.slice(0, idx) : key;
+  };
+  const allKeys = [
+    ...(matrix.nodes ?? []),
+    ...Object.keys(matrix.edges ?? {}),
+    ...Object.values(matrix.edges ?? {}).flat(),
+    ...Object.keys(matrix.expectedSha256 ?? {}),
+  ];
+  const files = allKeys.map(fileOf);
+  if (files.length === 0) return undefined;
+  const firstSlash = files[0]!.indexOf("/");
+  if (firstSlash <= 0) return undefined;
+  const root = files[0]!.slice(0, firstSlash);
+  if (root === "." || root === ".." || /[\\:\0]/.test(root)) return undefined;
+  const prefix = `${root}/`;
+  if (!files.every((file) => file.startsWith(prefix) && file.length > prefix.length)) {
+    return undefined;
+  }
+  const rekey = (key: string): string => {
+    const idx = key.indexOf("#site");
+    return idx > 0
+      ? `${fileOf(key).slice(prefix.length)}${key.slice(idx)}`
+      : key.slice(prefix.length);
+  };
+  const relocated: CoverageMatrix = {
+    ...matrix,
+    nodes: (matrix.nodes ?? []).map(rekey),
+    edges: Object.fromEntries(
+      Object.entries(matrix.edges ?? {}).map(([checker, targets]) => [
+        rekey(checker),
+        targets.map(rekey),
+      ]),
+    ),
+    expectedSha256: Object.fromEntries(
+      Object.entries(matrix.expectedSha256 ?? {}).map(([node, digest]) => [rekey(node), digest]),
+    ),
+  };
+  const stagedPath = join(outputRoot, root, "integrity-coverage.json");
+  writeFileAtomicSync(stagedPath, `${JSON.stringify(relocated, null, 2)}\n`, "utf8");
+  return stagedPath;
+}
+
 function hardenProjectCore(
   rawOptions: HardenProjectOptions,
   internal: { readonly buildOutputOnly?: boolean; readonly writtenOutputPaths?: Set<string> },
@@ -2148,7 +2749,7 @@ function hardenProjectCore(
   const resolvedSeed: string | number =
     rawOptions.seed !== undefined && String(rawOptions.seed).length > 0
       ? rawOptions.seed
-      : projectCfg?.seed && projectCfg.seed.length > 0
+      : projectCfg?.seed !== undefined && isUsableSeed(projectCfg.seed)
         ? projectCfg.seed
         : rawOptions.dryRun === true
           ? generateProjectSeed()
@@ -2172,6 +2773,16 @@ function hardenProjectCore(
       : {}),
     ...(rawOptions.selfSeal !== undefined || projectCfg?.selfSeal !== undefined
       ? { selfSeal: rawOptions.selfSeal ?? projectCfg?.selfSeal }
+      : {}),
+    ...(rawOptions.honeySourceMaps !== undefined || projectCfg?.honeySourceMaps !== undefined
+      ? { honeySourceMaps: rawOptions.honeySourceMaps ?? projectCfg?.honeySourceMaps }
+      : {}),
+    ...(rawOptions.browserSelfSeal !== undefined || projectCfg?.browserSelfSeal !== undefined
+      ? { browserSelfSeal: rawOptions.browserSelfSeal ?? projectCfg?.browserSelfSeal }
+      : {}),
+    ...(rawOptions.browserSelfSealMode !== undefined ||
+    projectCfg?.browserSelfSealMode !== undefined
+      ? { browserSelfSealMode: rawOptions.browserSelfSealMode ?? projectCfg?.browserSelfSealMode }
       : {}),
     ...(rawOptions.sidecarEntangle !== undefined || projectCfg?.sidecarEntangle !== undefined
       ? { sidecarEntangle: rawOptions.sidecarEntangle ?? projectCfg?.sidecarEntangle }
@@ -2234,16 +2845,11 @@ function hardenProjectCore(
         );
       }
     }
-    const relFromProject = relative(absDir, outputRoot);
-    const checkSegments =
-      !isAbsolute(relFromProject) && !relFromProject.startsWith("..")
-        ? relFromProject.split(/[\\/]+/).filter(Boolean)
-        : [basename(outputRoot)];
-    for (const seg of checkSegments) {
-      if (seg === ".git" || seg === "node_modules" || seg === ".hg" || seg === ".svn") {
-        throw new Error(`Refusing to use protected directory as output: ${outputRoot}`);
-      }
-    }
+    // The mirror is a copy of the project, so the shared admission gate applies
+    // to the caller's path itself, not only to the part inside the project: an
+    // agent may point `output_directory` at another repo's `.git/hooks`, at a
+    // `node_modules` tree, or at a filesystem root, and nothing there reads it.
+    assertSafeOutDir(outputRoot);
   }
 
   const dryRun = options.dryRun === true;
@@ -2289,7 +2895,7 @@ function hardenProjectCore(
     for (const artifact of discovered) {
       if (!formatSupportsLaneIndependenceLint(artifact.format)) continue;
       try {
-        const laneReport = lintLaneIndependence(readFileSync(artifact.path, "utf8"));
+        const laneReport = lintLaneIndependenceFile(artifact.path);
         if (laneReport.looksLaneIndependent) {
           blockingLanes.push({
             path: artifact.path,
@@ -2325,10 +2931,11 @@ function hardenProjectCore(
   const jsDiscovered = discovered.filter(
     (a) => a.format === "javascript" || a.format === "typescript",
   );
-  const browserBundles = classifyBrowserBundles(
+  const browserClassification = classifyBrowserBundlesWithStatus(
     discovered.filter((a) => a.format === "javascript" || a.format === "typescript" || a.format === "html-bundle"),
     absDir,
   );
+  const browserBundles = browserClassification.verdicts;
   const hasNodeJsHost = jsDiscovered.some((a) => !browserBundles.has(a.path));
   const integrityBindingRequested =
     options.selfSeal === true || options.sidecarEntangle === true;
@@ -2485,7 +3092,7 @@ function hardenProjectCore(
         const unwovenAreBuildOutput =
           unwovenSourceFiles.length > 0 &&
           unwovenSourceFiles.every((rel) =>
-            isInsideBuildOutput(rel.split(sep).join("/"), absDir, BLA_BUILD_OUTPUT_DIR_NAMES),
+            isInsideBuildOutput(rel.split(sep).join("/"), BLA_BUILD_OUTPUT_DIR_NAMES),
           );
         const weaveVerified =
           weaveVerify.files.length > 0 &&
@@ -2563,6 +3170,12 @@ function hardenProjectCore(
       'Harden my software against REA — call bla_harden with { "directory": "." } (or `bla harden .`).',
     weaveDecoys: options.weaveDecoys === true,
     selfSeal: options.selfSeal === true,
+    ...(options.browserSelfSeal === true
+      ? {
+          browserSelfSeal: true as const,
+          browserSelfSealMode: options.browserSelfSealMode ?? ("sync-tostring" as const),
+        }
+      : {}),
     sidecarEntangle: options.sidecarEntangle === true,
     selfSealRecommended,
     ...(selfSealRecommendation !== undefined
@@ -2579,6 +3192,12 @@ function hardenProjectCore(
     ...(integrityBindingSkipped.length > 0
       ? { integrityBindingSkipped: integrityBindingSkipped.slice() }
       : {}),
+    ...(browserClassification.htmlScanTruncated
+      ? { browserBundleHtmlScanTruncated: true as const }
+      : {}),
+    ...(browserClassification.unscannedScripts.length > 0
+      ? { browserBundleUnscannedScripts: browserClassification.unscannedScripts }
+      : {}),
     ...(discovery.readErrors.length > 0
       ? { discoveryReadErrors: discovery.readErrors }
       : {}),
@@ -2590,6 +3209,9 @@ function hardenProjectCore(
       : {}),
     ...(discovery.skippedHardenedOutputs !== undefined
       ? { skippedHardenedOutputs: discovery.skippedHardenedOutputs }
+      : {}),
+    ...(discovery.skippedNonRegular !== undefined
+      ? { skippedNonRegular: discovery.skippedNonRegular }
       : {}),
     ...(discovery.excluded !== undefined ? { excluded: discovery.excluded } : {}),
     wouldOverwrite,
@@ -2946,6 +3568,23 @@ function hardenProjectCore(
         ...(options.selfSeal !== undefined
           ? { selfSeal: options.selfSeal && !browserBundles.has(artifact.path) }
           : {}),
+        ...(options.honeySourceMaps !== undefined
+          ? { honeySourceMaps: options.honeySourceMaps }
+          : {}),
+        ...(options.browserSelfSeal === true &&
+        (artifact.format === "javascript" ||
+          artifact.format === "typescript" ||
+          artifact.format === "html-bundle")
+          ? {
+              browserSelfSeal: true,
+              ...(options.browserSelfSealMode !== undefined
+                ? { browserSelfSealMode: options.browserSelfSealMode }
+                : {}),
+              // `hardenProject` classified the whole tree (including code-split
+              // chunks a single-file scan cannot reach from HTML).
+              browserBundleHint: browserBundles.has(artifact.path),
+            }
+          : {}),
         ...(options.selfSealAllowInspector === true
           ? { selfSealAllowInspector: true }
           : {}),
@@ -3023,6 +3662,22 @@ function hardenProjectCore(
         costAmplificationFactor:
           report.exhaustionSummary.costAmplificationFactor,
         outputExisted,
+        ...(report.protection.protectionSkipped !== undefined
+          ? { protectionSkipped: report.protection.protectionSkipped }
+          : {}),
+        ...(report.protection.protectionWarnings !== undefined &&
+        report.protection.protectionWarnings.length > 0
+          ? { protectionWarnings: report.protection.protectionWarnings }
+          : {}),
+        ...(report.protection.browserSelfSealEnabled === true
+          ? { browserSelfSealEnabled: true as const }
+          : {}),
+        ...(report.protection.browserSelfSealMode !== undefined
+          ? { browserSelfSealMode: report.protection.browserSelfSealMode }
+          : {}),
+        ...(report.protection.browserSelfSealSkipped !== undefined
+          ? { browserSelfSealSkipped: report.protection.browserSelfSealSkipped }
+          : {}),
         ...(report.protection.wasmExportRenames !== undefined &&
         report.protection.wasmExportRenames.length > 0
           ? { wasmExportRenames: report.protection.wasmExportRenames }
@@ -3206,12 +3861,24 @@ function hardenProjectCore(
           basename(wasmAbs),
           loaderCandidates,
         );
-        const found = selectedName
+        const nodeFound = selectedName
           ? loaderCandidates.find((c) => c.name === selectedName)
           : undefined;
+        const browserSelectedName = nodeFound
+          ? null
+          : selectBrowserWasmJsLoader(basename(wasmAbs), loaderCandidates);
+        const browserFound = browserSelectedName
+          ? loaderCandidates.find((c) => c.name === browserSelectedName)
+          : undefined;
+        const found = nodeFound ?? browserFound;
         if (found) {
-          const carrier = detectWasmJsLoaderCarrier(found.name, found.source);
-          if (!carrier) {
+          const nodeCarrier = nodeFound
+            ? detectWasmJsLoaderCarrier(found.name, found.source)
+            : null;
+          const browserCarrier = !nodeFound
+            ? detectBrowserWasmLoaderCarrier(found.name, found.source)
+            : null;
+          if ((nodeFound && !nodeCarrier) || (!nodeFound && !browserCarrier)) {
             if (!jsEntry && !pyEntry) wasmPlantTargets.push(wasmSum);
             continue;
           }
@@ -3235,15 +3902,21 @@ function hardenProjectCore(
           );
           const existing = readFileSync(found.absPath, "utf8");
           const already = existing.includes(WASM_SIDECAR_LOADER_MARKER);
-          const inject = already
-            ? null
-            : generateSidecarWasmLoaderSnippet({
-                codeIdentityHex: identity,
-                carrier,
-                ...(wasmExportsForHook.length > 0
-                  ? { protectedExportNames: wasmExportsForHook }
-                  : {}),
-              });
+          let inject: { preamble: string } | null = null;
+          if (!already && nodeFound && nodeCarrier) {
+            inject = generateSidecarWasmLoaderSnippet({
+              codeIdentityHex: identity,
+              carrier: nodeCarrier,
+              ...(wasmExportsForHook.length > 0
+                ? { protectedExportNames: wasmExportsForHook }
+                : {}),
+            });
+          } else if (!already && !nodeFound && browserCarrier) {
+            inject = generateSidecarWasmBrowserLoaderSnippet({
+              codeIdentityHex: identity,
+              carrier: browserCarrier,
+            });
+          }
           const next = inject
             ? prependWasmSidecarLoaderHook(existing, inject.preamble)
             : existing;
@@ -4199,13 +4872,19 @@ function hardenProjectCore(
                 working.map((m) => [m.relativePath, m.content]),
               ),
             });
-            expectedHex = verified.expectedHex ?? verified.note?.digest;
+            if (!verified.ok) {
+              throw new Error(
+                `ASAR sidecar archive note failed verification for ${entryAbs}: ${verified.reason ?? "integrity binding mismatch"}`,
+              );
+            }
+            expectedHex = verified.expectedHex;
           }
           if (!expectedHex) continue;
           const alreadyMain =
             working.some(
               (m) =>
-                m.content.toString("utf8").includes(ASAR_SIDECAR_MAIN_JS_MARKER),
+                /\.(?:[cm]?js)$/i.test(m.relativePath) &&
+                hasAsarSidecarRuntimePreamble(m.content.toString("utf8")),
             );
           if (!alreadyMain) {
             const withMain = entangleAsarMainJsWithSidecars({
@@ -4223,7 +4902,7 @@ function hardenProjectCore(
             continue; // note + preamble already present
           }
           const repacked = packAsarBuffer(working);
-          writeFileAtomicSync(entryAbs, repacked, undefined, {
+          writeRawFileAtomicSync(entryAbs, repacked, undefined, {
             allowLinkWriteThrough: false,
           });
         }
@@ -4252,6 +4931,7 @@ function hardenProjectCore(
       ) {
         let entryBytes: Buffer = readFileSync(designatedEntryOutput);
         let repinned = false;
+        const repinFailures: string[] = [];
         for (const s of summaries) {
           if (!s.success || s.outputPath === designatedEntryOutput) continue;
           const pinned = outputShaAfterProtect.get(s.outputPath);
@@ -4261,7 +4941,12 @@ function hardenProjectCore(
           const stale = Buffer.from(pinned, "latin1");
           const fresh = Buffer.from(current, "latin1");
           let at = entryBytes.indexOf(stale);
-          if (at === -1) continue;
+          if (at === -1) {
+            repinFailures.push(
+              `${s.relativePath}: entry does not pin its pre-entanglement hash`,
+            );
+            continue;
+          }
           let replacedHere = false;
           while (at !== -1) {
             // Only repin self-seal `expected = { "<rel>": "<sha256>" }` property
@@ -4283,7 +4968,23 @@ function hardenProjectCore(
             }
             at = entryBytes.indexOf(stale, at + stale.length);
           }
-          if (replacedHere) repinned = true;
+          if (replacedHere) {
+            repinned = true;
+          } else {
+            repinFailures.push(
+              `${s.relativePath}: hash found in entry but not as an expected-sibling pin`,
+            );
+          }
+        }
+        if (repinFailures.length > 0) {
+          // A sibling was rewritten after the entry pinned it, and the entry
+          // still pins the stale hash: the hardened tree would refuse its own
+          // integrity at startup. Name it and fail the run (same contract as
+          // the post-pass catch below) instead of shipping a self-rejecting
+          // tree behind a green report.
+          throw new Error(
+            `self-seal re-pin missed ${repinFailures.length} sibling(s): ${repinFailures.join("; ")}`,
+          );
         }
         if (repinned) {
           const refinalized = finalizeSelfSealSelfDigest(entryBytes);
@@ -4425,6 +5126,20 @@ function hardenProjectCore(
       ? { integrityCoverageSelfVerified }
       : {}),
     ...(integrityBindingSkipped.length > 0 ? { integrityBindingSkipped } : {}),
+    ...(() => {
+      if (options.browserSelfSeal !== true) return {};
+      const enabled = !dryRun && summaries.some((s) => s.browserSelfSealEnabled === true);
+      const skipped = summaries
+        .filter((s) => s.browserSelfSealSkipped !== undefined)
+        .map((s) => ({
+          relativePath: s.relativePath.split(sep).join("/"),
+          reason: s.browserSelfSealSkipped!,
+        }));
+      return {
+        ...(enabled ? { browserSelfSealEnabled: true as const } : {}),
+        ...(skipped.length > 0 ? { browserSelfSealSkipped: skipped } : {}),
+      };
+    })(),
     ...(pythonSidecarEntry !== undefined ? { pythonSidecarEntry } : {}),
     ...(pythonSidecarUncoveredEntries.length > 0
       ? { pythonSidecarUncoveredEntries: pythonSidecarUncoveredEntries.slice() }
@@ -4551,8 +5266,13 @@ export function formatHardenProjectReport(report: HardenProjectReport): string {
     lines.push(
       a.success
         ? `  ✓ ${safe(a.relativePath)} [${a.format}] score=${a.defenseScore} tokens×${a.tokenAmplificationFactor.toFixed(1)} → ${safe(a.outputPath)}`
-        : `  ✗ ${safe(a.relativePath)} [${a.format}] ${a.error === undefined ? "failed" : safe(a.error)}`,
+        : a.protectionSkipped !== undefined
+          ? `  ⚠ ${safe(a.relativePath)} [${a.format}] protection skipped (left byte-exact): ${safe(a.protectionSkipped)}`
+          : `  ✗ ${safe(a.relativePath)} [${a.format}] ${a.error === undefined ? "failed" : safe(a.error)}`,
     );
+    for (const warning of a.protectionWarnings ?? []) {
+      lines.push(`      ⚠ ${safe(warning)}`);
+    }
     for (const rename of a.wasmExportRenames ?? []) {
       lines.push(`      export renamed: ${safe(rename.from)} → ${safe(rename.to)} (${rename.kind})`);
     }
@@ -4564,6 +5284,11 @@ export function formatHardenProjectReport(report: HardenProjectReport): string {
         `      ⚠ ${a.plaintextSurvivors.count} sensitive literal(s) still readable: ${a.plaintextSurvivors.samples
           .map((s) => `${safe(s.preview)}${s.line !== undefined ? ` (line ${s.line})` : ""}`)
           .join(", ")}`,
+      );
+    }
+    if (a.plaintextSurvivorScan === "skipped-scan-window-truncated") {
+      lines.push(
+        `      · plaintext-survivor scan truncated (${a.plaintextSurvivorScan}); only the scanned head was checked, the tail was not inspected`,
       );
     } else if (a.plaintextSurvivorScan !== undefined) {
       lines.push(
@@ -4609,7 +5334,11 @@ export function formatHardenProjectReport(report: HardenProjectReport): string {
   if (report.apply !== undefined) {
     const applied = report.apply.applied ?? [];
     if (report.apply.status === "applied") {
-      lines.push(`Applied: ${applied.length} build-output file(s) now hold the hardened bytes`);
+      lines.push(
+        report.smoke?.rolledBack === true
+          ? `Applied then rolled back: ${applied.length} build-output file(s) were promoted before the smoke gate failed`
+          : `Applied: ${applied.length} build-output file(s) now hold the hardened bytes`,
+      );
       for (const rel of applied) lines.push(`  ⇒ ${safe(rel)}`);
       for (const rel of report.apply.added ?? []) lines.push(`  + ${safe(rel)}`);
     } else if (report.apply.status === "planned") {
@@ -4618,6 +5347,9 @@ export function formatHardenProjectReport(report: HardenProjectReport): string {
     } else {
       lines.push(`Apply ${report.apply.status.toUpperCase()}: ${safe(report.apply.reason ?? "")}`);
     }
+  }
+  if (report.smoke !== undefined) {
+    lines.push(...formatSmokeGateLines(report.smoke));
   }
   if (report.nextSteps !== undefined && report.nextSteps.length > 0) {
     lines.push("Next:");

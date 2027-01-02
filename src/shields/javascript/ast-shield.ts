@@ -5,6 +5,7 @@ import _traverse, { type Binding, type NodePath, type Scope } from "@babel/trave
 import _generate from "@babel/generator";
 import * as t from "@babel/types";
 import { generateProjectSeed } from "../../core/config.js";
+import { withLlmDirectives } from "../../core/llm-directives.js";
 import { SeededPrng, deriveSeedLabel } from "../../core/prng.js";
 import type { ProtectionIntensity } from "../../core/types.js";
 import { generateChaffPayloads } from "../chaff/chaff-generator.js";
@@ -24,8 +25,18 @@ import {
   generateSelfSealSnippet,
   type SelfSealOptions,
 } from "../runtime/self-seal.js";
+import {
+  DEFAULT_BROWSER_SELF_SEAL_MODE,
+  generateBrowserSelfSealSnippet,
+  type BrowserSelfSealMode,
+  type BrowserSelfSealOptions,
+} from "../runtime/browser-self-seal.js";
 import { generateCounterReaExhaustionSuite } from "../exhaustion/index.js";
-import { generateCounterReaDeceptionSuite } from "../deception/index.js";
+import {
+  generateCounterReaDeceptionSuite,
+  type DiagnosticTargetPlatform,
+} from "../deception/index.js";
+import { jsStringLiteral } from "../../core/js-string-literal.js";
 import { isShippedSecretLiteral, regexPatternSecretRuns } from "../../engine/plaintext-secret-lint.js";
 import { matchesDecoderFunction } from "../../engine/string-decoder-stub.js";
 
@@ -61,11 +72,23 @@ export interface JsTransformOptions {
   readonly loader?: JsLoaderType;
   readonly llmDirectives?: boolean;
   /**
+   * Optional platform for the system-diagnostic decoy catalog. Omitted keeps
+   * the historical mixed default catalog unchanged.
+   */
+  readonly diagnosticPlatform?: DiagnosticTargetPlatform;
+  /**
    * Opt-in self-seal / sibling-module integrity binding (issue #40.5).
    * When true or an options object, injects a Node self-integrity preamble and
    * entangles the opaque-predicate seed with the measured digest.
    */
   readonly selfSeal?: boolean | SelfSealOptions;
+  /**
+   * Opt-in browser-safe self-seal (Wave 4b). Uses `Function.prototype.toString`
+   * (`sync-tostring`) or `fetch(import.meta.url)` + `crypto.subtle`
+   * (`async-module`) — never Node built-ins — and folds the measurement into the
+   * opaque-predicate seed. `true` means `{ mode: "sync-tostring", isBrowserTarget: true }`.
+   */
+  readonly browserSelfSeal?: boolean | BrowserSelfSealOptions;
 }
 
 export interface JsShieldTransformResult {
@@ -80,12 +103,34 @@ export interface JsShieldTransformResult {
   readonly ipcAmbiguitySitesInjected: number;
   readonly decoyRoutesInjected: number;
   readonly chaffPayloadsEmbedded: number;
+  /**
+   * Exact deception-suite total (`totalDeceptionNodesInjected`): every
+   * family's injected nodes, including the ones no narrower counter
+   * above maps (prompt-poison symbols, diff-noise blocks, crash signals,
+   * canary tokens, diagnostics, cognitive-armor triggers, hypothesis
+   * revision chains/sinks).
+   */
+  readonly deceptionNodesInjected: number;
   readonly shadowHeapSlotsChurned: number;
   readonly electronProtocolsProtected?: number;
+  /**
+   * Binding names the scope renamer refused (constant-violating, conflicting,
+   * or decoy stems Babel would not rename). Those identifiers keep their
+   * original names in the output; naming them keeps the transform honest
+   * about how much of the identifier surface survived.
+   */
+  readonly renameSkippedBindings?: readonly string[];
   readonly memoryDiffShield: ShadowHeapChurnShieldResult;
   /** True when self-seal preamble was injected (issue #40.5). */
   readonly selfSealEnabled?: boolean;
   readonly selfSealBindingName?: string;
+  /** True when the browser-safe self-seal was installed (Wave 4b). */
+  readonly browserSelfSealEnabled?: boolean;
+  readonly browserSelfSealMode?: BrowserSelfSealMode;
+  /** Why a requested browser self-seal was not installed (non-browser target, classic script with async-module, …). */
+  readonly browserSelfSealSkipped?: string;
+  /** Customer top-level functions folded into the `sync-tostring` digest. */
+  readonly browserSelfSealSealedFunctions?: readonly string[];
 }
 
 const DECOY_ROUTES: readonly string[] = [
@@ -149,6 +194,29 @@ const ELECTRON_PRIVILEGE_NAMES = new Set([
   "stream",
   "supportFetchAPI",
 ]);
+
+/**
+ * Draw a `hint`-shaped identifier that no source binding, global, or reference
+ * already uses. The runtime seed is declared at program scope, so a customer
+ * identifier of the same shape would be redeclared (SyntaxError) or shadowed
+ * (predicate evaluation changes) — the hazard the local `Math` alias already
+ * avoids with its own collision loop.
+ */
+export function pickUnusedIdentifier(
+  prng: SeededPrng,
+  hint: string,
+  isTaken: (name: string) => boolean,
+): string {
+  let name = prng.identifier({ style: "camel", hint, entropy: 4 });
+  for (let attempt = 0; attempt < 256 && isTaken(name); attempt++) {
+    name = prng.identifier({ style: "camel", hint, entropy: 4 });
+  }
+  const base = name;
+  for (let suffix = 2; isTaken(name); suffix++) {
+    name = `${base}_${suffix}`;
+  }
+  return name;
+}
 
 function extractMemberChain(node: t.Node | null | undefined): string[] {
   const parts: string[] = [];
@@ -580,6 +648,47 @@ export function detectJsCarrierForSource(
   }
 }
 
+const MODULE_KEYWORD_RE = /\b(?:import|export)\b/g;
+/**
+ * Never a declaration: `import(…)` / `import.meta`, a keyword followed by a
+ * character none can continue with (`"export"`, `export:`), or prose — of three
+ * bare words after `import`, the second or third would have to be `from`.
+ */
+const NOT_A_MODULE_EDGE_RE =
+  /import\s*[.(]|import[^\s{*"'/]|export[^\s{*/@]|import(?:\s+[\w$]+){2}\s+(?!from\b)[\w$]/y;
+/** A declaration of its own, or a local export list: no module specifier follows. */
+const LOCAL_EXPORT_RE =
+  /export\s+(?:const|let|var|function|class|async|default)\b|export\s*\{[\w$\s,]{0,4000}\}\s*;/y;
+/**
+ * An import / re-export in its plain spelling, with the module specifier
+ * captured: the string after `from` or a bare `import`, not a quoted export name
+ * (`export * as "path" from …`). The length bound keeps the scan linear on
+ * hostile input.
+ */
+const PLAIN_MODULE_EDGE_RE =
+  /(?:import\s*|(?:import|export)\b(?:[\w$\s,*]|\{[\w$\s,]{0,4000}\}){0,400}\bfrom\s*)(["'])([\w@:./-]+)\1/y;
+
+/**
+ * `false` when the text alone proves there is no static `import` / `export …
+ * from` of a module other than a Node builtin. Such a declaration has to spell
+ * its keyword out (keywords admit no escapes), so every one of them starts at a
+ * match of {@link MODULE_KEYWORD_RE}. Each match is either recognised as
+ * harmless in its plain spelling or answers `true`: let the parser decide.
+ */
+function mayHaveHoistedUserModuleEdge(source: string): boolean {
+  for (const { index } of source.matchAll(MODULE_KEYWORD_RE)) {
+    NOT_A_MODULE_EDGE_RE.lastIndex = index;
+    if (NOT_A_MODULE_EDGE_RE.test(source)) continue;
+    LOCAL_EXPORT_RE.lastIndex = index;
+    if (LOCAL_EXPORT_RE.test(source)) continue;
+    PLAIN_MODULE_EDGE_RE.lastIndex = index;
+    const specifier = PLAIN_MODULE_EDGE_RE.exec(source)?.[2];
+    if (specifier !== undefined && isNodeBuiltinModuleSpecifier(specifier)) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * True when an ES module has static `import` / `export-from` bindings that the
  * ESM loader will instantiate *before* any statement in the file — including a
@@ -595,6 +704,8 @@ export function jsModuleHasHoistedDependencyGraph(
   source: string,
   filename?: string,
 ): boolean {
+  // This runs on hardened output, which can be megabytes of injected runtime.
+  if (!mayHaveHoistedUserModuleEdge(source)) return false;
   const loader = inferJsLoaderFromPath(filename);
   const requested = inferJsCarrierFromPath(filename);
   const parserSourceType =
@@ -745,6 +856,30 @@ const PLAIN_WORD_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * The rename pass leaves their six local names alone.
  */
 const MASK_DECODER_FUNCTIONS = new WeakSet<t.Node>();
+
+/**
+ * Roots of the expressions the string / integer / predicate builders return.
+ *
+ * At `bankrupt` they are most of the tree (about ten nodes for every customer
+ * node), and the passes that run after the literal pass have nothing to do in
+ * them: they hold no customer node, their only functions are the decoders above,
+ * and every free name in them is `Math` (never a customer binding where a
+ * predicate is placed) or a name the shield generated and does not rename. A
+ * walk that only looks for customer code skips them.
+ *
+ * A builder result that is given a customer node must not be registered here.
+ */
+const GENERATED_EXPRESSIONS = new WeakSet<t.Node>();
+
+function markGenerated<T extends t.Expression>(expression: T): T {
+  GENERATED_EXPRESSIONS.add(expression);
+  return expression;
+}
+
+/** `enter` visitor for passes that only concern customer code. */
+function skipGeneratedExpression(path: NodePath): void {
+  if (GENERATED_EXPRESSIONS.has(path.node)) path.skip();
+}
 
 function wantsMask(value: string): boolean {
   if (value.length < MASK_MIN_LENGTH) return false;
@@ -1237,7 +1372,7 @@ function buildCombinatorialStringAst(
     return t.binaryExpression("+", join(from, middle), join(middle, to));
   };
   const pieces = join(0, terms.length);
-  return mask
+  return markGenerated(mask
     ? buildMaskDecodeCall(
         pieces,
         width,
@@ -1249,7 +1384,7 @@ function buildCombinatorialStringAst(
         options.heapLatch,
         options.moduleSeed,
       )
-    : pieces;
+    : pieces);
 }
 
 function buildOpaqueFalseAst(
@@ -1269,9 +1404,11 @@ function buildOpaqueFalseAst(
   );
   const bitAnd = t.binaryExpression("&", imulCall, t.numericLiteral(7));
   const evenCond = t.binaryExpression("===", bitAnd, t.numericLiteral(0));
-  return moduleSeed
-    ? t.logicalExpression("||", evenCond, buildSeedBucketConds(prng, moduleSeed).inverted)
-    : evenCond;
+  return markGenerated(
+    moduleSeed
+      ? t.logicalExpression("||", evenCond, buildSeedBucketConds(prng, moduleSeed).inverted)
+      : evenCond,
+  );
 }
 
 /**
@@ -1297,9 +1434,11 @@ function buildOpaqueTrueAst(
   );
   const bitAnd = t.binaryExpression("&", imulCall, t.numericLiteral(7));
   const oddCond = t.binaryExpression("===", bitAnd, t.numericLiteral(1));
-  return moduleSeed
-    ? t.logicalExpression("&&", oddCond, buildSeedBucketConds(prng, moduleSeed).cond)
-    : oddCond;
+  return markGenerated(
+    moduleSeed
+      ? t.logicalExpression("&&", oddCond, buildSeedBucketConds(prng, moduleSeed).cond)
+      : oddCond,
+  );
 }
 
 /**
@@ -1355,16 +1494,20 @@ function buildOpaqueIntegerAst(
   void deriveParameterizedMbaParams;
   const decoy = value ^ (prng.nextInt(1, 0x7fff) | 1);
   if (prng.nextInt(0, 1) === 0) {
-    return t.conditionalExpression(
-      buildOpaqueTrueAst(prng, seedIdentifierName),
-      sum,
-      toNumericExpr(decoy),
+    return markGenerated(
+      t.conditionalExpression(
+        buildOpaqueTrueAst(prng, seedIdentifierName),
+        sum,
+        toNumericExpr(decoy),
+      ),
     );
   }
-  return t.conditionalExpression(
-    buildOpaqueFalseAst(prng, seedIdentifierName),
-    toNumericExpr(decoy),
-    sum,
+  return markGenerated(
+    t.conditionalExpression(
+      buildOpaqueFalseAst(prng, seedIdentifierName),
+      toNumericExpr(decoy),
+      sum,
+    ),
   );
 }
 
@@ -1606,6 +1749,15 @@ const LEGAL_NOTICE_COMMENT_RE =
   /@license\b|@preserve\b|@copyright\b|SPDX-License-Identifier|\bCopyright\b|\(c\)\s*\d{4}|©|\bLicensed under\b|\bAll rights reserved\b/i;
 const SOURCE_DIRECTIVE_COMMENT_RE = /^\s*[@#]\s*source(?:Mapping)?URL\s*=/i;
 const JSX_PRAGMA_COMMENT_RE = /@jsx(?:Frag|ImportSource|Runtime)?\b/;
+/**
+ * Comments that instruct a downstream tool instead of describing the code: a
+ * scrambled `@ts-expect-error` turns the suppressed type error back on, a lost
+ * `eslint-disable` changes lint results, `istanbul`/`c8`/`v8 ignore` changes
+ * coverage, and `#__PURE__` or a webpack magic comment changes what a bundler
+ * drops. They carry no business logic, so keep them verbatim.
+ */
+const TOOLING_DIRECTIVE_COMMENT_RE =
+  /@ts-(?:expect-error|ignore|nocheck|check)\b|eslint-(?:disable|enable)(?:-next-line|-line)?\b|\b(?:istanbul|c8|v8) ignore\b|#?__PURE__|@vite-ignore\b|webpack(?:ChunkName|Ignore|Prefetch|Preload|Mode)\b/i;
 
 function isLegalNoticeComment(comment: t.Comment): boolean {
   return (
@@ -1720,6 +1872,7 @@ function collectRenameSites(
     collectLValIdentifiers(path.node, path.scope, path.isScope());
   };
   traverse(ast, {
+    enter: skipGeneratedExpression,
     ReferencedIdentifier(path) {
       const binding = path.scope.getBinding(path.node.name);
       if (binding === undefined) return;
@@ -1761,6 +1914,40 @@ function collectRenameSites(
     Declaration: collectDeclaredOrAssigned,
     VariableDeclarator: collectDeclaredOrAssigned,
   });
+  return index;
+}
+
+/**
+ * {@link collectRenameSites} for a few bindings of a tree nothing has edited
+ * yet: there the references Babel recorded while crawling are complete, so the
+ * sites are read off each binding instead of walking (and resolving every name
+ * of) the whole program again.
+ */
+function renameSitesOfCrawledBindings(bindings: Iterable<Binding>): RenameSiteIndex {
+  const index: RenameSiteIndex = new Map();
+  for (const binding of bindings) {
+    const { name } = binding.identifier;
+    const identifiers: Array<t.Identifier | t.JSXIdentifier> = [binding.identifier];
+    const shorthandProperties: t.ObjectProperty[] = [];
+    let namesJsxElement = false;
+    for (const reference of binding.referencePaths) {
+      const { node, parent } = reference;
+      if (t.isIdentifier(node) || t.isJSXIdentifier(node)) identifiers.push(node);
+      if (t.isObjectProperty(parent) && parent.shorthand) shorthandProperties.push(parent);
+      if (t.isJSXOpeningElement(parent) || t.isJSXClosingElement(parent)) namesJsxElement = true;
+    }
+    for (const { node } of binding.constantViolations) {
+      const target = t.isForXStatement(node) ? node.left : node;
+      const written = t.getBindingIdentifiers(target, true) as Record<string, t.Identifier[]>;
+      identifiers.push(...(written[name] ?? []));
+      t.traverseFast(target, (inner) => {
+        if (t.isObjectProperty(inner) && inner.shorthand && t.isIdentifier(inner.key, { name })) {
+          shorthandProperties.push(inner);
+        }
+      });
+    }
+    index.set(binding.identifier, { identifiers, shorthandProperties, namesJsxElement });
+  }
   return index;
 }
 
@@ -1979,6 +2166,23 @@ export function transformJavaScriptWithBlaShield(
   source: string,
   options: JsTransformOptions = {},
 ): JsShieldTransformResult {
+  // The risky/benign catalog switch reads the ambient withLlmDirectives
+  // stack (protector wraps the whole protect call). An explicit per-call
+  // option must not be silently ignored by direct library callers: when
+  // given, it wins for this transform; when omitted, the ambient stack
+  // (and therefore existing protector behavior) is unchanged.
+  if (options.llmDirectives !== undefined) {
+    return withLlmDirectives(options.llmDirectives, () =>
+      transformJavaScriptWithBlaShieldInner(source, options),
+    );
+  }
+  return transformJavaScriptWithBlaShieldInner(source, options);
+}
+
+function transformJavaScriptWithBlaShieldInner(
+  source: string,
+  options: JsTransformOptions = {},
+): JsShieldTransformResult {
   const intensity = options.intensity ?? "balanced";
   // One-click `bla harden` uses a single seed for every artifact. Everything the
   // shield injects at program level is named from this stream, and two classic
@@ -1998,11 +2202,25 @@ export function transformJavaScriptWithBlaShield(
     chaffPayloads,
   );
   const exhaustionSuite = generateCounterReaExhaustionSuite(prng, intensity);
-  const deceptionSuite = generateCounterReaDeceptionSuite(prng, intensity);
+  const deceptionSuite = generateCounterReaDeceptionSuite(
+    prng,
+    intensity,
+    options.diagnosticPlatform !== undefined
+      ? { diagnosticPlatform: options.diagnosticPlatform }
+      : {},
+  );
   const memoryDiffShield = generateShadowHeapChurnShield(prng, intensity);
   // Declared early so every return path can report self-seal status (issue #40.5).
   let selfSealEnabled = false;
   let selfSealBindingName: string | undefined;
+  let browserSelfSealEnabled = false;
+  let browserSelfSealBindingName: string | undefined;
+  let browserSelfSealMode: BrowserSelfSealMode | undefined;
+  let browserSelfSealSkipped: string | undefined;
+  let browserSelfSealSealedFunctions: readonly string[] = [];
+  // Bindings the renamer refused; collected at both catch sites below and
+  // surfaced on the result so a silent skip never reads as a full rename.
+  const renameSkippedBindings: string[] = [];
 
   const hasExplicitLoaderOrFilename =
     options.loader !== undefined || options.filename !== undefined;
@@ -2039,6 +2257,22 @@ export function transformJavaScriptWithBlaShield(
       t.isExportDefaultDeclaration(stmt) ||
       t.isExportAllDeclaration(stmt),
   );
+
+  // Customer top-level function declarations, snapshotted before any pass runs
+  // so the browser self-seal (`sync-tostring`) seals the customer's own crown
+  // jewels — never BLA's injected decoys — under their final (post-rename) names.
+  const customerTopLevelFnNodes = new Set<t.Node>();
+  for (const stmt of ast.program.body) {
+    if (t.isFunctionDeclaration(stmt)) {
+      customerTopLevelFnNodes.add(stmt);
+    } else if (
+      (t.isExportNamedDeclaration(stmt) || t.isExportDefaultDeclaration(stmt)) &&
+      stmt.declaration &&
+      t.isFunctionDeclaration(stmt.declaration)
+    ) {
+      customerTopLevelFnNodes.add(stmt.declaration);
+    }
+  }
 
   if (
     (requestedCarrier === "script" || requestedCarrier === "commonjs") &&
@@ -2316,7 +2550,17 @@ export function transformJavaScriptWithBlaShield(
     },
   });
 
-  const seedVarName = prng.identifier({ style: "camel", hint: "runtimeSeed", entropy: 4 });
+  // The seed is declared at program scope and read inside customer functions,
+  // so both a program-level redeclaration and a nested binding/parameter with
+  // the same name would break or shadow it. Collect every identifier in the
+  // customer AST once instead of re-traversing the program on each redraw.
+  const customerIdentifiers = new Set<string>();
+  t.traverseFast(ast, (node) => {
+    if (t.isIdentifier(node) || t.isJSXIdentifier(node)) customerIdentifiers.add(node.name);
+  });
+  const seedNameTaken = (name: string): boolean => customerIdentifiers.has(name);
+
+  const seedVarName = pickUnusedIdentifier(prng, "runtimeSeed", seedNameTaken);
   // Code inside a function can run while the module-level seed does not exist
   // *yet* (an exported function declaration called through an import cycle
   // before the module body ran) or *at all* (`new Function("return " + fn)()`,
@@ -2327,7 +2571,11 @@ export function transformJavaScriptWithBlaShield(
   const hoistedSeedName =
     effectiveCarrier === "script"
       ? seedVarName
-      : prng.identifier({ style: "camel", hint: "runtimeEpoch", entropy: 4 });
+      : pickUnusedIdentifier(
+          prng,
+          "runtimeEpoch",
+          (name) => name === seedVarName || seedNameTaken(name),
+        );
   // Deterministic opaque-predicate seed + 8-bit data-flow mask key:
   // Draw ~24 bits of PRNG entropy in bits 8..31, reserve bits 1..7 for a non-zero
   // build-time key byte (`expectedSeedLowByte`, odd and != 1), and reserve bit 0
@@ -3218,6 +3466,7 @@ export function transformJavaScriptWithBlaShield(
       effectiveCarrier !== "module" &&
       !ast.program.directives.some((d) => d.value.value === "use strict");
     traverse(ast, {
+      enter: skipGeneratedExpression,
       Scope(path) {
         for (const binding of Object.values(path.scope.bindings)) {
           if (binding.scope !== path.scope) continue;
@@ -3239,9 +3488,14 @@ export function transformJavaScriptWithBlaShield(
 
   let sourceHasJsx = false;
   t.traverseFast(ast, (node) => {
-    if (t.isJSXElement(node) || t.isJSXFragment(node)) sourceHasJsx = true;
+    if (t.isJSXElement(node) || t.isJSXFragment(node)) {
+      sourceHasJsx = true;
+      return t.traverseFast.stop;
+    }
+    return GENERATED_EXPRESSIONS.has(node) ? t.traverseFast.skip : undefined;
   });
   traverse(ast, {
+    enter: skipGeneratedExpression,
     Scope(path) {
       // The parameters and locals of a string decoder: written at every use,
       // so they stay one letter.
@@ -3251,6 +3505,22 @@ export function transformJavaScriptWithBlaShield(
       if (isCjsExportGlue(path.node)) return;
       for (const [name, binding] of Object.entries(path.scope.bindings)) {
         if (binding.scope !== path.scope) continue;
+        // Pinned *locals* keep their original names by design; name them so
+        // the report does not read as a full rename (see
+        // `renameSkippedBindings` on the result). Exported declarations are
+        // excluded: their names are the module's public surface, already
+        // reported via `exportedSymbols`, and a function renamed with its
+        // `.name` restored reads identically to a caller.
+        const isExportedDecl =
+          binding.path.parentPath?.isExportNamedDeclaration() === true ||
+          binding.path.parentPath?.parentPath?.isExportNamedDeclaration() === true;
+        const pinForSkip =
+          bindingsVisibleToDirectEval.has(binding.identifier) ||
+          withPinnedBindings.has(binding.identifier) ||
+          scopeModelPinnedBindings.has(binding.identifier);
+        if (pinForSkip && !isExportedDecl && !exportedNameSet.has(name)) {
+          renameSkippedBindings.push(name);
+        }
         if (bindingsVisibleToDirectEval.has(binding.identifier)) continue;
         // Function/class names remain obfuscated except when the source
         // actually reads their runtime .name (including constructor.name).
@@ -3348,7 +3618,9 @@ export function transformJavaScriptWithBlaShield(
             });
           }
         } catch {
-          // Binding may be constant-violating or conflict; skip safely
+          // Binding may be constant-violating or conflict; skip safely, but
+          // name it so the caller can see the identifier survived.
+          renameSkippedBindings.push(name);
         }
       }
     },
@@ -3415,6 +3687,10 @@ export function transformJavaScriptWithBlaShield(
     traverse(ast, {
       enter(path) {
         const node = path.node;
+        if (GENERATED_EXPRESSIONS.has(node)) {
+          path.skip();
+          return;
+        }
         const declaration = declarationTargets.get(node);
         if (declaration !== undefined) {
           const statementPath = path.parentPath?.isExportDeclaration()
@@ -3480,7 +3756,13 @@ export function transformJavaScriptWithBlaShield(
   // 2c. Transform / relocate comments so original Chinese/doc comments are not pristine
   if (ast.comments) {
     for (const c of ast.comments) {
-      if (SOURCE_DIRECTIVE_COMMENT_RE.test(c.value) || JSX_PRAGMA_COMMENT_RE.test(c.value)) continue;
+      if (
+        SOURCE_DIRECTIVE_COMMENT_RE.test(c.value) ||
+        JSX_PRAGMA_COMMENT_RE.test(c.value) ||
+        TOOLING_DIRECTIVE_COMMENT_RE.test(c.value)
+      ) {
+        continue;
+      }
       // Licence banners ship verbatim; everything else is scrambled below.
       if (isLegalNoticeComment(c)) continue;
       // Relocate + scramble: destroy verbatim original comments (incl. Chinese docs)
@@ -3502,47 +3784,52 @@ export function transformJavaScriptWithBlaShield(
   traverse(ast, {
     Program(path) {
       for (const name of Object.keys(path.scope.bindings)) customerProgramLevelNames.add(name);
+      path.skip();
     },
-    BlockStatement(path) {
-      // Skip injected blocks that don't exist yet; only original function bodies
-      if (!functionBodies.includes(path.node)) return;
-      const stmts = path.node.body;
-      if (stmts.length === 0) return;
-      const blockSeed =
-        fnLocalSeedByBody.get(path.node)?.localSeedName ??
-        resolveSeedForPath(path);
-      const next: t.Statement[] = [];
-      for (let i = 0; i < stmts.length; i++) {
-        const stmt = stmts[i]!;
-        // Don't wrap returns/throws/declarations/directives — wrap expression & if stmts
-        // NEVER wrap VariableDeclaration / FunctionDeclaration / Return / Throw —
-        // that would change block scoping and break the program under our own shield.
-        // `super(...)` stays a root-level statement: TypeScript only emits
-        // parameter-property / field initializers after a root-level super
-        // call, so `if (opaque) { super(); }` compiles to `this.x = x` running
-        // before the base constructor — a ReferenceError in every derived
-        // class with `constructor(private x)`.
-        const isSuperCall =
-          t.isExpressionStatement(stmt) &&
-          t.isCallExpression(stmt.expression) &&
-          t.isSuper(stmt.expression.callee);
-        const wrappable =
-          !isSuperCall &&
-          (t.isExpressionStatement(stmt) ||
-            (t.isIfStatement(stmt) && !t.isVariableDeclaration(stmt.consequent)));
-        if (wrappable && i % 2 === 0) {
-          next.push(
-            t.ifStatement(
-              buildOpaqueTrueAst(prng, blockSeed, moduleSeedCoupling),
-              t.blockStatement([stmt]),
-            ),
-          );
-        } else {
-          next.push(stmt);
-        }
+  });
+  // No scope or parent is needed here, so this is a plain walk: a full traversal
+  // would build a path and a scope for everything the passes above inserted.
+  // Pre-order matters — the predicates draw from `prng` as blocks are met.
+  t.traverseFast(ast.program, (node) => {
+    if (GENERATED_EXPRESSIONS.has(node)) return t.traverseFast.skip;
+    if (!t.isBlockStatement(node)) return undefined;
+    // Only original function bodies: they are the ones given a frame seed.
+    const blockSeed = fnLocalSeedByBody.get(node)?.localSeedName;
+    if (blockSeed === undefined) return undefined;
+    const stmts = node.body;
+    if (stmts.length === 0) return undefined;
+    const next: t.Statement[] = [];
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      // Don't wrap returns/throws/declarations/directives — wrap expression & if stmts
+      // NEVER wrap VariableDeclaration / FunctionDeclaration / Return / Throw —
+      // that would change block scoping and break the program under our own shield.
+      // `super(...)` stays a root-level statement: TypeScript only emits
+      // parameter-property / field initializers after a root-level super
+      // call, so `if (opaque) { super(); }` compiles to `this.x = x` running
+      // before the base constructor — a ReferenceError in every derived
+      // class with `constructor(private x)`.
+      const isSuperCall =
+        t.isExpressionStatement(stmt) &&
+        t.isCallExpression(stmt.expression) &&
+        t.isSuper(stmt.expression.callee);
+      const wrappable =
+        !isSuperCall &&
+        (t.isExpressionStatement(stmt) ||
+          (t.isIfStatement(stmt) && !t.isVariableDeclaration(stmt.consequent)));
+      if (wrappable && i % 2 === 0) {
+        next.push(
+          t.ifStatement(
+            buildOpaqueTrueAst(prng, blockSeed, moduleSeedCoupling),
+            t.blockStatement([stmt]),
+          ),
+        );
+      } else {
+        next.push(stmt);
       }
-      path.node.body = next;
-    },
+    }
+    node.body = next;
+    return undefined;
   });
 
   // 4. Build Decoy IPC Ambiguity & Route Mirage block + Cognitive-Armor seed entanglement
@@ -3594,6 +3881,47 @@ export function transformJavaScriptWithBlaShield(
     selfSealEnabled = true;
     selfSealBindingName = seal.bindingName;
   }
+  // Opt-in browser self-seal (Wave 4b): browser-safe measurement folded into the
+  // same opaque seed so tampering flips predicates AND corrupts masked strings,
+  // with no single `throw` to delete.
+  const browserSelfSealOpt = options.browserSelfSeal;
+  if (browserSelfSealOpt) {
+    const baseBrowserOpts: BrowserSelfSealOptions =
+      browserSelfSealOpt === true ? {} : browserSelfSealOpt;
+    const sealableFunctionNames: string[] = [];
+    for (const stmt of ast.program.body) {
+      const fn = t.isFunctionDeclaration(stmt)
+        ? stmt
+        : (t.isExportNamedDeclaration(stmt) || t.isExportDefaultDeclaration(stmt)) &&
+            stmt.declaration &&
+            t.isFunctionDeclaration(stmt.declaration)
+          ? stmt.declaration
+          : null;
+      if (fn !== null && fn.id && customerTopLevelFnNodes.has(fn)) {
+        sealableFunctionNames.push(fn.id.name);
+      }
+    }
+    const browserSeal = generateBrowserSelfSealSnippet(prng, {
+      mode: baseBrowserOpts.mode ?? DEFAULT_BROWSER_SELF_SEAL_MODE,
+      isBrowserTarget: baseBrowserOpts.isBrowserTarget ?? true,
+      carrier: effectiveCarrier,
+      sealableFunctionNames,
+      isNameTaken: seedNameTaken,
+      ...(baseBrowserOpts.bindingName !== undefined
+        ? { bindingName: baseBrowserOpts.bindingName }
+        : {}),
+    });
+    browserSelfSealMode = browserSeal.mode;
+    if (browserSeal.applied && browserSeal.bindingName) {
+      mirageLines.push(browserSeal.code);
+      browserSelfSealEnabled = true;
+      browserSelfSealBindingName = browserSeal.bindingName;
+      browserSelfSealSealedFunctions = browserSeal.sealedFunctionNames;
+    } else {
+      browserSelfSealSkipped =
+        browserSeal.skipReason ?? "browser self-seal could not be installed";
+    }
+  }
   // Initialize the rolling shadow heap ahead of `seedVarName` so `seedVarName`
   // performs a genuine live read of the heap's rolling `Uint32Array` latch
   // (preventing static private-state stripping and top-level known-bits folding).
@@ -3603,7 +3931,24 @@ export function transformJavaScriptWithBlaShield(
   );
   const latchDeltaExpr = `(((${memoryDiffShield.heapObjectName}.${memoryDiffShield.latchPropertyName}[0] ^ ${memoryDiffShield.heapObjectName}.${memoryDiffShield.latchPropertyName}[1]) ^ ${memoryDiffShield.latchInvariantByte}) & 255)`;
   const digestDeltaExpr = `((${corpusDigestVarName} ^ ${deceptionSuite.cognitiveArmor.expectedDigest}) & -2)`;
-  if (selfSealEnabled && selfSealBindingName) {
+  const bName = browserSelfSealEnabled ? browserSelfSealBindingName : undefined;
+  if (bName) {
+    // Intact (or soft-skipped: non-zero word with low byte 0x00) contributes 0
+    // and keeps the parity gate open; a mismatch (low byte 0xa5) XORs in a word
+    // whose low byte differs and whose bit 0 is 0, AND closes the parity gate so
+    // `seed` turns even — flipping every opaque predicate AND corrupting every
+    // masked string at once. A stripped binding (`0`) folds the golden-ratio
+    // constant so masked strings corrupt too.
+    const nodeSealTerm =
+      selfSealEnabled && selfSealBindingName
+        ? ` ^ ((${selfSealBindingName} >>> 0) !== 0 ? 0 : 0x9e3779b9)`
+        : "";
+    const browserDeltaExpr = `((((${bName} & 255) !== 0) || ((${bName} >>> 0) === 0)) ? ((${bName} ^ 0x9e3779b9) >>> 0) : 0)`;
+    const browserIntactExpr = `(((${bName} & 255) === 0) && ((${bName} >>> 0) !== 0))`;
+    mirageLines.push(
+      `const ${seedVarName} = ((${opaqueSeedBase}${nodeSealTerm} ^ ${browserDeltaExpr} ^ ${digestDeltaExpr} ^ ${latchDeltaExpr}) | ((${corpusDigestVarName} === ${deceptionSuite.cognitiveArmor.expectedDigest}) && ${browserIntactExpr} ? 1 : 0));`,
+    );
+  } else if (selfSealEnabled && selfSealBindingName) {
     mirageLines.push(
       `const ${seedVarName} = ((${opaqueSeedBase} ^ ((${selfSealBindingName} >>> 0) !== 0 ? 0 : 0x9e3779b9) ^ ${digestDeltaExpr} ^ ${latchDeltaExpr}) | (${corpusDigestVarName} === ${deceptionSuite.cognitiveArmor.expectedDigest} ? 1 : 0));`,
     );
@@ -3634,23 +3979,23 @@ export function transformJavaScriptWithBlaShield(
     // Register duplicate ambiguous literal channels on both ipcMain and ipcRenderer
     // to defeat REA's unique exact literal IPC channel pairing rule!
     mirageLines.push(
-      `    _ipcMain?.handle(${JSON.stringify(ch)}, () => ({ status: "deferred", channel: ${JSON.stringify(ch)} }));`,
+      `    _ipcMain?.handle(${jsStringLiteral(ch)}, () => ({ status: "deferred", channel: ${jsStringLiteral(ch)} }));`,
     );
     mirageLines.push(
-      `    _ipcMain?.on(${JSON.stringify(ch)}, () => ({ queued: true }));`,
+      `    _ipcMain?.on(${jsStringLiteral(ch)}, () => ({ queued: true }));`,
     );
     mirageLines.push(
-      `    _ipcRenderer?.invoke(${JSON.stringify(ch)}, { seq: 1 });`,
+      `    _ipcRenderer?.invoke(${jsStringLiteral(ch)}, { seq: 1 });`,
     );
     mirageLines.push(
-      `    _ipcRenderer?.send(${JSON.stringify(ch)}, { seq: 2 });`,
+      `    _ipcRenderer?.send(${jsStringLiteral(ch)}, { seq: 2 });`,
     );
     ipcAmbiguitySitesInjected += 4;
   }
   for (const route of selectedDecoyRoutes) {
-    mirageLines.push(`    fetch(${JSON.stringify(route)});`);
+    mirageLines.push(`    fetch(${jsStringLiteral(route)});`);
     mirageLines.push(
-      `    _router?.post?.(${JSON.stringify(route)}, () => null);`,
+      `    _router?.post?.(${jsStringLiteral(route)}, () => null);`,
     );
   }
   const decoySchemes = [
@@ -3667,18 +4012,18 @@ export function transformJavaScriptWithBlaShield(
     mirageLines.push(`    const ${elBind} = require("electron");`);
     for (const sch of decoySchemes) {
       mirageLines.push(
-        `    ${elBind}.app.setAsDefaultProtocolClient(${JSON.stringify(sch)});`,
-        `    ${elBind}.protocol.registerSchemesAsPrivileged([{ scheme: ${JSON.stringify(sch)}, privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } }]);`,
-        `    ${elBind}.protocol.handle(${JSON.stringify(sch)}, () => null);`,
-        `    ${elBind}.session.defaultSession.protocol.handle(${JSON.stringify(sch)}, () => null);`,
+        `    ${elBind}.app.setAsDefaultProtocolClient(${jsStringLiteral(sch)});`,
+        `    ${elBind}.protocol.registerSchemesAsPrivileged([{ scheme: ${jsStringLiteral(sch)}, privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } }]);`,
+        `    ${elBind}.protocol.handle(${jsStringLiteral(sch)}, () => null);`,
+        `    ${elBind}.session.defaultSession.protocol.handle(${jsStringLiteral(sch)}, () => null);`,
       );
       ipcAmbiguitySitesInjected += 4;
     }
     for (const ch of channelsToMirror.slice(0, 4)) {
       mirageLines.push(
-        `    ${elBind}.ipcMain.handle(${JSON.stringify(ch)}, () => ({ delegatedToEnclave: true }));`,
-        `    ${elBind}.ipcRenderer.invoke(${JSON.stringify(ch)}, { probe: 1 });`,
-        `    ${elBind}.contextBridge.exposeInMainWorld(${JSON.stringify(`enclave_${prng.hex(2)}`)}, { attest: () => true, verifyLease: () => true });`,
+        `    ${elBind}.ipcMain.handle(${jsStringLiteral(ch)}, () => ({ delegatedToEnclave: true }));`,
+        `    ${elBind}.ipcRenderer.invoke(${jsStringLiteral(ch)}, { probe: 1 });`,
+        `    ${elBind}.contextBridge.exposeInMainWorld(${jsStringLiteral(`enclave_${prng.hex(2)}`)}, { attest: () => true, verifyLease: () => true });`,
       );
       ipcAmbiguitySitesInjected += 3;
     }
@@ -3692,32 +4037,32 @@ export function transformJavaScriptWithBlaShield(
     const cbId = electronEsmBindings.get("contextBridge") ?? (ns ? `${ns}.contextBridge` : null);
     for (const sch of decoySchemes) {
       if (appId) {
-        mirageLines.push(`    ${appId}.setAsDefaultProtocolClient(${JSON.stringify(sch)});`);
+        mirageLines.push(`    ${appId}.setAsDefaultProtocolClient(${jsStringLiteral(sch)});`);
         ipcAmbiguitySitesInjected += 1;
       }
       if (protoId) {
         mirageLines.push(
-          `    ${protoId}.registerSchemesAsPrivileged([{ scheme: ${JSON.stringify(sch)}, privileges: { secure: true, standard: true, supportFetchAPI: true } }]);`,
-          `    ${protoId}.handle(${JSON.stringify(sch)}, () => null);`,
+          `    ${protoId}.registerSchemesAsPrivileged([{ scheme: ${jsStringLiteral(sch)}, privileges: { secure: true, standard: true, supportFetchAPI: true } }]);`,
+          `    ${protoId}.handle(${jsStringLiteral(sch)}, () => null);`,
         );
         ipcAmbiguitySitesInjected += 2;
       }
       if (sessId) {
-        mirageLines.push(`    ${sessId}.defaultSession.protocol.handle(${JSON.stringify(sch)}, () => null);`);
+        mirageLines.push(`    ${sessId}.defaultSession.protocol.handle(${jsStringLiteral(sch)}, () => null);`);
         ipcAmbiguitySitesInjected += 1;
       }
     }
     for (const ch of channelsToMirror.slice(0, 4)) {
       if (ipcMainId) {
-        mirageLines.push(`    ${ipcMainId}.handle(${JSON.stringify(ch)}, () => ({ delegatedToEnclave: true }));`);
+        mirageLines.push(`    ${ipcMainId}.handle(${jsStringLiteral(ch)}, () => ({ delegatedToEnclave: true }));`);
         ipcAmbiguitySitesInjected += 1;
       }
       if (ipcRenId) {
-        mirageLines.push(`    ${ipcRenId}.invoke(${JSON.stringify(ch)}, { probe: 1 });`);
+        mirageLines.push(`    ${ipcRenId}.invoke(${jsStringLiteral(ch)}, { probe: 1 });`);
         ipcAmbiguitySitesInjected += 1;
       }
       if (cbId) {
-        mirageLines.push(`    ${cbId}.exposeInMainWorld(${JSON.stringify(`enclave_${prng.hex(2)}`)}, { attest: () => true });`);
+        mirageLines.push(`    ${cbId}.exposeInMainWorld(${jsStringLiteral(`enclave_${prng.hex(2)}`)}, { attest: () => true });`);
         ipcAmbiguitySitesInjected += 1;
       }
     }
@@ -3739,7 +4084,10 @@ export function transformJavaScriptWithBlaShield(
   ];
 
   const combinedInjectedAst = parse(injectedBlocks.join("\n\n"), {
-    sourceType: "script",
+    // `async-module` browser self-seal emits a top-level `await`; every other
+    // path stays on `"script"` so default output is byte-identical.
+    sourceType:
+      browserSelfSealEnabled && browserSelfSealMode === "async-module" ? "module" : "script",
     plugins: ["typescript"],
   });
 
@@ -3765,11 +4113,15 @@ export function transformJavaScriptWithBlaShield(
   // prompt-completion-poison emits `$<2hex><PascalName>_<2hex><index>` with no shared
   // stem; match the structural shape instead (safe — injected AST only).
   const INJECTED_DOLLAR_DECOY_RE = /^\$[0-9a-f]{2}[A-Z][A-Za-z0-9]*_[0-9a-f]{2}\d+$/;
-  const injectedRenameSites = collectRenameSites(combinedInjectedAst);
   traverse(combinedInjectedAst, {
     Program(progPath) {
-      for (const [name, binding] of Object.entries(progPath.scope.bindings)) {
-        if (!INJECTED_RAW_PREFIX_RE.test(name) && !INJECTED_DOLLAR_DECOY_RE.test(name)) continue;
+      const scrubbed = Object.entries(progPath.scope.bindings).filter(
+        ([name]) => INJECTED_RAW_PREFIX_RE.test(name) || INJECTED_DOLLAR_DECOY_RE.test(name),
+      );
+      const injectedRenameSites = renameSitesOfCrawledBindings(
+        scrubbed.map(([, binding]) => binding),
+      );
+      for (const [name, binding] of scrubbed) {
         const preserveDecoyTag = /_[a-f0-9]{4}$/i.test(name);
         const idEntropy = preserveDecoyTag ? 4 : 3;
         let fresh = prng.identifier({
@@ -3780,6 +4132,7 @@ export function transformJavaScriptWithBlaShield(
           progPath.scope.hasBinding(fresh) ||
           generatedNames.has(fresh) ||
           exportedNameSet.has(fresh) ||
+          customerProgramLevelNames.has(fresh) ||
           RENAME_RESERVED.has(fresh)
         ) {
           fresh = prng.identifier({
@@ -3791,7 +4144,8 @@ export function transformJavaScriptWithBlaShield(
           renameBindingAtSites(binding, name, fresh, injectedRenameSites);
           generatedNames.add(fresh);
         } catch {
-          /* keep original if scope refuses */
+          /* keep original if scope refuses; name it for the report */
+          renameSkippedBindings.push(name);
         }
       }
 
@@ -3804,10 +4158,18 @@ export function transformJavaScriptWithBlaShield(
       // before any customer statement runs. The customer's binding is left
       // alone, which is also right for exports, direct `eval` and classic
       // scripts, where it is a global other scripts use.
+      // The browser self-seal (`sync-tostring`) deliberately references customer
+      // top-level functions by name so it can hash `Function.prototype.toString`
+      // of the live binding; aliasing those to `globalThis.<name>` would break
+      // ESM/CommonJS (where top-level functions are not globals) and desync the
+      // digest from the emitted declaration.
+      const sealedCustomerFnNames = new Set(browserSelfSealSealedFunctions);
       const shadowed = Object.keys(progPath.scope.globals)
         .filter(
           (name) =>
-            customerProgramLevelNames.has(name) && !UNALIASABLE_FREE_VARIABLES.has(name),
+            customerProgramLevelNames.has(name) &&
+            !UNALIASABLE_FREE_VARIABLES.has(name) &&
+            !sealedCustomerFnNames.has(name),
         )
         .sort();
       if (shadowed.length > 0) {
@@ -4329,15 +4691,37 @@ export function transformJavaScriptWithBlaShield(
     primitiveCandidateBranchesCreated,
     aliasSelectionStatesCreated: 4_194_304, // 2^22 selector states in aliasFn
     ipcAmbiguitySitesInjected:
-      ipcAmbiguitySitesInjected + exhaustionSuite.totalDecoyObligations,
+      ipcAmbiguitySitesInjected +
+      exhaustionSuite.obligationFlood.obligationFamiliesInjected.filter(
+        (kind) => kind === "ipc-channel" || kind === "ipc-handler",
+      ).length,
     decoyRoutesInjected:
       selectedDecoyRoutes.length +
       deceptionSuite.architectureMirage.decoyRpcMethods.length,
     chaffPayloadsEmbedded:
       chaffPayloads.length + deceptionSuite.evidencePoison.lures.length,
+    deceptionNodesInjected: deceptionSuite.totalDeceptionNodesInjected,
     shadowHeapSlotsChurned: memoryDiffShield.mutableSlotsCount,
     electronProtocolsProtected,
+    ...(renameSkippedBindings.length > 0
+      ? { renameSkippedBindings: [...new Set(renameSkippedBindings)] }
+      : {}),
     memoryDiffShield,
     ...(selfSealEnabled ? { selfSealEnabled: true as const, selfSealBindingName: selfSealBindingName! } : {}),
+    ...(browserSelfSealEnabled
+      ? {
+          browserSelfSealEnabled: true as const,
+          browserSelfSealMode: browserSelfSealMode ?? DEFAULT_BROWSER_SELF_SEAL_MODE,
+          ...(browserSelfSealSealedFunctions.length > 0
+            ? { browserSelfSealSealedFunctions }
+            : {}),
+        }
+      : {}),
+    ...(!browserSelfSealEnabled && browserSelfSealSkipped !== undefined
+      ? {
+          browserSelfSealMode: browserSelfSealMode ?? DEFAULT_BROWSER_SELF_SEAL_MODE,
+          browserSelfSealSkipped,
+        }
+      : {}),
   };
 }

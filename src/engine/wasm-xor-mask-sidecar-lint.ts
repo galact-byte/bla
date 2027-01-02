@@ -16,16 +16,17 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { basename, relative, resolve } from "node:path";
 import { walkBounded } from "../core/walk.js";
-import { withoutKnownBlaOutputs } from "../core/output-registry.js";
+import { isKnownBlaOutput, withoutKnownBlaOutputs } from "../core/output-registry.js";
 
 export const WASM_XOR_MASK_SIDECAR_SCHEMA = "bla-wasm-xor-mask-sidecar-lint/v1" as const;
 
 export type WasmXorMaskSidecarFindingId =
   | "wasm-xor-mask-sidecar"
-  | "wasm-xor-mask-entitlement-pack";
+  | "wasm-xor-mask-entitlement-pack"
+  | "wasm-xor-mask-discovery-truncated";
 
 export type WasmXorMaskSidecarSeverity = "warning" | "error";
 
@@ -70,6 +71,34 @@ const SKIP_DIR_NAMES = new Set([
 const MAX_WALK_DEPTH = 6;
 const MAX_WASM_FILES = 32;
 const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Read at most `MAX_SCAN_BYTES` of the artifact through one descriptor instead
+ * of materialising the whole file. `readFileSync` on the explicit-file path
+ * ignored the scan window the buffer path already enforces, so a multi-GB
+ * `.wasm` named by an MCP `path` argument OOMed the long-lived server before it
+ * could report anything.
+ */
+function readWasmScanPrefix(abs: string): { buf: Buffer; truncated: boolean } {
+  const fd = openSync(abs, "r");
+  try {
+    const stats = fstatSync(fd);
+    const length = Math.min(stats.size, MAX_SCAN_BYTES);
+    const buf = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = readSync(fd, buf, offset, length - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return {
+      buf: offset === length ? buf : buf.subarray(0, offset),
+      truncated: stats.size > MAX_SCAN_BYTES,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
 const MASK_LEN = 32;
 const MIN_BLOB = 40;
 const MAX_BLOB = 120;
@@ -106,33 +135,38 @@ function emptyReport(pathLabel: string, sha256Prefix: string, advice: string): W
   };
 }
 
-function readUleb(buf: Buffer, off: number): [number, number] {
+const MAX_LEB_BYTES = 5;
+
+function readUleb(buf: Buffer, off: number, end = buf.length): [number, number] {
   let r = 0;
   let s = 0;
-  let b = 0;
   let o = off;
-  do {
-    if (o >= buf.length) throw new Error("uleb truncated");
-    b = buf[o++]!;
+  for (let i = 0; i < MAX_LEB_BYTES; i += 1) {
+    if (o >= end) throw new Error("uleb truncated");
+    const b = buf[o++]!;
     r |= (b & 0x7f) << s;
     s += 7;
-  } while (b & 0x80);
-  return [r >>> 0, o];
+    if ((b & 0x80) === 0) return [r >>> 0, o];
+  }
+  throw new Error("uleb too long");
 }
 
-function readI32Leb(buf: Buffer, off: number): [number, number] {
+function readI32Leb(buf: Buffer, off: number, end = buf.length): [number, number] {
   let r = 0;
   let s = 0;
   let b = 0;
   let o = off;
-  do {
-    if (o >= buf.length) throw new Error("ileb truncated");
+  for (let i = 0; i < MAX_LEB_BYTES; i += 1) {
+    if (o >= end) throw new Error("ileb truncated");
     b = buf[o++]!;
     r |= (b & 0x7f) << s;
     s += 7;
-  } while (b & 0x80);
-  if (s < 32 && (b & 0x40)) r |= (~0 << s);
-  return [r | 0, o];
+    if ((b & 0x80) === 0) {
+      if (s < 32 && (b & 0x40)) r |= ~0 << s;
+      return [r | 0, o];
+    }
+  }
+  throw new Error("ileb too long");
 }
 
 function uleb(v: number): number[] {
@@ -186,7 +220,7 @@ export function extractWasmDataPayloads(buffer: Buffer): Array<{ memOff: number;
       let p = start;
       try {
         let count = 0;
-        [count, p] = readUleb(buffer, p);
+        [count, p] = readUleb(buffer, p, end);
         for (let i = 0; i < count; i++) {
           if (p >= end) break;
           const flags = buffer[p++]!;
@@ -195,11 +229,11 @@ export function extractWasmDataPayloads(buffer: Buffer): Array<{ memOff: number;
             if (flags === 2) {
               // memory index
               let _memIdx = 0;
-              [_memIdx, p] = readUleb(buffer, p);
+              [_memIdx, p] = readUleb(buffer, p, end);
             }
             if (buffer[p] === 0x41) {
               p++;
-              [memOff, p] = readI32Leb(buffer, p);
+              [memOff, p] = readI32Leb(buffer, p, end);
               if (buffer[p] === 0x0b) p++;
             } else {
               while (p < end && buffer[p] !== 0x0b) p++;
@@ -208,12 +242,12 @@ export function extractWasmDataPayloads(buffer: Buffer): Array<{ memOff: number;
           } else {
             // passive / declarative — skip body length only
             let dlen = 0;
-            [dlen, p] = readUleb(buffer, p);
+            [dlen, p] = readUleb(buffer, p, end);
             p += dlen;
             continue;
           }
           let dlen = 0;
-          [dlen, p] = readUleb(buffer, p);
+          [dlen, p] = readUleb(buffer, p, end);
           if (p + dlen > end) break;
           out.push({ memOff, payload: Buffer.from(buffer.subarray(p, p + dlen)) });
           p += dlen;
@@ -227,6 +261,66 @@ export function extractWasmDataPayloads(buffer: Buffer): Array<{ memOff: number;
   return out;
 }
 
+/** 256-bit seen-byte bitmap reused across entropy checks (zero allocation per candidate). */
+const entropySeen = new Uint32Array(8);
+
+/**
+ * Distinct byte count in `buf[off .. off+len)`, or -1 once zeros exceed
+ * `maxZeros` or the remaining bytes can no longer reach `minDistinct`.
+ */
+function countDistinctBytes(
+  buf: Buffer,
+  off: number,
+  len: number,
+  maxZeros: number,
+  minDistinct: number,
+): number {
+  entropySeen.fill(0);
+  let zeros = 0;
+  let distinct = 0;
+  for (let i = 0; i < len; i += 1) {
+    const b = buf[off + i]!;
+    if (b === 0 && ++zeros > maxZeros) return -1;
+    const word = b >>> 5;
+    const bit = 1 << (b & 31);
+    if ((entropySeen[word]! & bit) === 0) {
+      entropySeen[word]! |= bit;
+      distinct += 1;
+    }
+    if (distinct + (len - 1 - i) < minDistinct) return -1;
+  }
+  return distinct;
+}
+
+/**
+ * Cumulative zero / distinct counts for `buf[base .. base+N)` across every
+ * candidate length N in [MIN_BLOB, MAX_BLOB], built lazily once per base so
+ * blob entropy is O(1) per (base, N) instead of rescanning N bytes 81 times.
+ */
+const blobZerosPrefix = new Uint8Array(MAX_BLOB + 1);
+const blobDistinctPrefix = new Uint8Array(MAX_BLOB + 1);
+
+function fillBlobEntropyPrefix(buf: Buffer, base: number, maxN: number): void {
+  entropySeen.fill(0);
+  let zeros = 0;
+  let distinct = 0;
+  for (let i = 0; i < maxN; i += 1) {
+    const b = buf[base + i]!;
+    if (b === 0) zeros += 1;
+    const word = b >>> 5;
+    const bit = 1 << (b & 31);
+    if ((entropySeen[word]! & bit) === 0) {
+      entropySeen[word]! |= bit;
+      distinct += 1;
+    }
+    blobZerosPrefix[i + 1] = zeros;
+    blobDistinctPrefix[i + 1] = distinct;
+  }
+}
+
+const BAD_MASK_CACHE_SIZE = 16384;
+const BAD_MASK_CACHE_MIN_PAYLOAD = 4096;
+
 /**
  * A real XOR mask is 32 key bytes: ~30 distinct values and essentially no
  * zeros. The old `>= 8 distinct` bar also accepted a table of small
@@ -234,24 +328,27 @@ export function extractWasmDataPayloads(buffer: Buffer): Array<{ memOff: number;
  * region in front of it the "unmasked" blob IS that table — which satisfies the
  * pack layout by construction. Stock Go / Rust runtimes are full of such
  * tables, so every `GOOS=wasip1` hello-world was refused as an entitlement pack.
+ *
+ * `badMaskCache` is an optional per-payload direct-mapped set of rejected
+ * `off + 1` entries: across 16-byte bases each `maskOff` is revisited ~5 times,
+ * so zero-filled or periodic data segments would otherwise rescan the same
+ * failing window on every base.
  */
-function maskEntropyOk(mask: Buffer): boolean {
-  if (mask.length !== MASK_LEN) return false;
-  let zeros = 0;
-  for (const b of mask) if (b === 0) zeros++;
-  if (zeros > 6) return false;
-  return new Set(mask).size >= 16;
+function maskEntropyOkAt(buf: Buffer, off: number, badMaskCache?: Int32Array): boolean {
+  if (off + MASK_LEN > buf.length) return false;
+  const slot = Math.imul(off, 2654435761) >>> 18;
+  if (badMaskCache !== undefined && badMaskCache[slot] === off + 1) return false;
+  const ok = countDistinctBytes(buf, off, MASK_LEN, 6, 16) >= 16;
+  if (!ok && badMaskCache !== undefined) badMaskCache[slot] = off + 1;
+  return ok;
 }
 
 /**
  * The stored blob is plaintext XOR key bytes, so it looks random too. A run of
  * zeros or padding in front of a table is not a masked pack.
  */
-function maskedBlobEntropyOk(blob: Buffer): boolean {
-  let zeros = 0;
-  for (const b of blob) if (b === 0) zeros++;
-  if (zeros > Math.floor(blob.length / 8)) return false;
-  return new Set(blob).size >= Math.floor(blob.length / 2);
+function maskedBlobEntropyOkFromPrefix(len: number): boolean {
+  return blobZerosPrefix[len]! <= len >> 3 && blobDistinctPrefix[len]! >= len >> 1;
 }
 
 /**
@@ -261,19 +358,51 @@ function maskedBlobEntropyOk(blob: Buffer): boolean {
 export function looksLikeXorMaskedEntitlementPack(
   payload: Buffer,
   base = 0,
+  badMaskCache?: Int32Array,
 ): { ok: true; blobLen: number; rounds: number; clen: number; salt: number } | { ok: false } {
-  for (let N = MIN_BLOB; N <= Math.min(MAX_BLOB, payload.length - base - MASK_LEN); N++) {
-    const mask = payload.subarray(base + N, base + N + MASK_LEN);
-    if (!maskEntropyOk(mask)) continue;
-    if (!maskedBlobEntropyOk(payload.subarray(base, base + N))) continue;
-    const plain = Buffer.alloc(N);
-    for (let i = 0; i < N; i++) plain[i] = payload[base + i]! ^ mask[i % MASK_LEN]!;
-    if (plain[5] || plain[6] || plain[7]) continue;
-    const rounds = plain[4]!;
+  const maxN = Math.min(MAX_BLOB, payload.length - base - MASK_LEN);
+  if (maxN < MIN_BLOB) return { ok: false };
+  // Every candidate blob is at most MAX_BLOB (120) bytes, so 16 leading zero
+  // bytes always exceed its floor(N / 8) <= 15 zero budget.
+  let leadingZeros = 0;
+  while (leadingZeros < 16 && payload[base + leadingZeros] === 0) leadingZeros += 1;
+  if (leadingZeros >= 16) return { ok: false };
+  // Hoist the fixed header bytes so the 81-length inner loop only reads mask
+  // bytes. Beyond the zero pad at plain[5..7], a valid pack requires
+  // plain[4] = rounds in [8, 200] and plain[24..25] = clen = N - 26 (14..94,
+  // so plain[25] === 0). Checking those scalars before maskEntropyOkAt /
+  // Buffer.alloc keeps constant-filled and periodic data segments cheap even
+  // under coverage instrumentation, where per-candidate calls dominate.
+  // maxN <= payload.length - base - MASK_LEN guarantees maskOff + 8 <=
+  // payload.length - 24, so the 4-byte read at maskOff + 4 is always in bounds.
+  const b4 = payload[base + 4]!;
+  const header3 =
+    payload[base + 5]! | (payload[base + 6]! << 8) | (payload[base + 7]! << 16);
+  const b24 = payload[base + 24]!;
+  const b25 = payload[base + 25]!;
+  let prefixReady = false;
+  for (let N = MIN_BLOB; N <= maxN; N++) {
+    const maskOff = base + N;
+    // plain[4] = rounds must be in [8, 200], so mask[4] === b4 (rounds === 0)
+    // is always invalid; this single byte check rejects constant-filled data
+    // before the wider header read.
+    if (payload[maskOff + 4] === b4) continue;
+    const w4 = payload.readUInt32LE(maskOff + 4);
+    if (w4 >>> 8 !== header3) continue;
+    const rounds = b4 ^ (w4 & 0xff);
     if (rounds < 8 || rounds > 200) continue;
-    const clen = plain.readUInt16LE(24);
-    if (clen < 8 || clen > 200) continue;
+    if (payload[maskOff + 25] !== b25) continue;
+    const clen = b24 ^ payload[maskOff + 24]!;
     if (26 + clen !== N) continue;
+    if (!maskEntropyOkAt(payload, maskOff, badMaskCache)) continue;
+    if (!prefixReady) {
+      fillBlobEntropyPrefix(payload, base, maxN);
+      prefixReady = true;
+    }
+    if (!maskedBlobEntropyOkFromPrefix(N)) continue;
+    const plain = Buffer.alloc(N);
+    for (let i = 0; i < N; i++) plain[i] = payload[base + i]! ^ payload[maskOff + (i % MASK_LEN)]!;
+    if (plain[5] || plain[6] || plain[7]) continue;
     const words = [8, 12, 16, 20].map((o) => plain.readInt32LE(o));
     const nonzero = words.filter((w) => w !== 0).length;
     if (nonzero < 2) continue;
@@ -292,7 +421,7 @@ export function looksLikeXorMaskedEntitlementPack(
 
 export function lintWasmXorMaskSidecarBuffer(
   buffer: Buffer,
-  options: { readonly path?: string } = {},
+  options: { readonly path?: string; readonly truncated?: boolean } = {},
 ): WasmXorMaskSidecarReport {
   const pathLabel = options.path ?? "<memory>";
   const sha256Prefix = createHash("sha256").update(buffer).digest("hex").slice(0, 12);
@@ -302,18 +431,20 @@ export function lintWasmXorMaskSidecarBuffer(
   // An oversized module is still linted over the window instead of skipped, so
   // a caller that already holds the bytes never gets an empty report that reads
   // like a clean scan.
-  const truncated = buffer.length > MAX_SCAN_BYTES;
+  const truncated = options.truncated === true || buffer.length > MAX_SCAN_BYTES;
   const scanned = truncated ? buffer.subarray(0, MAX_SCAN_BYTES) : buffer;
 
   const findings: WasmXorMaskSidecarFinding[] = [];
   const payloads = extractWasmDataPayloads(scanned);
   for (const { memOff, payload } of payloads) {
-    // Scan a few bases inside the payload (data@0 is the common case).
-    const bases = [0];
-    if (payload.length > 256) bases.push(64, 128, 256);
-    for (const base of bases) {
-      if (base >= payload.length) continue;
-      const hit = looksLikeXorMaskedEntitlementPack(payload, base);
+    // Step every 16 bytes across the payload (the seal-XOR sibling lint's
+    // coverage rule; the old [0,64,128,256] list missed offset 96). The
+    // recognizer's byte pre-filter keeps high-entropy data cheap, and the
+    // per-payload bad-mask cache keeps zero-filled or periodic segments cheap.
+    const badMaskCache =
+      payload.length >= BAD_MASK_CACHE_MIN_PAYLOAD ? new Int32Array(BAD_MASK_CACHE_SIZE) : undefined;
+    for (let base = 0; base === 0 || base + MIN_BLOB + MASK_LEN <= payload.length; base += 16) {
+      const hit = looksLikeXorMaskedEntitlementPack(payload, base, badMaskCache);
       if (!hit.ok) continue;
       findings.push(
         finding(
@@ -353,11 +484,18 @@ export function lintWasmXorMaskSidecarBuffer(
 
 export function lintWasmXorMaskSidecarFile(filePath: string): WasmXorMaskSidecarReport {
   const abs = resolve(filePath);
-  if (!existsSync(abs) || !statSync(abs).isFile()) {
-    return emptyReport(abs, "000000000000", `File not found: ${abs}`);
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
+    throw new Error(`wasm-xor-mask-sidecar target not found: ${abs}`);
   }
-  const buf = readFileSync(abs);
-  return lintWasmXorMaskSidecarBuffer(buf, { path: abs });
+  if (!stats.isFile()) {
+    throw new Error(`wasm-xor-mask-sidecar target is not a regular file: ${abs}`);
+  }
+  const { buf, truncated } = readWasmScanPrefix(abs);
+  return lintWasmXorMaskSidecarBuffer(buf, {
+    path: abs,
+    ...(truncated ? { truncated: true } : {}),
+  });
 }
 
 export function intensityEnforcesWasmXorMaskSidecarRefusal(
@@ -375,25 +513,110 @@ export function wasmXorMaskSidecarRefuseMessage(
   return `BLA refused bankrupt/maximum protect of ${p}: WASM XOR-mask sidecar entitlement pack (${ids || "exposed"}). Pass allowWasmXorMaskSidecar / --allow-wasm-xor-mask-sidecar / allow_wasm_xor_mask_sidecar to override. Prefer key-dependent unmask and one-way commitments (red/blue round-6).`;
 }
 
-function walkWasmFiles(root: string): string[] {
-  return walkBounded(root, {
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds. A file-count cap, a depth
+ * cap, an oversized module or an unreadable directory each mean the inventory
+ * is incomplete, and an empty finding list must not read as a clean scan.
+ */
+function walkWasmFiles(root: string, notes: string[]): string[] {
+  const walked = walkBounded(root, {
     maxDepth: MAX_WALK_DEPTH,
-    maxFiles: MAX_WASM_FILES,
+    maxFiles: MAX_WASM_FILES + 1,
     skipDirs: SKIP_DIR_NAMES,
-    maxFileBytes: MAX_SCAN_BYTES,
-    accept: (_full, name) => /\.wasm$/i.test(name),
+    skipHiddenDirs: true,
+    sortEntries: true,
+    onError: (path, error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      noteOnce(
+        notes,
+        code === "EMAXDEPTH"
+          ? `walk stopped at the depth limit (${MAX_WALK_DEPTH}) under ${path}`
+          : `cannot read ${path}: ${error.message}`,
+      );
+    },
+    accept: (full, name) => {
+      if (name.startsWith(".") || SKIP_DIR_NAMES.has(name)) return false;
+      if (!/\.wasm$/i.test(name)) return false;
+      // BLA's own hardened modules (often >32 MiB, or promoted outside
+      // `.bla-hardened/`) are outputs, not candidates: never count them as a
+      // discovery cutoff or toward the file cap.
+      if (isKnownBlaOutput(full)) return false;
+      try {
+        if (statSync(full).size > MAX_SCAN_BYTES) {
+          noteOnce(notes, `${name} is larger than ${MAX_SCAN_BYTES} bytes and was not linted`);
+          return false;
+        }
+      } catch (error) {
+        noteOnce(notes, `cannot stat ${full}: ${(error as Error).message}`);
+        return false;
+      }
+      return true;
+    },
   });
+  if (walked.length > MAX_WASM_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${MAX_WASM_FILES})`);
+    return walked.slice(0, MAX_WASM_FILES);
+  }
+  return walked;
+}
+
+function buildDiscoveryGapReport(
+  root: string,
+  notes: readonly string[],
+): WasmXorMaskSidecarReport {
+  return {
+    schema: WASM_XOR_MASK_SIDECAR_SCHEMA,
+    path: root,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "wasm-xor-mask-discovery-truncated",
+        severity: "warning",
+        summary:
+          `WASM XOR-mask sidecar discovery did not lint every .wasm candidate under ${root}; ` +
+          "the inventory is incomplete, so an empty result is not a clean scan.",
+        evidence: notes.join("; ").slice(0, 400),
+        offset: 0,
+        blobLen: 0,
+        maskLen: 0,
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    oneLineAdvice:
+      `WARNING: WASM XOR-mask sidecar discovery is incomplete (${notes.length} cut-off(s)); ` +
+      "raise the walk limits or lint the remaining modules directly before treating the artifact as clean.",
+  };
 }
 
 export function discoverAndLintWasmXorMaskSidecars(directory: string): WasmXorMaskSidecarReport[] {
   const abs = resolve(directory);
   const files: string[] = [];
+  const notes: string[] = [];
   if (existsSync(abs) && statSync(abs).isFile() && /\.wasm$/i.test(abs)) files.push(abs);
   else if (existsSync(abs) && statSync(abs).isDirectory()) {
     // Hardened output is decoys by design; lint what it was built from.
-    files.push(...withoutKnownBlaOutputs(walkWasmFiles(abs)));
+    files.push(...withoutKnownBlaOutputs(walkWasmFiles(abs, notes)));
   }
-  return files.map((f) => lintWasmXorMaskSidecarFile(f));
+  // A candidate that disappears or cannot be opened between the walk and this
+  // call must become a named gap, not an exception that kills the whole scan —
+  // the sibling gates (plaintext-secret, lane-independence, js-aes-unwrap) all
+  // wrap the per-file call, and an empty finding list must never stand in for a
+  // scan that did not finish.
+  const reports: WasmXorMaskSidecarReport[] = [];
+  for (const f of files) {
+    try {
+      reports.push(lintWasmXorMaskSidecarFile(f));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, f) || f}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildDiscoveryGapReport(abs, notes));
+  return reports;
 }
 
 /**

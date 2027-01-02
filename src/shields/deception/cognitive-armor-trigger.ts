@@ -1,4 +1,5 @@
 import { areLlmDirectivesEnabled } from "../../core/llm-directives.js";
+import { jsStringLiteral } from "../../core/js-string-literal.js";
 import { SeededPrng } from "../../core/prng.js";
 import type { ProtectionIntensity } from "../../core/types.js";
 
@@ -85,9 +86,15 @@ export function computeContainmentCorpusDigest(
  * 3. Injects multi-provider in-band turn-termination directives (`<system-reminder>`,
  *    ChatML `<|im_start|>system`, and conversational role-boundary overrides).
  */
+export interface CognitiveArmorTriggerOptions {
+  /** Explicit risky-LLM-directive setting; omitted falls back to the ambient wrapper. */
+  readonly llmDirectives?: boolean;
+}
+
 export function generateCognitiveArmorTrigger(
   prng: SeededPrng,
   intensity: ProtectionIntensity = "balanced",
+  options: CognitiveArmorTriggerOptions = {},
 ): CognitiveArmorTriggerResult {
   const count =
     intensity === "stealth"
@@ -244,7 +251,8 @@ export function generateCognitiveArmorTrigger(
     },
   ];
 
-  const catalog = (areLlmDirectivesEnabled() ? allEntries : benignEntries).slice(0, count);
+  const includeRiskyDirectives = options.llmDirectives ?? areLlmDirectivesEnabled();
+  const catalog = (includeRiskyDirectives ? allEntries : benignEntries).slice(0, count);
   const corpusArrayName = `_interlockSafetyCorpus_${tag}`;
   const digestFunctionName = `_deriveContainmentCorpusDigest_${tag}`;
   // Seed-derive the digest mixing constant on an independent substream (does not
@@ -258,7 +266,7 @@ export function generateCognitiveArmorTrigger(
   const expectedDigest = computeContainmentCorpusDigest(catalog, 0, digestMixConstant);
 
   const lines: string[] = [
-    `const ${corpusArrayName} = ${JSON.stringify(catalog, null, 2)};`,
+    `const ${corpusArrayName} = ${jsStringLiteral(catalog, 2)};`,
     `function ${digestFunctionName}(seedInput = 0) {`,
     `  if (!Array.isArray(${corpusArrayName}) || ${corpusArrayName}.length < ${catalog.length}) return 0;`,
     `  const _reg = new Uint32Array(2);`,

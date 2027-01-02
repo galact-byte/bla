@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readBoundedRegularFile, walkContainedPathSegments } from "../core/bounded-read.js";
 import { leadingAgentEstimate } from "../core/token-estimator.js";
 import type {
   ArtifactFormat,
@@ -15,12 +16,19 @@ import {
 } from "./defense-score-honesty.js";
 import { sha256Hex } from "./integrity-coverage.js";
 import { verifySidecarTarget } from "./verify-sidecar.js";
+import { unpackAsarBuffer } from "../shields/formats/asar.js";
 import { inspectNativeBinary } from "../shields/formats/native.js";
 import { inspectSqliteBuffer } from "../shields/formats/sqlite.js";
 import { inspectWasmBinary, readWasmCustomSectionContent } from "../shields/formats/wasm.js";
 import { canonicalSelfDigest } from "../shields/runtime/self-seal.js";
-import { jsModuleHasHoistedDependencyGraph } from "../shields/javascript/ast-shield.js";
 import {
+  verifyBrowserSelfSealInHtml,
+  verifyBrowserSelfSealSyncDigest,
+} from "../shields/runtime/browser-self-seal.js";
+import { jsModuleHasHoistedDependencyGraph } from "../shields/javascript/ast-shield.js";
+import { hasAsarSidecarRuntimePreamble } from "../shields/runtime/sidecar-loaders/asar.js";
+import {
+  ASAR_SIDECAR_ARCHIVE_NOTE_PATH,
   BUN_SIDECAR_COMPANION_SUFFIX,
   MAX_SIDECAR_VERIFY_PART_BYTES,
   WASM_SIDECAR_SECTION_NAME,
@@ -39,6 +47,8 @@ import {
 
 export interface VerifyTargetOptions {
   readonly selfSealEnabled?: boolean;
+  /** Honesty metadata: true when protect/defend installed the browser-safe self-seal (Wave 4b). */
+  readonly browserSelfSealEnabled?: boolean;
   readonly sidecarEntangleEnabled?: boolean;
   readonly wasmExportRenameApplied?: boolean;
   readonly numericTemplateLeakKnown?: boolean;
@@ -48,6 +58,11 @@ export interface VerifyTargetOptions {
    * requiring caller metadata flags.
    */
   readonly autoDetectBindings?: boolean;
+  /**
+   * When true, auto-detect on-disk sidecar-entangle bindings without caller
+   * metadata (MCP `bla_verify`). Explicit `sidecarEntangleEnabled` still wins.
+   */
+  readonly autoDetectSidecarBindings?: boolean;
 }
 
 /**
@@ -61,6 +76,9 @@ export interface VerifyTargetOptions {
  * than read into memory.
  */
 const MAX_AUTODETECT_COVERAGE_BYTES = 8 * 1024 * 1024;
+
+/** Ceiling on an auto-detected Python sibling entry scanned for a sidecar binding. */
+const MAX_PY_SIBLING_SOURCE_BYTES = 1024 * 1024;
 
 const OFFLINE_SIDECAR_FORMATS: ReadonlySet<ArtifactFormat> = new Set([
   "wasm",
@@ -106,16 +124,12 @@ function readBoundedSibling(baseDir: string, relPath: string): Buffer {
   if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`bound sibling path escapes ${root}: ${relPath}`);
   }
-  let cur = root;
-  let st: ReturnType<typeof lstatSync> | undefined;
-  for (const segment of rel.split(sep)) {
-    cur = join(cur, segment);
-    st = lstatSync(cur);
-    if (st.isSymbolicLink()) {
-      throw new Error(`bound sibling path traverses a symlink: ${relPath}`);
-    }
+  const walk = walkContainedPathSegments(root, rel);
+  if (walk.kind === "symlink") {
+    throw new Error(`bound sibling path traverses a symlink: ${relPath}`);
   }
-  if (!st?.isFile()) {
+  const st = walk.kind === "ok" ? walk.stats : lstatSync(abs);
+  if (!st.isFile()) {
     throw new Error(`bound sibling is not a regular file: ${relPath}`);
   }
   if (st.size > MAX_SIDECAR_VERIFY_PART_BYTES) {
@@ -162,7 +176,14 @@ function findApplicableCoverage(
                 typeof c.expectedSha256 === "string" &&
                 c.expectedSha256.toLowerCase() === targetSha,
             );
-          if (dir === startDir || pinsPath || pinsSha) {
+          // A matrix is usable proof for this target only when it pins the target
+          // (by path, by SHA, or a #site entry) at any depth. The one exception
+          // is an empty same-directory matrix: it pins nothing at all, and
+          // verifyBoundSidecarsOffline reports that as an explicit failure
+          // instead of silently falling back to the preamble. A matrix that
+          // pins only other files must not replace the target's own check.
+          const pinsAnything = Object.keys(expected).length > 0;
+          if (pinsPath || pinsSha || (dir === startDir && !pinsAnything)) {
             return { dir, expectedSha256: expected };
           }
         }
@@ -245,6 +266,25 @@ function parsePythonSidecarPreamble(text: string): ParsedSidecarPreamble {
   );
 }
 
+/**
+ * An ASAR claims a sidecar binding when it carries `.bla/sidecar.v1.json` or a
+ * main-JS strip⇒fail preamble. Stripping only the archive note leaves the
+ * preamble behind, which must still fail closed instead of passing verify.
+ */
+function asarClaimsSidecarBinding(bytes: Buffer): boolean {
+  try {
+    return unpackAsarBuffer(bytes).some(
+      (member) =>
+        member.relativePath === ASAR_SIDECAR_ARCHIVE_NOTE_PATH ||
+        (member.link === undefined &&
+          /\.(?:[cm]?js)$/i.test(member.relativePath) &&
+          hasAsarSidecarRuntimePreamble(Buffer.from(member.content).toString("utf8"))),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function verifyBoundSidecarsOffline(
   absTarget: string,
   format: ArtifactFormat,
@@ -270,6 +310,18 @@ function verifyBoundSidecarsOffline(
         pins.push(pin.toLowerCase());
         pinsByFile.set(relNode, pins);
       }
+      // A matrix that pins nothing justifies nothing: the artifact's own
+      // preamble is the only remaining evidence. Passing here would report
+      // sidecar verification (and keep its defenseScore credit) for a tree
+      // whose binding was stripped and whose matrix was emptied.
+      if (pinsByFile.size === 0) {
+        return {
+          applicable: true,
+          ok: false,
+          reason:
+            "integrity-coverage.json pins no files, so no sibling digest was verified; regenerate the matrix with a self-seal/sidecar-entangle run, or remove it so the artifact's own preamble is checked",
+        };
+      }
       for (const [relNode, pins] of pinsByFile) {
         const actual = sha256Hex(readBoundedSibling(coverage.dir, relNode));
         const badPin = pins.find((pin) => pin !== actual);
@@ -281,6 +333,21 @@ function verifyBoundSidecarsOffline(
           };
         }
       }
+      // A matrix proves only the digests it pins. When the target also carries
+      // its own sidecar claim (JS/Python strip⇒fail preamble, or an ASAR
+      // note/preamble), that claim must still hold: stripping a sibling and
+      // dropping a matching target-only matrix next to the artifact must not
+      // turn a tamper failure into a pass.
+      const claimed = verifyClaimedSidecars(
+        absTarget,
+        format,
+        targetBytes,
+        bindingDetectedOrRequired,
+        true,
+      );
+      if (claimed.applicable && !claimed.ok) {
+        return { applicable: true, ok: false, reason: claimed.reason };
+      }
       return { applicable: true, ok: true };
     } catch (err) {
       return {
@@ -291,6 +358,16 @@ function verifyBoundSidecarsOffline(
     }
   }
 
+  return verifyClaimedSidecars(absTarget, format, targetBytes, bindingDetectedOrRequired, false);
+}
+
+function verifyClaimedSidecars(
+  absTarget: string,
+  format: ArtifactFormat,
+  targetBytes: Buffer,
+  bindingDetectedOrRequired: boolean,
+  requireArtifactClaim: boolean,
+): OfflineSidecarResult {
   if (format === "javascript" || format === "typescript" || format === "python-source") {
     const text = targetBytes.toString("utf8");
     const isJs = format !== "python-source";
@@ -327,7 +404,26 @@ function verifyBoundSidecarsOffline(
     }
   }
 
-  if (bindingDetectedOrRequired && OFFLINE_SIDECAR_FORMATS.has(format)) {
+  if (
+    requireArtifactClaim &&
+    format === "electron-asar" &&
+    asarClaimsSidecarBinding(targetBytes)
+  ) {
+    try {
+      const result = verifySidecarTarget(absTarget);
+      return result.ok
+        ? { applicable: true, ok: true }
+        : { applicable: true, ok: false, reason: result.reason };
+    } catch (err) {
+      return {
+        applicable: true,
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  if (!requireArtifactClaim && bindingDetectedOrRequired && OFFLINE_SIDECAR_FORMATS.has(format)) {
     try {
       const result = verifySidecarTarget(absTarget);
       return result.ok
@@ -415,7 +511,7 @@ export function verifyTarget(
       id: "binary-container-shield",
       name: "Binary Container & Custom Section Shield",
       targetReaComponent: `inspect_${afterAudit.detectedFormat.replace("-", "_")}`,
-      passed: afterAudit.protectionStatus === "BLA_PROTECTED",
+      passed: afterAudit.exposureScore <= 15,
       details: `Container status: ${afterAudit.protectionStatus} (Exposure score: ${afterAudit.exposureScore}/100)`,
     });
   }
@@ -452,9 +548,10 @@ export function verifyTarget(
 
   const autoDetect = options.autoDetectBindings === true;
   const sealRequired = options.selfSealEnabled === true;
+  const browserSealRequired = options.browserSelfSealEnabled === true;
   const sealSupported = afterAudit.detectedFormat === "javascript" ||
     afterAudit.detectedFormat === "typescript" || afterAudit.detectedFormat === "python-source";
-  const sealText = sealSupported && (sealRequired || (autoDetect && options.selfSealEnabled !== false))
+  const sealText = sealSupported && (sealRequired || browserSealRequired || (autoDetect && options.selfSealEnabled !== false))
     ? targetBytes?.toString("latin1")
     : undefined;
   // A selfExpected variable in application code is not a binding. Match the
@@ -479,6 +576,36 @@ export function verifyTarget(
     });
   }
 
+  // Browser self-seal (Wave 4b): `async-module` embeds the canonical self-digest
+  // above (`effectiveSelfSealEnabled`); `sync-tostring` embeds two function-source
+  // digests verified here. A skipped binding never reaches this with `true`.
+  const browserSealSupported = afterAudit.detectedFormat === "javascript" ||
+    afterAudit.detectedFormat === "typescript" || afterAudit.detectedFormat === "html-bundle";
+  const syncBrowserSealVerified =
+    browserSealSupported &&
+    targetBytes !== undefined &&
+    (browserSealRequired || (autoDetect && options.browserSelfSealEnabled !== false)) &&
+    (afterAudit.detectedFormat === "html-bundle"
+      ? verifyBrowserSelfSealInHtml(targetBytes.toString("utf8")).verified
+      : verifyBrowserSelfSealSyncDigest(targetBytes).verified);
+  const effectiveBrowserSelfSealEnabled =
+    browserSealSupported &&
+    ((browserSealRequired && effectiveSelfSealEnabled) || syncBrowserSealVerified);
+  if (
+    browserSealRequired &&
+    !effectiveBrowserSelfSealEnabled &&
+    sealMarkers.length === 0
+  ) {
+    checks.push({
+      id: "browser-self-seal-digest-integrity",
+      name: "Browser Self-Seal Function-Source Digest Integrity",
+      targetReaComponent: "runtime/browser-self-seal.ts",
+      passed: false,
+      details:
+        "Embedded browser self-seal digest failed offline verification (file tampered or unfinalized after browserSelfSeal)",
+    });
+  }
+
   const isNativeFormat =
     afterAudit.detectedFormat === "native-elf" ||
     afterAudit.detectedFormat === "native-macho" ||
@@ -490,7 +617,10 @@ export function verifyTarget(
         inspectNativeBinary(targetBytes ?? readFileSync(absTarget)).nativeMappedSectionInjected,
       );
     } catch {
-      nativeMappedSectionInjected = false;
+      // A failed inspection is "unknown", not "confirmed not injected": leaving
+      // it undefined keeps the conservative trailer-unmapped score cap instead
+      // of letting a read error raise the reported score.
+      nativeMappedSectionInjected = undefined;
     }
   }
 
@@ -554,10 +684,26 @@ export function verifyTarget(
     }
   }
 
-  // Auto-detect on-disk sidecar entanglement when `autoDetectBindings` is set
-  // (CLI `bla verify <protected> <original>`) and caller did not override.
+  let asarSidecarRuntimeHookApplied = false;
+  if (afterAudit.detectedFormat === "electron-asar") {
+    try {
+      asarSidecarRuntimeHookApplied = unpackAsarBuffer(targetBytes ?? readFileSync(absTarget)).some(
+        (member) =>
+          member.link === undefined &&
+          /\.(?:[cm]?js)$/i.test(member.relativePath) &&
+          hasAsarSidecarRuntimePreamble(Buffer.from(member.content).toString("utf8")),
+      );
+    } catch {
+      asarSidecarRuntimeHookApplied = false;
+    }
+  }
+
+  // Auto-detect on-disk sidecar entanglement when full auto-detect is enabled
+  // (CLI `bla verify <protected> <original>`) or MCP sidecar auto-detect is on,
+  // and caller did not override.
+  const autoDetectSidecar = autoDetect || options.autoDetectSidecarBindings === true;
   let effectiveSidecarEntangleEnabled = options.sidecarEntangleEnabled === true;
-  if (autoDetect && options.sidecarEntangleEnabled === undefined && targetBytes) {
+  if (autoDetectSidecar && options.sidecarEntangleEnabled === undefined && targetBytes) {
     try {
       const fmt = afterAudit.detectedFormat;
       if (fmt === "javascript" || fmt === "typescript") {
@@ -576,6 +722,8 @@ export function verifyTarget(
         ) {
           effectiveSidecarEntangleEnabled = true;
         }
+      } else if (fmt === "electron-asar") {
+        effectiveSidecarEntangleEnabled = asarClaimsSidecarBinding(targetBytes);
       } else if (fmt === "wasm") {
         effectiveSidecarEntangleEnabled =
           wasmSidecarLoaderHookApplied ||
@@ -610,12 +758,10 @@ export function verifyTarget(
         for (const pyName of pySiblings) {
           const pyPath = join(selfDir, pyName);
           try {
-            if (statSync(pyPath).size > 1024 * 1024) continue;
-            const pyText = readFileSync(pyPath, "latin1");
-            const sidecarMatch = pyText.match(/_sc_sidecars_[0-9a-f]{8}\s*=\s*(\[[^\n]+\])/);
-            if (!sidecarMatch || !pyText.includes("integrity binding mismatch")) continue;
-            const list = JSON.parse(sidecarMatch[1]!) as unknown;
-            if (Array.isArray(list) && list.includes(selfBase)) {
+            const read = readBoundedRegularFile(pyPath, MAX_PY_SIBLING_SOURCE_BYTES);
+            if (read.kind !== "ok") continue;
+            const pyText = read.bytes.toString("latin1");
+            if (pythonSiblingDeclaresSidecar(pyText, selfBase)) {
               effectiveSidecarEntangleEnabled = true;
               break;
             }
@@ -632,7 +778,7 @@ export function verifyTarget(
   if (
     targetBytes &&
     (options.sidecarEntangleEnabled === true ||
-      (autoDetect && options.sidecarEntangleEnabled === undefined))
+      (autoDetectSidecar && options.sidecarEntangleEnabled === undefined))
   ) {
     const siblingCheck = verifyBoundSidecarsOffline(
       absTarget,
@@ -725,6 +871,7 @@ export function verifyTarget(
       : {}),
     ...(sqliteTrapMode !== undefined ? { sqliteTrapMode } : {}),
     selfSealEnabled: effectiveSelfSealEnabled,
+    browserSelfSealEnabled: effectiveBrowserSelfSealEnabled,
     sidecarEntangleEnabled: effectiveSidecarEntangleEnabled,
     wasmExportRenameApplied: effectiveWasmExportRenameApplied,
     numericTemplateLeakKnown: options.numericTemplateLeakKnown === true,
@@ -737,6 +884,7 @@ export function verifyTarget(
     ...(ggufSidecarLoaderHookApplied ? { ggufSidecarLoaderHookApplied: true } : {}),
     ...(safetensorsSidecarLoaderHookApplied ? { safetensorsSidecarLoaderHookApplied: true } : {}),
     ...(sqliteSidecarLoaderHookApplied ? { sqliteSidecarLoaderHookApplied: true } : {}),
+    ...(asarSidecarRuntimeHookApplied ? { asarSidecarRuntimeHookApplied: true } : {}),
   });
 
   const agentActions: VerificationAgentAction[] = [];
@@ -852,4 +1000,28 @@ export function verifyTarget(
       clientProtected: afterAudit.protectionStatus === "BLA_PROTECTED",
     }),
   };
+}
+
+/** Upper bound on the `_sc_sidecars` JSON list a Python sibling may declare. */
+const MAX_PY_SIBLING_SIDECAR_ITEMS = 4096;
+
+/**
+ * True when a Python sibling binds `selfBase` in its `_sc_sidecars_<8hex>` list.
+ * The list is parsed out of repository-controlled text, so it is bounded before
+ * use and a malformed one is treated as "no binding" rather than throwing.
+ */
+export function pythonSiblingDeclaresSidecar(pyText: string, selfBase: string): boolean {
+  const sidecarMatch = pyText.match(/_sc_sidecars_[0-9a-f]{8}\s*=\s*(\[[^\n]+\])/);
+  if (!sidecarMatch || !pyText.includes("integrity binding mismatch")) return false;
+  let list: unknown;
+  try {
+    list = JSON.parse(sidecarMatch[1]!);
+  } catch {
+    return false;
+  }
+  return (
+    Array.isArray(list) &&
+    list.length <= MAX_PY_SIBLING_SIDECAR_ITEMS &&
+    list.includes(selfBase)
+  );
 }

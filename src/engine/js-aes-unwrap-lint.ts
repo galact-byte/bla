@@ -15,8 +15,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { withoutKnownBlaOutputs } from "../core/output-registry.js";
 
 export const JS_AES_UNWRAP_SCHEMA = "bla-js-aes-unwrap-lint/v1" as const;
@@ -25,7 +25,8 @@ export type JsAesUnwrapFindingId =
   | "js-aes-wrap-key-material"
   | "js-aes-create-cipheriv"
   | "js-aes-fixed-sealed-hdr"
-  | "js-aes-sealed-blob-unwrap";
+  | "js-aes-sealed-blob-unwrap"
+  | "js-aes-walk-truncated";
 
 export type JsAesUnwrapSeverity = "warning" | "error";
 
@@ -67,7 +68,7 @@ const SKIP_DIR_NAMES = new Set([
 
 const MAX_WALK_DEPTH = 6;
 const MAX_JS_FILES = 48;
-const MAX_SCAN_CHARS = 800_000;
+export const MAX_SCAN_CHARS = 800_000;
 
 const CREATE_CIPHER_IV =
   /\bcreate(?:Decipher|Cipher)iv\b|\.create(?:Decipher|Cipher)iv\s*\(|\bsubtle\.(?:decrypt|encrypt|unwrapKey|wrapKey)\s*\(/;
@@ -262,27 +263,105 @@ export function lintJsAesUnwrapSource(
   };
 }
 
-export function lintJsAesUnwrapFile(filePath: string): JsAesUnwrapReport {
-  const abs = resolve(filePath);
-  if (!existsSync(abs)) {
-    throw new Error(`js-aes-unwrap target not found: ${abs}`);
+/**
+ * Read at most the scan window instead of materialising the whole file. The
+ * character window is applied by {@link lintJsAesUnwrapSource}, so read enough
+ * bytes to always exceed it (UTF-8 is at most 4 bytes per code point) and let
+ * that function set `truncated` — a multi-GB bundle named by an explicit path
+ * would otherwise be loaded whole before the window applied.
+ */
+export function readJsAesScanPrefix(abs: string): string {
+  const limit = MAX_SCAN_CHARS * 4 + 4;
+  const fd = openSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new Error(`js-aes-unwrap target is not a regular file: ${abs}`);
+    }
+    const length = Math.min(stats.size, limit);
+    const buf = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = readSync(fd, buf, offset, length - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return (offset === length ? buf : buf.subarray(0, offset)).toString("utf8");
+  } finally {
+    closeSync(fd);
   }
-  return lintJsAesUnwrapSource(readFileSync(abs, "utf8"), { path: abs });
 }
 
-function walkJsCandidates(dir: string, depth: number, out: string[]): void {
-  if (out.length >= MAX_JS_FILES || depth > MAX_WALK_DEPTH) return;
+export function lintJsAesUnwrapFile(filePath: string): JsAesUnwrapReport {
+  const abs = resolve(filePath);
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
+    throw new Error(`js-aes-unwrap target not found: ${abs}`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`js-aes-unwrap target is not a regular file: ${abs}`);
+  }
+  return lintJsAesUnwrapSource(readJsAesScanPrefix(abs), { path: abs });
+}
+
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds: a file cap, a depth cap or an
+ * unreadable directory each mean the inventory is incomplete, and an empty
+ * finding list must not read as a clean gate.
+ */
+function buildWalkGapReport(abs: string, notes: readonly string[]): JsAesUnwrapReport {
+  return {
+    schema: JS_AES_UNWRAP_SCHEMA,
+    path: abs,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "js-aes-walk-truncated",
+        severity: "warning",
+        summary:
+          `JS AES unwrap discovery did not lint every candidate under ${abs}; the inventory is incomplete, so an empty finding list is not a clean scan.`,
+        evidence: notes.join("; ").slice(0, 400),
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    hasWrapKeyMaterial: false,
+    hasCreateCipherIv: false,
+    hasFixedSealedHdr: false,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: JS AES unwrap discovery is incomplete (${notes.length} cut-off(s)); raise the walk limits or ` +
+      "lint the remaining files directly before treating the tree as clean.",
+  };
+}
+
+function walkJsCandidates(
+  dir: string,
+  depth: number,
+  out: string[],
+  notes: string[],
+): void {
+  if (depth > MAX_WALK_DEPTH) {
+    noteOnce(notes, `walk stopped at the depth limit (${MAX_WALK_DEPTH}) under ${dir}`);
+    return;
+  }
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    noteOnce(notes, `cannot read ${dir}: ${(error as Error).message}`);
     return;
   }
   for (const entry of entries) {
-    if (out.length >= MAX_JS_FILES) return;
+    // Collect one past the cap so the caller can prove more candidates existed.
+    if (out.length > MAX_JS_FILES) return;
     if (entry.isDirectory()) {
       if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) continue;
-      walkJsCandidates(join(dir, entry.name), depth + 1, out);
+      walkJsCandidates(join(dir, entry.name), depth + 1, out, notes);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -306,9 +385,25 @@ export function discoverAndLintJsAesUnwrap(
     return [lintJsAesUnwrapFile(abs)];
   }
   const candidates: string[] = [];
-  walkJsCandidates(abs, 0, candidates);
-  // Hardened output is decoys by design; lint what it was built from.
-  return withoutKnownBlaOutputs(candidates).map((p) => lintJsAesUnwrapFile(p));
+  const notes: string[] = [];
+  walkJsCandidates(abs, 0, candidates, notes);
+  if (candidates.length > MAX_JS_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${MAX_JS_FILES})`);
+    candidates.length = MAX_JS_FILES;
+  }
+  // Hardened output is decoys by design; lint what it was built from. A single
+  // unreadable candidate is a coverage gap to report, not a reason to abort the
+  // whole scan (an empty result must not read as a clean gate).
+  const reports: JsAesUnwrapReport[] = [];
+  for (const p of withoutKnownBlaOutputs(candidates)) {
+    try {
+      reports.push(lintJsAesUnwrapFile(p));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, p) || p}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildWalkGapReport(abs, notes));
+  return reports;
 }
 
 export function jsAesUnwrapRefuseMessage(

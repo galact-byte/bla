@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync,
-  openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync,
   type Stats,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProtectionIntensity } from "./types.js";
+import { physicalPath } from "./output-path.js";
 
 export interface BlaProjectConfig {
   readonly $schema?: string;
@@ -24,6 +25,10 @@ export interface BlaProjectConfig {
   readonly weaveDecoys?: boolean;
   /** Opt-in self-seal / sibling-module integrity binding for JS/Node (issue #40.5). Parity with CLI `--self-seal` / MCP `self_seal`. */
   readonly selfSeal?: boolean;
+  /** Opt-in browser-safe self-seal for browser bundles / renderer scripts (Wave 4b). Parity with CLI `--browser-self-seal` / MCP `browser_self_seal`. */
+  readonly browserSelfSeal?: boolean;
+  /** Browser self-seal mode (`"sync-tostring"` default, `"async-module"` for TLA-capable ESM). Parity with CLI `--browser-self-seal-mode` / MCP `browser_self_seal_mode`. */
+  readonly browserSelfSealMode?: "sync-tostring" | "async-module";
   /** Opt-in sidecar/entry entanglement strip⇒fail for JS/Python (issue #40). Parity with CLI `--sidecar-entangle` / MCP `sidecar_entangle`. */
   readonly sidecarEntangle?: boolean;
   /** Enforce Agent-First Closed-Loop: refuse hardening if source files lack verified Stage 2 surgical weave. */
@@ -77,6 +82,7 @@ export const DEFAULT_BLA_CONFIG: BlaProjectConfig = Object.freeze({
   minDefenseScore: 90,
   weaveDecoys: false,
   selfSeal: false,
+  browserSelfSeal: false,
   sidecarEntangle: false,
 });
 
@@ -101,6 +107,7 @@ const BOOLEAN_CONFIG_KEYS = [
   "honeySourceMaps",
   "weaveDecoys",
   "selfSeal",
+  "browserSelfSeal",
   "sidecarEntangle",
   "requireAgentWeave",
   "sqliteEvalTrap",
@@ -142,6 +149,15 @@ export function validateBlaConfigShape(value: unknown, source: string): BlaProje
     }
   }
   if (
+    obj.browserSelfSealMode !== undefined &&
+    obj.browserSelfSealMode !== "sync-tostring" &&
+    obj.browserSelfSealMode !== "async-module"
+  ) {
+    throw new Error(
+      `Invalid BLA config at ${source}: 'browserSelfSealMode' must be one of sync-tostring, async-module`,
+    );
+  }
+  if (
     obj.minDefenseScore !== undefined &&
     (typeof obj.minDefenseScore !== "number" ||
       !Number.isFinite(obj.minDefenseScore) ||
@@ -164,6 +180,81 @@ export function validateBlaConfigShape(value: unknown, source: string): BlaProje
     throw new Error(`Invalid BLA config at ${source}: 'exclude' must be an array of strings`);
   }
   return obj as BlaProjectConfig;
+}
+
+/**
+ * A project config travels with the repository, so its `output` is untrusted:
+ * `bla protect` / `bla defend` treat it as the destination for the hardened
+ * artifact (and its manifest). An absolute path or a `..` escape would let a
+ * cloned repository overwrite any file the operator can write — including shell
+ * profiles and other applications' configs — with the hardened bytes, so only a
+ * destination inside the config's own directory is accepted.
+ *
+ * An explicit `--output` on the command line is operator intent, not repository
+ * content, and is deliberately left unconstrained here.
+ */
+/**
+ * Physical containment, companion to the lexical checks below: an in-tree
+ * junction/symlink (`escape -> /outside`) makes a destination read as
+ * lexically inside while it physically lands outside. Compare the
+ * realpath-resolved ancestor chains instead; `physicalPath` resolves the
+ * existing prefix and appends the not-yet-created suffix unchanged.
+ */
+function escapesProjectPhysically(root: string, target: string): boolean {
+  const rel = relative(physicalPath(root), physicalPath(target));
+  return isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`);
+}
+
+function assertConfigOutputStaysInProject(
+  config: BlaProjectConfig,
+  configDir: string,
+  source: string,
+): void {
+  const output = config.output;
+  if (output === undefined) return;
+  const root = resolve(configDir);
+  const rel = relative(root, resolve(root, output));
+  if (
+    rel === "" ||
+    isAbsolute(rel) ||
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    escapesProjectPhysically(root, resolve(root, output))
+  ) {
+    throw new Error(
+      `Invalid BLA config at ${source}: 'output' must stay inside ${root} (got '${output}'). ` +
+        "Pass --output on the command line to write somewhere else.",
+    );
+  }
+}
+
+/**
+ * Mirror of the output check for the sibling role: `input` becomes the target
+ * of `protect` / `defend` / `audit` / `lint` / `harden` when no positional is
+ * given, so a config that travels with the clone must not point BLA outside its
+ * own directory. Passing the target on the command line is the explicit escape
+ * hatch, exactly like `--output` above.
+ */
+function assertConfigInputStaysInProject(
+  config: BlaProjectConfig,
+  configDir: string,
+  source: string,
+): void {
+  const input = config.input;
+  if (input === undefined) return;
+  const root = resolve(configDir);
+  const rel = relative(root, resolve(root, input));
+  if (
+    isAbsolute(rel) ||
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    escapesProjectPhysically(root, resolve(root, input))
+  ) {
+    throw new Error(
+      `Invalid BLA config at ${source}: 'input' must stay inside ${root} (got '${input}'). ` +
+        "Pass the target path on the command line to read somewhere else.",
+    );
+  }
 }
 
 function configFileStats(path: string): Stats | undefined {
@@ -189,7 +280,30 @@ function readConfigFile(path: string, expected = configFileStats(path)): BlaProj
     if (stats.size > MAX_CONFIG_BYTES) {
       throw new Error(`file is ${stats.size} bytes (limit ${MAX_CONFIG_BYTES})`);
     }
-    return validateBlaConfigShape(JSON.parse(readFileSync(fd, "utf8")), path);
+    // Read exactly the size the descriptor reported, not to EOF: `readFileSync`
+    // reads to EOF, so a config that grows between the fstat cap check and the
+    // read was read in full anyway. Re-fstat after the read and require the
+    // descriptor to still be the file the pre-open `lstat` and this `fstat`
+    // checked (mirroring the pinned-key and manifest readers), so a config
+    // swapped or resized in that window is refused instead of parsed.
+    const buffer = Buffer.allocUnsafe(stats.size);
+    let length = 0;
+    while (length < stats.size) {
+      const chunk = readSync(fd, buffer, length, stats.size - length, length);
+      if (chunk <= 0) break;
+      length += chunk;
+    }
+    const after = fstatSync(fd);
+    if (
+      length !== stats.size ||
+      after.size !== stats.size ||
+      after.mtimeMs !== stats.mtimeMs ||
+      after.ctimeMs !== stats.ctimeMs ||
+      !isSameConfigFile(expected, after)
+    ) {
+      throw new Error(`BLA config changed while it was being read: ${path}`);
+    }
+    return validateBlaConfigShape(JSON.parse(buffer.subarray(0, length).toString("utf8")), path);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.startsWith("Invalid BLA config")) throw err;
@@ -203,8 +317,12 @@ export function generateProjectSeed(): string {
   return `bla-${randomBytes(16).toString("hex")}`;
 }
 
-function isUsableSeed(seed: unknown): seed is string {
-  return typeof seed === "string" && seed.length > 0 && !LEGACY_FIXED_SEEDS.has(seed);
+export function isUsableSeed(seed: unknown): seed is string {
+  return (
+    typeof seed === "string" &&
+    seed.trim().length > 0 &&
+    !LEGACY_FIXED_SEEDS.has(seed)
+  );
 }
 
 /**
@@ -220,6 +338,8 @@ export function loadBlaConfig(
   if (explicitConfigPath) {
     const absExplicit = resolve(root, explicitConfigPath);
     const parsed = readConfigFile(absExplicit);
+    assertConfigOutputStaysInProject(parsed, dirname(absExplicit), absExplicit);
+    assertConfigInputStaysInProject(parsed, dirname(absExplicit), absExplicit);
     return {
       config: { ...DEFAULT_BLA_CONFIG, ...parsed },
       sourcePath: absExplicit,
@@ -231,6 +351,8 @@ export function loadBlaConfig(
     const stats = configFileStats(candidate);
     if (stats) {
       const parsed = readConfigFile(candidate, stats);
+      assertConfigOutputStaysInProject(parsed, root, candidate);
+      assertConfigInputStaysInProject(parsed, root, candidate);
       return {
         config: { ...DEFAULT_BLA_CONFIG, ...parsed },
         sourcePath: candidate,
@@ -251,6 +373,8 @@ export function loadBlaConfig(
       };
       if (pkg.bla !== undefined && pkg.bla !== null) {
         const parsed = validateBlaConfigShape(pkg.bla, `${pkgPath} (bla field)`);
+        assertConfigOutputStaysInProject(parsed, root, `${pkgPath} (bla field)`);
+        assertConfigInputStaysInProject(parsed, root, `${pkgPath} (bla field)`);
         return {
           config: { ...DEFAULT_BLA_CONFIG, ...parsed },
           sourcePath: pkgPath,

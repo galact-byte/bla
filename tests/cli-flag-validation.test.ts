@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { parseCliArgs, runCli, shouldSetProcessExitCode } from "../src/cli.js";
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("CLI flag validation", () => {
   it("rejects out-of-range --fail-under values", () => {
@@ -86,6 +94,65 @@ describe("CLI flag validation", () => {
     // harden and defend do implement the manifest stage.
     expect(parseCliArgs(["harden", "./dist", "--manifest"]).argErrors).toEqual([]);
     expect(parseCliArgs(["defend", "./dist", "--manifest"]).argErrors).toEqual([]);
+  });
+
+  it("rejects --dry-run on defend/protect, which would write the artifact anyway", async () => {
+    for (const argv of [
+      ["defend", "x.js", "--dry-run"],
+      ["protect", "x.js", "--dry-run", "--json"],
+      ["init", ".", "--dry-run"],
+      ["emit-headers", "--dry-run", "-o", "out.h"],
+      ["audit", "x.js", "--dry-run", "-o", "audit.json"],
+      ["inspect-release", "x.js", "--dry-run", "-o", "inspect.json"],
+    ]) {
+      expect(parseCliArgs(argv).argErrors.join(" ")).toMatch(
+        /--dry-run is not implemented for '.*' and would still write/,
+      );
+    }
+
+    // runCli refuses before the engine runs, so a "preview" cannot create a file.
+    await expect(runCli(["defend", "x.js", "--dry-run"])).resolves.toBe(1);
+
+    // Same shape for the other writing subcommands: refuse before any write.
+    const dryRunDir = mkdtempSync(join(tmpdir(), "bla-cli-dry-run-"));
+    tempDirs.push(dryRunDir);
+    await expect(runCli(["init", dryRunDir, "--dry-run"])).resolves.toBe(1);
+    expect(existsSync(join(dryRunDir, "bla.config.json"))).toBe(false);
+
+    const headerOut = join(dryRunDir, "out.h");
+    await expect(runCli(["emit-headers", "--dry-run", "-o", headerOut])).resolves.toBe(1);
+    expect(existsSync(headerOut)).toBe(false);
+
+    const auditOut = join(dryRunDir, "audit.json");
+    await expect(runCli(["audit", "x.js", "--dry-run", "-o", auditOut])).resolves.toBe(1);
+    expect(existsSync(auditOut)).toBe(false);
+
+    const inspectOut = join(dryRunDir, "inspect.json");
+    await expect(runCli(["inspect-release", "x.js", "--dry-run", "-o", inspectOut])).resolves.toBe(1);
+    expect(existsSync(inspectOut)).toBe(false);
+
+    // Without -o, emit-headers/audit/inspect-release only print, so a preview flag is harmless there.
+    expect(parseCliArgs(["emit-headers", "--dry-run"]).argErrors).toEqual([]);
+
+    // Commands that implement a preview still accept it.
+    for (const argv of [
+      ["harden", "./dist", "--dry-run"],
+      ["harden", "./dist", "--restore", "--dry-run"],
+      ["setup", "--dry-run"],
+      ["uninstall", "--dry-run"],
+    ]) {
+      expect(parseCliArgs(argv).argErrors).toEqual([]);
+    }
+
+    // Read-only commands keep accepting it without -o: nothing is written either way.
+    for (const argv of [
+      ["audit", "x.js", "--dry-run"],
+      ["inspect-release", "x.js", "--dry-run"],
+      ["verify", "x.js", "--dry-run"],
+      ["lint", ".", "--dry-run"],
+    ]) {
+      expect(parseCliArgs(argv).argErrors).toEqual([]);
+    }
   });
 
   it("accepts --flag=value spellings for every value flag", () => {

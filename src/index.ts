@@ -137,9 +137,12 @@ export {
   inspectNativeBinary,
   protectNativeBinary,
   detectNativeEofAppendHazard,
+  detectNativePacker,
+  detectNativePackerInFile,
   buildDecoyRustAuditablePayload,
   type Elf64LayoutSummary,
   type NativeEofAppendHazard,
+  type NativePackerSignature,
 } from "./shields/formats/native.js";
 export {
   BUN_TRAILER,
@@ -253,8 +256,13 @@ export {
   discoverHardenableArtifacts,
   discoverHardenTargets,
   hardenProject,
+  hardenProjectAsync,
   formatHardenProjectReport,
   BLA_BUILD_OUTPUT_DIR_NAMES,
+  DEFAULT_SMOKE_TIMEOUT_MS,
+  MAX_SMOKE_TIMEOUT_MS,
+  parseSmokeCommand,
+  type HardenProjectOptions,
   type HardenProjectReport,
   type HardenProgressEvent,
   type HardenProgressPhase,
@@ -263,6 +271,11 @@ export {
   type HardenDiscoveryResult,
   type AgentWeaveAssessment,
 } from "./engine/harden.js";
+export {
+  runSmokeCommand,
+  runSmokeGateWithRollback,
+  resolveSmokeTimeoutMs,
+} from "./engine/harden-apply.js";
 export {
   computeHardenRunId,
   computeArtifactRunId,
@@ -305,6 +318,7 @@ export * from "./shields/formats/apple-plist.js";
 export * from "./shields/formats/dotnet-managed.js";
 export * from "./shields/formats/jvm-bytecode.js";
 export * from "./core/config.js";
+export * from "./core/js-string-literal.js";
 export {
   withLlmDirectives,
   areLlmDirectivesEnabled,
@@ -629,6 +643,13 @@ export {
   esmStaticImportsAreNodeBuiltinsOnly,
   detectWasmJsLoaderCarrier,
   type WasmJsLoaderCarrier,
+  isBrowserWasmJsLoaderFilename,
+  isSafeBrowserWasmJsLoader,
+  selectBrowserWasmJsLoader,
+  discoverBrowserWasmJsLoader,
+  detectBrowserWasmLoaderCarrier,
+  type BrowserWasmJsLoaderCarrier,
+  type BrowserWasmJsLoaderCandidate,
   entangleBunEntryWithSidecars,
   entangleAsarEntryWithSidecars,
   entangleAsarMainJsWithSidecars,
@@ -735,6 +756,13 @@ export {
   type DexSidecarVerifyOptions,
   type DexSidecarVerifyResult,
 } from "./shields/runtime/sidecar-entangle.js";
+export {
+  generateSidecarWasmBrowserLoaderSnippet,
+  entangleWasmBrowserLoaderWithSidecars,
+  type BrowserWasmLoaderCarrier,
+  type SidecarWasmBrowserLoaderInjectOptions,
+  type SidecarWasmBrowserLoaderInjectResult,
+} from "./shields/runtime/wasm-browser-sidecar-loader.js";
 
 export {
   recommendOpaqueSeedBinding,

@@ -198,10 +198,14 @@ function readUleb128(buf: Buffer, offset: number): { value: number; next: number
   let i = offset;
   while (i < buf.length) {
     const b = buf[i++]!;
+    // A u32 uleb128 is at most five bytes and the fifth may only carry bits
+    // 28..31. JavaScript shifts are taken mod 32, so folding a sixth byte (or a
+    // fifth byte with bits 4..6 set) silently wraps the value instead of failing
+    // — a crafted count then decodes to a number the file never declared.
+    if (shift === 28 && ((b & 0x80) !== 0 || (b & 0x70) !== 0)) fail("uleb128 overflow");
     value |= (b & 0x7f) << shift;
     if ((b & 0x80) === 0) return { value: value >>> 0, next: i };
     shift += 7;
-    if (shift > 35) fail("uleb128 overflow");
   }
   fail("truncated uleb128");
 }
@@ -214,6 +218,17 @@ function readSleb128(buf: Buffer, offset: number): { value: number; next: number
   do {
     if (i >= buf.length) fail("truncated sleb128");
     b = buf[i++]!;
+    // A 32-bit sleb128 is at most five bytes and the fifth may only carry bits
+    // 28..31: continuation clear, and bits 4..6 all zero or all one (the sign
+    // extension of bit 3). Falling through folded bits 4..6 away, so a crafted
+    // catch-handler size decoded to a number the file never declared. The
+    // unsigned sibling got this guard in #481; this is the signed half.
+    if (
+      shift === 28 &&
+      ((b & 0x80) !== 0 || ((b & 0x70) !== 0 && (b & 0x70) !== 0x70))
+    ) {
+      fail("sleb128 overflow");
+    }
     value |= (b & 0x7f) << shift;
     shift += 7;
     if (shift > 35) fail("sleb128 overflow");
@@ -278,7 +293,15 @@ export function decodeMutf8(bytes: Buffer): string {
       fail("invalid MUTF-8 lead byte");
     }
   }
-  return String.fromCharCode(...units);
+  // A DEX `string_data_item` carries a 32-bit length, and an obfuscated app
+  // routinely packs a large blob into one constant. Spreading the whole array
+  // exceeds V8's argument limit (~64k) and throws, which `parseDexLayout` then
+  // reports as an unreadable container. Decode in chunks, as `python.ts` does.
+  let text = "";
+  for (let offset = 0; offset < units.length; offset += 0x2000) {
+    text += String.fromCharCode(...units.slice(offset, offset + 0x2000));
+  }
+  return text;
 }
 
 export function utf16SizeOf(text: string): number {
@@ -366,6 +389,12 @@ export function dexChecksumsValid(file: Buffer): boolean {
 
 function readStringData(buf: Buffer, offset: number): DexStringItem {
   const utf16 = readUleb128(buf, offset);
+  // MUTF-8 uses at most 3 bytes per UTF-16 unit, so a declared length whose
+  // minimum byte span runs past the buffer is malformed regardless of what
+  // a scan-to-NUL would find. Refuse it before scanning/decoding the run.
+  if (utf16.value > buf.length - utf16.next) {
+    fail("string_data utf16_size exceeds the remaining buffer");
+  }
   let end = utf16.next;
   while (end < buf.length && buf[end] !== 0) end += 1;
   if (end >= buf.length) fail("unterminated string_data");
@@ -723,7 +752,27 @@ export function parseDexLayout(bytes: Uint8Array): DexLayout | null {
       (at) => buf.readUInt32LE(at),
       "string_ids",
     );
-    const strings = stringOffs.map((off) => readStringData(buf, off));
+    const decodedStrings = new Map<number, DexStringItem>();
+    // A legitimate pool has non-overlapping runs, so its aggregate decoded bytes
+    // are at most the file size; 2× plus one 64 KiB slack admits that and still
+    // rejects the overlapping-run amplification long before it can OOM.
+    const stringPoolBudget = buf.length * 2 + 64 * 1024;
+    let decodedStringBytes = 0;
+    const strings = stringOffs.map((off) => {
+      // `string_ids` are offsets, so two ids may point into the same run (or
+      // into one long run at adjacent offsets). Copying per id made a 32 KiB
+      // crafted DEX cost ~64 MiB of buffers (len²/16); share one decode per
+      // offset and bound the aggregate like the archive / asar admission caps.
+      const cached = decodedStrings.get(off);
+      if (cached !== undefined) return cached;
+      const item = readStringData(buf, off);
+      decodedStringBytes += item.raw.length;
+      if (decodedStringBytes > stringPoolBudget) {
+        fail(`string_data pool exceeds the ${stringPoolBudget}-byte budget`);
+      }
+      decodedStrings.set(off, item);
+      return item;
+    });
     // Do not reject an unsorted pool: some emitted fixtures (and a few
     // toolchains) skip the official sort. Rebuilding preserves existing
     // order so string indices — and therefore bytecode — stay stable.
@@ -994,7 +1043,12 @@ export function rebuildDex(layout: DexLayout, options: RebuildDexOptions = {}): 
     } satisfies DexStringItem;
   });
   const strings: DexStringItem[] = [...kept, ...appended];
+  const seenAppended = new Set<string>();
   for (const extra of appended) {
+    if (seenAppended.has(extra.text)) {
+      throw new Error("duplicate appended DEX sidecar string");
+    }
+    seenAppended.add(extra.text);
     if (kept.some((s) => compareDexUtf16(s.text, extra.text) >= 0)) {
       throw new Error("appended DEX sidecar string must sort after every existing pool entry");
     }
@@ -1099,6 +1153,7 @@ export function rebuildDex(layout: DexLayout, options: RebuildDexOptions = {}): 
 
   let remap: (off: number) => number = (off) => off;
   let assigned = assign(remap);
+  let converged = false;
   for (let iter = 0; iter < 8; iter++) {
     const offsets = assigned.offsets;
     remap = (off: number): number => {
@@ -1121,7 +1176,13 @@ export function rebuildDex(layout: DexLayout, options: RebuildDexOptions = {}): 
       }
     }
     assigned = nextAssigned;
-    if (same) break;
+    if (same) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) {
+    throw new Error("DEX rebuild offset layout did not converge after 8 iterations");
   }
 
   const { offsets, mapOff, dataOff } = assigned;
@@ -1135,13 +1196,18 @@ export function rebuildDex(layout: DexLayout, options: RebuildDexOptions = {}): 
         cursor += pad;
       }
     }
-    const at = offsets.get(item.key)!;
-    if (at !== cursor) {
-      // Should not happen after the align loop above matches assign().
-      if (at > cursor) {
-        dataChunks.push({ offset: cursor, bytes: Buffer.alloc(at - cursor, 0) });
-        cursor = at;
-      }
+    const at = offsets.get(item.key);
+    if (at === undefined) {
+      throw new Error(`DEX rebuild lost offset for ${item.key}`);
+    }
+    if (at < cursor) {
+      throw new Error(
+        `DEX rebuild placement overlap for ${item.key}: offset ${at} is before cursor ${cursor}`,
+      );
+    }
+    if (at > cursor) {
+      dataChunks.push({ offset: cursor, bytes: Buffer.alloc(at - cursor, 0) });
+      cursor = at;
     }
     const bytes = item.bytes(remap);
     dataChunks.push({ offset: at, bytes });

@@ -17,9 +17,10 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import type { Dirent } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { walkBounded } from "../core/walk.js";
+import { findSiblingSealSidecars } from "./seal-commitment-lint.js";
 import { extractWasmDataPayloads } from "./wasm-xor-mask-sidecar-lint.js";
 import { withoutKnownBlaOutputs } from "../core/output-registry.js";
 
@@ -28,7 +29,8 @@ export const WASM_SEAL_XOR_KNOWN_PLAINTEXT_SCHEMA =
 
 export type WasmSealXorKnownPlaintextFindingId =
   | "wasm-seal-xor-known-plaintext"
-  | "wasm-seal-revision-mask-oracle";
+  | "wasm-seal-revision-mask-oracle"
+  | "wasm-seal-xor-discovery-truncated";
 
 export type WasmSealXorKnownPlaintextSeverity = "warning" | "error";
 
@@ -72,6 +74,33 @@ const SKIP_DIR_NAMES = new Set([
 const MAX_WALK_DEPTH = 6;
 const MAX_WASM_FILES = 32;
 const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Bounded read for the explicit-file path. The discovery walk already caps at
+ * `MAX_SCAN_BYTES`, but `lintWasmSealXorKnownPlaintextFile` read the whole file
+ * first, so naming a multi-GB `.wasm` in an MCP call forced the allocation the
+ * scan window was meant to avoid.
+ */
+function readWasmScanPrefix(abs: string): { buf: Buffer; truncated: boolean } {
+  const fd = openSync(abs, "r");
+  try {
+    const stats = fstatSync(fd);
+    const length = Math.min(stats.size, MAX_SCAN_BYTES);
+    const buf = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = readSync(fd, buf, offset, length - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return {
+      buf: offset === length ? buf : buf.subarray(0, offset),
+      truncated: stats.size > MAX_SCAN_BYTES,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
 const MASK_LEN = 32;
 const COMMIT_OFF = 8;
 const CLEN_OFF = 40;
@@ -168,18 +197,41 @@ export function looksLikeSealRevisionKnownPlaintextPack(
   return { ok: true, rounds, clen, salt };
 }
 
-export function resolveSiblingSealPath(wasmPath: string, explicit?: string): string | null {
+/**
+ * Every sibling seal the known-plaintext lint may use, in preference order.
+ * A single preferred name can be shadowed by a decoy (or a seal without a
+ * revision), so the file-level lint must try all of them instead of stopping
+ * at the first existing path.
+ */
+function listSiblingSealCandidates(wasmPath: string, explicit?: string): string[] {
+  const add = (out: string[], seen: Set<string>, p: string): void => {
+    if (seen.has(p)) return;
+    if (!existsSync(p) || !statSync(p).isFile()) return;
+    seen.add(p);
+    out.push(p);
+  };
+  const out: string[] = [];
+  const seen = new Set<string>();
   if (explicit) {
-    const abs = resolve(explicit);
-    return existsSync(abs) && statSync(abs).isFile() ? abs : null;
+    add(out, seen, resolve(explicit));
+    return out;
   }
+  // RF-02: use the seal-commitment gate's own discovery so the two lints can
+  // never disagree about which sibling seals exist (`entitlement-seal.json`,
+  // `license-seal.json`, `*.seal.json`, ...). Deterministic preference keeps
+  // the historical order for the classic names, then falls back to sorted hits.
   const dir = dirname(resolve(wasmPath));
-  const candidates = ["seal.json", "bla-seal.json", ".bla-seal.json"];
-  for (const name of candidates) {
-    const p = join(dir, name);
-    if (existsSync(p) && statSync(p).isFile()) return p;
+  for (const name of ["seal.json", "bla-seal.json", ".bla-seal.json"]) {
+    add(out, seen, join(dir, name));
   }
-  return null;
+  for (const sibling of [...findSiblingSealSidecars(dir)].sort()) {
+    add(out, seen, sibling);
+  }
+  return out;
+}
+
+export function resolveSiblingSealPath(wasmPath: string, explicit?: string): string | null {
+  return listSiblingSealCandidates(wasmPath, explicit)[0] ?? null;
 }
 
 export function lintWasmSealXorKnownPlaintextBuffer(
@@ -188,18 +240,43 @@ export function lintWasmSealXorKnownPlaintextBuffer(
     readonly path?: string;
     readonly sealPath?: string | null;
     readonly sealRaw?: string | null;
+    readonly truncated?: boolean;
   } = {},
 ): WasmSealXorKnownPlaintextReport {
   const pathLabel = options.path ?? "<memory>";
   const sha256Prefix = createHash("sha256").update(buffer).digest("hex").slice(0, 12);
   const sealPath = options.sealPath ?? null;
   let sealRaw = options.sealRaw ?? null;
-  if (!sealRaw && sealPath && existsSync(sealPath)) {
+  let sealOversized = false;
+  let sealUnreadable = false;
+  if (!sealRaw && sealPath) {
     try {
-      sealRaw = readFileSync(sealPath, "utf8");
-    } catch {
-      sealRaw = null;
+      const st = statSync(sealPath);
+      if (st.isFile() && st.size <= MAX_SCAN_BYTES) {
+        sealRaw = readFileSync(sealPath, "utf8");
+      } else {
+        sealOversized = true;
+      }
+    } catch (error) {
+      // ENOENT is a missing seal (skip cleanly). Any other stat/read failure
+      // (EACCES, ELOOP, I/O) means a requested seal was not inspected; report
+      // it as truncated instead of returning the same clean skip as no seal.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") sealUnreadable = true;
     }
+  }
+  if (sealOversized || sealUnreadable) {
+    return {
+      ...emptyReport(
+        pathLabel,
+        sealPath,
+        sha256Prefix,
+        sealUnreadable
+          ? `seal.json could not be read; the seal XOR known-plaintext lint did not run.`
+          : `seal.json is larger than ${MAX_SCAN_BYTES} bytes, so it was not read; the seal XOR known-plaintext lint did not run.`,
+      ),
+      truncated: true,
+    };
   }
   if (!sealRaw) {
     return emptyReport(
@@ -231,14 +308,17 @@ export function lintWasmSealXorKnownPlaintextBuffer(
   // An oversized module is still linted over the window instead of skipped, so
   // a caller that already holds the bytes never gets an empty report that reads
   // like a clean scan.
-  const truncated = buffer.length > MAX_SCAN_BYTES;
+  const truncated = options.truncated === true || buffer.length > MAX_SCAN_BYTES;
   const scanned = truncated ? buffer.subarray(0, MAX_SCAN_BYTES) : buffer;
 
   const findings: WasmSealXorKnownPlaintextFinding[] = [];
   const payloads = extractWasmDataPayloads(scanned);
   for (const { memOff, payload } of payloads) {
-    const bases = [0];
-    if (payload.length > 256) bases.push(64, 128, 256);
+    // RF-02: stepped bases across the payload (same coverage rule as the
+    // XOR-mask lint). The known-plaintext recognizer (mask consistency +
+    // header shape) stays the precision gate.
+    const bases: number[] = [0];
+    for (let b = 16; b + HEADER < payload.length; b += 16) bases.push(b);
     for (const base of bases) {
       if (base + HEADER >= payload.length) continue;
       const hit = looksLikeSealRevisionKnownPlaintextPack(payload, commit, base);
@@ -286,12 +366,55 @@ export function lintWasmSealXorKnownPlaintextFile(
   sealPathExplicit?: string,
 ): WasmSealXorKnownPlaintextReport {
   const abs = resolve(wasmPath);
-  if (!existsSync(abs) || !statSync(abs).isFile()) {
-    return emptyReport(abs, null, "000000000000", `File not found: ${abs}`);
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
+    throw new Error(`wasm-seal-xor-known-plaintext target not found: ${abs}`);
   }
-  const sealPath = resolveSiblingSealPath(abs, sealPathExplicit);
-  const buf = readFileSync(abs);
-  return lintWasmSealXorKnownPlaintextBuffer(buf, { path: abs, sealPath });
+  if (!stats.isFile()) {
+    throw new Error(`wasm-seal-xor-known-plaintext target is not a regular file: ${abs}`);
+  }
+  const { buf, truncated } = readWasmScanPrefix(abs);
+  const sealPaths = listSiblingSealCandidates(abs, sealPathExplicit);
+  if (sealPaths.length === 0) {
+    if (sealPathExplicit) {
+      // An explicit `seal_path` that is missing or not a regular file means
+      // the requested scan could not run; say so with `truncated` instead of
+      // returning the same clean-looking skip as a module with no seal.json.
+      const explicitAbs = resolve(sealPathExplicit);
+      const advice = !existsSync(explicitAbs)
+        ? `Explicit seal file not found: ${explicitAbs} — seal XOR known-plaintext lint did not run.`
+        : `Explicit seal path is not a regular file: ${explicitAbs} — seal XOR known-plaintext lint did not run.`;
+      return {
+        ...emptyReport(
+          abs,
+          explicitAbs,
+          createHash("sha256").update(buf).digest("hex").slice(0, 12),
+          advice,
+        ),
+        truncated: true,
+      };
+    }
+    return lintWasmSealXorKnownPlaintextBuffer(buf, {
+      path: abs,
+      sealPath: null,
+      ...(truncated ? { truncated: true } : {}),
+    });
+  }
+  const reports = sealPaths.map((sealPath) =>
+    lintWasmSealXorKnownPlaintextBuffer(buf, {
+      path: abs,
+      sealPath,
+      ...(truncated ? { truncated: true } : {}),
+    }),
+  );
+  // A finding on any sibling seal is the result. Otherwise keep a scan gap or
+  // a seal that actually carried a revision over a decoy with no revision.
+  return (
+    reports.find((report) => report.findings.length > 0) ??
+    reports.find((report) => report.truncated === true) ??
+    reports.find((report) => report.revisionPrefix !== null) ??
+    reports[0]!
+  );
 }
 
 export function intensityEnforcesWasmSealXorKnownPlaintextRefusal(
@@ -309,34 +432,84 @@ export function wasmSealXorKnownPlaintextRefuseMessage(
   return `BLA refused bankrupt/maximum protect of ${p}: WASM seal.revision XOR known-plaintext entitlement pack (${ids || "exposed"}). Pass allowWasmSealXorKnownPlaintext / --allow-wasm-seal-xor-known-plaintext / allow_wasm_seal_xor_known_plaintext to override. Prefer one-way mask KDFs and keep public digests out of masked plaintext (red/blue round-7).`;
 }
 
-function walkWasmFiles(root: string, out: string[], depth: number): void {
-  if (out.length >= MAX_WASM_FILES || depth > MAX_WALK_DEPTH) return;
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(root, { withFileTypes: true });
-  } catch {
-    return;
+function noteOnce(notes: string[], note: string): void {
+  if (!notes.includes(note)) notes.push(note);
+}
+
+/**
+ * Discovery must stay honest about its own bounds. A file-count cap, a depth
+ * cap, an oversized module or an unreadable directory each mean the inventory
+ * is incomplete, and an empty finding list must not read as a clean scan.
+ */
+function walkWasmFiles(root: string, notes: string[]): string[] {
+  const walked = walkBounded(root, {
+    maxDepth: MAX_WALK_DEPTH,
+    maxFiles: MAX_WASM_FILES + 1,
+    skipDirs: SKIP_DIR_NAMES,
+    skipHiddenDirs: true,
+    sortEntries: true,
+    onError: (path, error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      noteOnce(
+        notes,
+        code === "EMAXDEPTH"
+          ? `walk stopped at the depth limit (${MAX_WALK_DEPTH}) under ${path}`
+          : `cannot read ${path}: ${error.message}`,
+      );
+    },
+    accept: (full, name) => {
+      // Hidden files and the sibling skip-list stay out of the lint, exactly
+      // like the previous custom walker.
+      if (name.startsWith(".") || SKIP_DIR_NAMES.has(name)) return false;
+      if (!/\.wasm$/i.test(name)) return false;
+      try {
+        if (statSync(full).size > MAX_SCAN_BYTES) {
+          noteOnce(notes, `${name} is larger than ${MAX_SCAN_BYTES} bytes and was not linted`);
+          return false;
+        }
+      } catch (error) {
+        noteOnce(notes, `cannot stat ${full}: ${(error as Error).message}`);
+        return false;
+      }
+      return true;
+    },
+  });
+  if (walked.length > MAX_WASM_FILES) {
+    noteOnce(notes, `walk stopped at the file limit (${MAX_WASM_FILES})`);
+    return walked.slice(0, MAX_WASM_FILES);
   }
-  for (const entry of entries) {
-    if (out.length >= MAX_WASM_FILES) return;
-    // Same posture as the sibling wasm lints: never descend symlinked
-    // directories (Dirent.isDirectory() is false for links), and skip hidden
-    // directories so a planted tree cannot pull the lint outside its root.
-    if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) continue;
-    const full = join(root, entry.name);
-    if (entry.isDirectory()) {
-      walkWasmFiles(full, out, depth + 1);
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    if (!/\.wasm$/i.test(entry.name)) continue;
-    try {
-      if (statSync(full).size > MAX_SCAN_BYTES) continue;
-    } catch {
-      continue;
-    }
-    out.push(full);
-  }
+  return walked;
+}
+
+function buildDiscoveryGapReport(
+  root: string,
+  notes: readonly string[],
+): WasmSealXorKnownPlaintextReport {
+  return {
+    schema: WASM_SEAL_XOR_KNOWN_PLAINTEXT_SCHEMA,
+    path: root,
+    sealPath: null,
+    sha256Prefix: "",
+    revisionPrefix: null,
+    findings: [
+      {
+        id: "wasm-seal-xor-discovery-truncated",
+        severity: "warning",
+        summary:
+          `WASM seal-XOR discovery did not lint every .wasm candidate under ${root}; ` +
+          "the inventory is incomplete, so an empty result is not a clean scan.",
+        evidence: notes.join("; ").slice(0, 400),
+        offset: 0,
+        rounds: 0,
+        clen: 0,
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    oneLineAdvice:
+      `WARNING: WASM seal-XOR discovery is incomplete (${notes.length} cut-off(s)); ` +
+      "raise the walk limits or lint the remaining modules directly before treating the artifact as clean.",
+  };
 }
 
 export function discoverAndLintWasmSealXorKnownPlaintext(
@@ -344,14 +517,24 @@ export function discoverAndLintWasmSealXorKnownPlaintext(
 ): WasmSealXorKnownPlaintextReport[] {
   const abs = resolve(directory);
   const files: string[] = [];
+  const notes: string[] = [];
   if (existsSync(abs) && statSync(abs).isFile() && /\.wasm$/i.test(abs)) files.push(abs);
   else if (existsSync(abs) && statSync(abs).isDirectory()) {
-    const walked: string[] = [];
-    walkWasmFiles(abs, walked, 0);
     // Hardened output is decoys by design; lint what it was built from.
-    files.push(...withoutKnownBlaOutputs(walked));
+    files.push(...withoutKnownBlaOutputs(walkWasmFiles(abs, notes)));
   }
-  return files.map((f) => lintWasmSealXorKnownPlaintextFile(f));
+  // Same containment as the sibling gates: one unreadable candidate becomes a
+  // named gap instead of aborting the scan before the gap report is reached.
+  const reports: WasmSealXorKnownPlaintextReport[] = [];
+  for (const f of files) {
+    try {
+      reports.push(lintWasmSealXorKnownPlaintextFile(f));
+    } catch (error) {
+      noteOnce(notes, `cannot lint ${relative(abs, f) || f}: ${(error as Error).message}`);
+    }
+  }
+  if (notes.length > 0) reports.push(buildDiscoveryGapReport(abs, notes));
+  return reports;
 }
 
 function uleb(v: number): number[] {

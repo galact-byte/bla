@@ -505,5 +505,18 @@ describe("plaintext survivors", () => {
     expect(summary.success, summary.error).toBe(true);
     expect(summary.plaintextSurvivors).toBeUndefined();
     expect(summary.plaintextSurvivorScan).toBe("skipped-input-too-large");
+    // The skip has to reach the caller's action list, not only the artifact row.
+    expect(report.nextSteps?.join("\n")).toMatch(/plaintext-survivor scan did not run/);
+    expect(report.nextSteps?.join("\n")).toContain("skipped-input-too-large");
   }, 240000);
+});
+describe("self-seal launch constraints", () => {
+  it("names the preload and inspector flags that make a self-sealed program refuse to start", () => {
+    const dir = cliAndLibraryProject();
+    const report = harden(dir, { selfSeal: true, sidecarEntangle: true });
+    const notes = report.nextSteps?.join("\n") ?? "";
+    expect(notes).toContain("--require");
+    expect(notes).toContain("--inspect");
+    expect(notes).toContain("self_seal_allow_inspector");
+  });
 });

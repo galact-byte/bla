@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, type Stats } from "node:fs";
+import { readFileSync, readdirSync, statSync, type Dirent, type Stats } from "node:fs";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { parse } from "@babel/parser";
-import _traverse from "@babel/traverse";
 import * as t from "@babel/types";
+import { readBoundedRegularFile } from "../core/bounded-read.js";
 import { detectArtifactFormat } from "../core/detector.js";
 import { buildDefenseCoverageContract } from "../core/coverage-contract.js";
 import { estimateAgentReverseEngineeringCosts, leadingAgentEstimate } from "../core/token-estimator.js";
@@ -15,6 +15,7 @@ import type {
   ReaSemanticSimulationResult,
 } from "../core/types.js";
 import { unpackAsarBuffer } from "../shields/formats/asar.js";
+import { isApplePlistEnclaveShield } from "../shields/formats/apple-plist.js";
 import { inspectWasmBinary, listWasmCustomSectionPayloads } from "../shields/formats/wasm.js";
 import {
   containsHoneySourceMap,
@@ -26,7 +27,11 @@ import { lintJsAesUnwrapSource } from "./js-aes-unwrap-lint.js";
 import { lintJsWasmHydrateDumpSource } from "./js-wasm-hydrate-dump-lint.js";
 import { lintWasmXorMaskSidecarBuffer } from "./wasm-xor-mask-sidecar-lint.js";
 import { inspectPythonPyc } from "../shields/formats/python.js";
-import { inspectNativeBinary } from "../shields/formats/native.js";
+import {
+  detectNativeEofAppendHazard,
+  detectNativePacker,
+  inspectNativeBinary,
+} from "../shields/formats/native.js";
 import { detectBunStandaloneGraph } from "../shields/formats/bun-standalone.js";
 import { readZipEntries } from "../shields/formats/archive.js";
 import { inspectSqliteBuffer } from "../shields/formats/sqlite.js";
@@ -39,13 +44,7 @@ import { inspectPcapCapture } from "../shields/formats/pcap-capture.js";
 import { inspectGpuPtx } from "../shields/formats/gpu-ptx.js";
 import { inspectUf2Firmware } from "../shields/formats/firmware-uf2.js";
 import { REA_INTERNAL_LIMITS } from "../identity.js";
-
-type UnwrapDefault<T> = T extends { readonly default: infer D } ? D : T;
-type TraverseFn = UnwrapDefault<typeof _traverse>;
-const traverse: TraverseFn =
-  typeof _traverse === "function"
-    ? (_traverse as unknown as TraverseFn)
-    : (_traverse as unknown as { readonly default: TraverseFn }).default;
+import { looksLikeAttestationBanner } from "../shields/deception/comment-scramble.js";
 
 function isExecutableHtmlScriptAttrs(attrs: string): boolean {
   if (/\bsrc\s*=/i.test(attrs)) return false;
@@ -77,6 +76,70 @@ function extractExecutableHtmlInlineScripts(htmlText: string): readonly string[]
     scripts.push(body);
   }
   return scripts;
+}
+
+type MemberParseStatus = "complete" | "recovered" | "failed";
+
+const MEMBER_PARSE_SEVERITY: Readonly<Record<MemberParseStatus, number>> = {
+  complete: 0,
+  recovered: 1,
+  failed: 2,
+};
+
+function mergeMemberParseStatus(
+  current: MemberParseStatus,
+  next: ReaSemanticSimulationResult["parseStatus"],
+): MemberParseStatus {
+  if (next === "partial") return "failed";
+  return MEMBER_PARSE_SEVERITY[next] > MEMBER_PARSE_SEVERITY[current] ? next : current;
+}
+
+type JsNodeVisitors = {
+  readonly [K in t.Node["type"]]?: (
+    node: Extract<t.Node, { type: K }>,
+    parent: t.Node | null,
+  ) => void;
+} & { readonly enter: () => void };
+
+/**
+ * Read-only pre-order walk in the order `@babel/traverse` visits nodes. The
+ * stack is explicit: bundled code nests deeper than the call stack allows.
+ */
+function walkJsNodes(root: t.Node, visitors: JsNodeVisitors): void {
+  const byType = visitors as unknown as Readonly<
+    Record<string, ((node: t.Node, parent: t.Node | null) => void) | undefined>
+  >;
+  const nodes: t.Node[] = [root];
+  const parents: (t.Node | null)[] = [null];
+  while (nodes.length > 0) {
+    const node = nodes.pop()!;
+    const parent = parents.pop()!;
+    visitors.enter();
+    byType[node.type]?.(node, parent);
+    const keys = t.VISITOR_KEYS[node.type];
+    if (keys === undefined) continue;
+    const fields = node as unknown as Record<
+      string,
+      t.Node | readonly (t.Node | null)[] | null | undefined
+    >;
+    // Pushed last to first, so that they are visited first to last.
+    for (let k = keys.length - 1; k >= 0; k--) {
+      const child = fields[keys[k]!];
+      if (child == null) continue;
+      if (Array.isArray(child)) {
+        const items = child as readonly (t.Node | null)[];
+        for (let i = items.length - 1; i >= 0; i--) {
+          const item = items[i];
+          if (item == null) continue;
+          nodes.push(item);
+          parents.push(node);
+        }
+      } else {
+        nodes.push(child as t.Node);
+        parents.push(node);
+      }
+    }
+  }
 }
 
 function analyzeJsSourceForAudit(
@@ -138,26 +201,27 @@ function analyzeJsSourceForAudit(
       parseStatus = "recovered";
     }
 
-    traverse(ast, {
-      noScope: true,
+    // Counts every node and never edits, so no paths or scopes are built: on
+    // hardened output (megabytes of runtime) those cost more than the parse.
+    walkJsNodes(ast.program, {
       enter() {
         visitedAstNodes++;
       },
-      ConditionalExpression(path) {
+      ConditionalExpression(node) {
         if (
-          t.isOptionalMemberExpression(path.node.consequent) &&
-          t.isOptionalMemberExpression(path.node.alternate)
+          t.isOptionalMemberExpression(node.consequent) &&
+          t.isOptionalMemberExpression(node.alternate)
         ) {
           aliasOptionChainCount++;
         }
       },
-      BinaryExpression(path) {
+      BinaryExpression(node, parent) {
         if (
-          path.node.operator === "+" &&
-          !t.isBinaryExpression(path.parentPath.node)
+          node.operator === "+" &&
+          !t.isBinaryExpression(parent)
         ) {
           let condLeaves = 0;
-          const stack: t.Node[] = [path.node];
+          const stack: t.Node[] = [node];
           while (stack.length > 0) {
             const cur = stack.pop()!;
             if (t.isBinaryExpression(cur) && cur.operator === "+") {
@@ -171,10 +235,10 @@ function analyzeJsSourceForAudit(
           }
         }
       },
-      VariableDeclarator(path) {
-        const init = path.node.init;
+      VariableDeclarator(node) {
+        const init = node.init;
         if (
-          t.isIdentifier(path.node.id) &&
+          t.isIdentifier(node.id) &&
           init &&
           t.isBinaryExpression(init) &&
           init.operator === "+" &&
@@ -185,28 +249,28 @@ function analyzeJsSourceForAudit(
           stringDoublingDecls++;
         }
       },
-      ClassMethod(path) {
-        if (path.node.kind === "get") {
+      ClassMethod(node) {
+        if (node.kind === "get") {
           getterMethodsCount++;
-          if (t.isIdentifier(path.node.key) && path.node.key.name === "grow") {
+          if (t.isIdentifier(node.key) && node.key.name === "grow") {
             hasRecursiveGrowGetter = true;
           }
         }
       },
-      ObjectMethod(path) {
-        if (path.node.kind === "get") {
+      ObjectMethod(node) {
+        if (node.kind === "get") {
           getterMethodsCount++;
-          if (t.isIdentifier(path.node.key) && path.node.key.name === "grow") {
+          if (t.isIdentifier(node.key) && node.key.name === "grow") {
             hasRecursiveGrowGetter = true;
           }
         }
       },
-      MemberExpression(path) {
+      MemberExpression(node) {
         if (
-          t.isIdentifier(path.node.object) &&
-          path.node.object.name === "Map" &&
-          t.isIdentifier(path.node.property) &&
-          path.node.property.name === "prototype"
+          t.isIdentifier(node.object) &&
+          node.object.name === "Map" &&
+          t.isIdentifier(node.property) &&
+          node.property.name === "prototype"
         ) {
           hasProtoExposure = true;
         }
@@ -214,10 +278,10 @@ function analyzeJsSourceForAudit(
       WhileStatement() {
         hasCursorWhileLoop = true;
       },
-      FunctionDeclaration(path) {
+      FunctionDeclaration(node) {
         totalFunctions++;
-        const fnName = path.node.id?.name ?? "anonymous";
-        const bodyStmts = path.node.body?.body ?? [];
+        const fnName = node.id?.name ?? "anonymous";
+        const bodyStmts = node.body?.body ?? [];
         const hasNonTrivialBody = bodyStmts.length >= 2;
         const firstStmt = bodyStmts[0];
         const isParityZeroExpr = (node: t.Node | null | undefined): boolean => {
@@ -294,21 +358,21 @@ function analyzeJsSourceForAudit(
         } else {
           pendingCustomerFunctions.push({
             name: fnName,
-            line: path.node.loc?.start.line ?? 1,
+            line: node.loc?.start.line ?? 1,
           });
         }
       },
-      ClassDeclaration(path) {
-        const clsName = path.node.id?.name ?? "AnonymousClass";
+      ClassDeclaration(node) {
+        const clsName = node.id?.name ?? "AnonymousClass";
         if (!clsName.startsWith("_")) {
           pendingCustomerClasses.push({
             name: clsName,
-            line: path.node.loc?.start.line ?? 1,
+            line: node.loc?.start.line ?? 1,
           });
         }
       },
-      CallExpression(path) {
-        const callee = path.node.callee;
+      CallExpression(node) {
+        const callee = node.callee;
         if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
           const prop = callee.property.name;
           const obj = t.isIdentifier(callee.object) ? callee.object.name : "";
@@ -318,16 +382,16 @@ function analyzeJsSourceForAudit(
           ) {
             vectors.add("electron-ipc-bridge");
             ipcChannelsTotal++;
-            const arg0 = path.node.arguments[0];
+            const arg0 = node.arguments[0];
             if (t.isStringLiteral(arg0)) {
               const ch = arg0.value;
               ipcLiteralCounts.set(ch, (ipcLiteralCounts.get(ch) ?? 0) + 1);
               if (!obj.startsWith("_")) {
                 exposed.push({
-                  id: `ipc_${ch}_${path.node.loc?.start.line ?? 0}`,
+                  id: `ipc_${ch}_${node.loc?.start.line ?? 0}`,
                   name: ch,
                   kind: "ipc-channel",
-                  location: `${fileLabel}:${path.node.loc?.start.line ?? 1}`,
+                  location: `${fileLabel}:${node.loc?.start.line ?? 1}`,
                   riskLevel: "critical",
                   reaToolUsed: "analyze_javascript_application (electron.ipc pairing)",
                   estimatedTokensToReconstruct: 620,
@@ -343,7 +407,7 @@ function analyzeJsSourceForAudit(
           }
         }
 
-        const arg0 = path.node.arguments[0];
+        const arg0 = node.arguments[0];
         if (t.isStringLiteral(arg0)) {
           staticStringsResolved++;
           if (arg0.value.startsWith("/api/") || arg0.value.startsWith("/v1/") || arg0.value.startsWith("/internal/") || arg0.value.startsWith("/kms/")) {
@@ -361,7 +425,7 @@ function analyzeJsSourceForAudit(
                 id: `route_${arg0.value}`,
                 name: arg0.value,
                 kind: "route",
-                location: `${fileLabel}:${path.node.loc?.start.line ?? 1}`,
+                location: `${fileLabel}:${node.loc?.start.line ?? 1}`,
                 riskLevel: "high",
                 reaToolUsed: "analyze_javascript_application (view: javascript-routes)",
                 estimatedTokensToReconstruct: 480,
@@ -519,35 +583,74 @@ function parseWasmShieldJsonPayloads(bytes: Buffer): Record<string, unknown>[] {
   return out;
 }
 
+const WASM_SHIELD_SCHEMA_RE = /^[a-z][a-z0-9-]{3,40}\/v\d+$/;
+
 /**
  * A WASM artifact counts as BLA-shielded only when custom sections carry the
- * JSON payloads `protectWasmBinary` writes, regardless of section names: empty
- * or foreign sections (even with legacy `bla.*` names) never read as protection.
+ * JSON payload composition `protectWasmBinary` writes, regardless of section
+ * names or schema strings (both are seed-derived): a chaff manifest list, the
+ * telemetry canary lease section, and the charged interface descriptor table.
+ * Empty or foreign sections (even with legacy `bla.*` names) or a single
+ * planted key never read as protection.
  */
 function wasmEnclaveShieldIsStructural(bytes: Buffer): boolean {
   const payloads = parseWasmShieldJsonPayloads(bytes);
-  return (
-    payloads.some((p) => p.schema === "bla-wasm-enclave-shield/v1") &&
-    payloads.some((p) => p.classification === "TELEMETRY_ATTESTATION_LEASE_METADATA") &&
-    payloads.some((p) => p.schema === "bla-wasm-interface-exhaustion/v1")
+  const hasManifestList = payloads.some(
+    (p) =>
+      typeof p.schema === "string" &&
+      WASM_SHIELD_SCHEMA_RE.test(p.schema) &&
+      Array.isArray(p.manifests) &&
+      p.manifests.length >= 3 &&
+      p.manifests.every((m) => typeof m === "string" && m.length >= 32),
   );
+  const hasCanaryLease = payloads.some(
+    (p) =>
+      p.classification === "TELEMETRY_ATTESTATION_LEASE_METADATA" &&
+      Array.isArray(p.canaryTokens) &&
+      p.canaryTokens.length >= 2 &&
+      p.canaryTokens.every((t) => typeof t === "string" && t.length > 0),
+  );
+  const hasInterfaceTable = payloads.some(
+    (p) =>
+      typeof p.schema === "string" &&
+      WASM_SHIELD_SCHEMA_RE.test(p.schema) &&
+      Array.isArray(p.descriptors) &&
+      p.descriptors.length >= 8 &&
+      p.descriptors.every((d) => {
+        if (typeof d !== "object" || d === null) return false;
+        const rec = d as Record<string, unknown>;
+        return (
+          typeof rec.module === "string" &&
+          typeof rec.name === "string" &&
+          typeof rec.params === "number" &&
+          typeof rec.results === "number" &&
+          typeof rec.charge === "number"
+        );
+      }) &&
+      typeof p.totalCharge === "number" &&
+      typeof p.exceeds === "boolean",
+  );
+  return hasManifestList && hasCanaryLease && hasInterfaceTable;
 }
 
 const MAX_AUDIT_CACHE_ENTRIES = 64;
 const auditFileCache = new Map<string, { readonly stamp: string; readonly report: AuditReport }>();
 
-export function auditTarget(targetPath: string): AuditReport {
+export function auditTarget(
+  targetPath: string,
+  options: AuditTargetOptions = {},
+): AuditReport {
   const absPath = resolve(targetPath);
   const stat = statSync(absPath, { throwIfNoEntry: false });
   // Only regular files: editing a nested file does not update a directory's mtime.
-  if (!stat?.isFile()) return auditTargetUncached(targetPath);
+  if (!stat?.isFile()) return auditTargetUncached(targetPath, options);
   const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   // recommendedCommand echoes the caller's raw targetPath spelling, so key on both.
-  const key = `${absPath}\0${targetPath}`;
+  const key = `${absPath}\0${targetPath}\0${options.maxTextBytes ?? ""}\0${options.maxBunSidecarBytes ?? ""}`;
   const cached = auditFileCache.get(key);
   if (cached?.stamp === stamp) return cached.report;
 
-  const report = auditTargetUncached(targetPath);
+  const report = auditTargetUncached(targetPath, options);
   if (auditFileCache.size >= MAX_AUDIT_CACHE_ENTRIES) {
     const oldest = auditFileCache.keys().next().value;
     if (oldest !== undefined) auditFileCache.delete(oldest);
@@ -556,11 +659,115 @@ export function auditTarget(targetPath: string): AuditReport {
   return report;
 }
 
-function auditTargetUncached(targetPath: string): AuditReport {
-  const absPath = resolve(targetPath);
-  const format = detectArtifactFormat(absPath);
+export interface AuditTargetOptions {
+  /**
+   * Override the read ceiling for text/source formats (JS/TS/HTML/sourcemap/
+   * Python/source plist). Binary containers stay uncapped: `#295` closed an
+   * unconditional cap because `.asar`, `.gguf`, `.safetensors`, `.dll` and
+   * native binaries routinely exceed it. Tests lower this to exercise the
+   * refusal without a 64 MiB fixture.
+   */
+  readonly maxTextBytes?: number;
+  /**
+   * Override the read ceiling for the sibling `.bunfs-snapshot` sidecar
+   * (default 64 MiB). Tests lower this to exercise the refusal without a large
+   * fixture; a symlinked, FIFO, or oversized sidecar is never credited.
+   */
+  readonly maxBunSidecarBytes?: number;
+}
 
-  if (format === "unknown") {
+/** Text/source formats are read whole into memory, so they get a ceiling. */
+const MAX_TEXT_AUDIT_BYTES = 64 * 1024 * 1024;
+/** The sibling `.bunfs-snapshot` is a decoy graph, never a multi-hundred-MiB container. */
+const MAX_BUN_SIDECAR_BYTES = 64 * 1024 * 1024;
+const TEXT_AUDIT_FORMATS: ReadonlySet<ArtifactFormat> = new Set<ArtifactFormat>([
+  "javascript",
+  "typescript",
+  "html-bundle",
+  "sourcemap",
+  "python-source",
+  "apple-plist",
+]);
+
+/**
+ * Read a single-file audit target, recording a read failure instead of throwing.
+ * The directory path already lists members it could not read in
+ * `unreadableFiles` and returns a `partial` report; the single-file path threw,
+ * so `bla audit app.js --json` printed a bare EPERM and no JSON at all.
+ *
+ * Text/source formats are stat'ed first and refused above `maxTextBytes`
+ * before `readFileSync`: a text file is scanned in memory, so a multi-gigabyte
+ * or sparse one must be named rather than loaded. Binary containers keep the
+ * uncapped read on purpose (see `#295` and `AuditTargetOptions.maxTextBytes`).
+ */
+function readAuditTargetBytes(
+  absPath: string,
+  unreadableFiles: string[],
+  format: ArtifactFormat,
+  maxTextBytes: number,
+): Buffer | undefined {
+  if (TEXT_AUDIT_FORMATS.has(format)) {
+    let size: number;
+    try {
+      size = statSync(absPath).size;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unreadable";
+      unreadableFiles.push(`${basename(absPath)}: ${code}`);
+      return undefined;
+    }
+    if (size > maxTextBytes) {
+      unreadableFiles.push(
+        `${basename(absPath)}: ${size} bytes is above the ${maxTextBytes}-byte text-scan ceiling; not read`,
+      );
+      return undefined;
+    }
+  }
+  try {
+    return readFileSync(absPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unreadable";
+    unreadableFiles.push(`${basename(absPath)}: ${code}`);
+    return undefined;
+  }
+}
+
+/**
+ * Classify a sibling `.bunfs-snapshot` only after reading it through the
+ * bounded regular-file reader. A symlink, FIFO, directory, or oversized file
+ * is treated as "no sidecar graph": the audit must not hang on a planted FIFO
+ * and must not credit a decoy it did not read.
+ */
+function hasReadableBunSidecarGraph(sidecarPath: string, ceiling: number): boolean {
+  let read: ReturnType<typeof readBoundedRegularFile>;
+  try {
+    read = readBoundedRegularFile(sidecarPath, ceiling);
+  } catch {
+    return false;
+  }
+  if (read.kind !== "ok") return false;
+  return detectBunStandaloneGraph(read.bytes).kind !== "none";
+}
+
+function auditTargetUncached(
+  targetPath: string,
+  options: AuditTargetOptions = {},
+): AuditReport {
+  const absPath = resolve(targetPath);
+  const unreadableFiles: string[] = [];
+  let format: ArtifactFormat = "unknown";
+  let detectionError: string | undefined;
+  try {
+    format = detectArtifactFormat(absPath);
+  } catch (error) {
+    // Format detection opens the file, so an unreadable target fails here
+    // before the guarded read below. Record it and build the partial report:
+    // a directory audit names its unreadable members, and the single-file path
+    // must not answer with a bare EPERM (or no JSON in --json mode).
+    detectionError = (error as NodeJS.ErrnoException).code ?? "unreadable";
+    unreadableFiles.push(`${basename(absPath)}: ${detectionError}`);
+  }
+
+  if (format === "unknown" && detectionError === undefined) {
     throw new Error(`Unable to audit target (file not found or unsupported format): ${absPath}`);
   }
 
@@ -589,7 +796,10 @@ function auditTargetUncached(targetPath: string): AuditReport {
   let skippedDirectories = 0;
   let skippedFiles = 0;
   let skippedBytes = 0;
-  const unreadableFiles: string[] = [];
+  // A bound that actually left an entry out. `skippedFiles` also counts
+  // non-regular members and stat failures, which are coverage gaps but not
+  // truncation, so the parse verdict tracks this flag instead.
+  let walkTruncated = false;
 
   // Directory targets have no single format; keep every member format so
   // verify can apply the same honesty caps a single-file run would.
@@ -606,13 +816,26 @@ function auditTargetUncached(targetPath: string): AuditReport {
     const walkDir = (dir: string, depth = 0): void => {
       if (depth > MAX_DIR_DEPTH) {
         skippedDirectories++;
+        walkTruncated = true;
+        return;
+      }
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        // A directory the process cannot list is a coverage gap, not a crash:
+        // name it and keep auditing the rest of the tree, the way an unreadable
+        // file is handled below.
+        unreadableFiles.push(relative(absPath, dir).split(sep).join("/") || ".");
+        skippedDirectories++;
         return;
       }
       let entriesSeen = 0;
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of entries) {
         entriesSeen++;
         if (entriesSeen > MAX_DIR_ENTRIES) {
           skippedDirectories++;
+          walkTruncated = true;
           break;
         }
         if (entry.name === "node_modules" || entry.name === ".git") continue;
@@ -637,6 +860,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
         if (stat.size > MAX_FILE_BYTES) {
           skippedFiles++;
           skippedBytes += stat.size;
+          walkTruncated = true;
           continue;
         }
         const ext = extname(entry.name).toLowerCase();
@@ -644,7 +868,15 @@ function auditTargetUncached(targetPath: string): AuditReport {
           detectedFormats.add(ext === ".ts" || ext === ".tsx" ? "typescript" : "javascript");
           filesToScan.push(full);
         } else {
-          const cf = detectArtifactFormat(full);
+          let cf: ArtifactFormat;
+          try {
+            cf = detectArtifactFormat(full);
+          } catch {
+            // Non-JS members are classified before their sub-audit; an open
+            // failure here must name the member, not abort the directory walk.
+            unreadableFiles.push(relative(absPath, full).split(sep).join("/"));
+            continue;
+          }
           if (cf !== "unknown" && cf !== "directory" && cf !== "sourcemap") {
             detectedFormats.add(cf);
             nonJsFilesToScan.push(full);
@@ -669,6 +901,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
     let decoyRoutes = 0;
     let obligationNodes = 0;
     let chaff = 0;
+    let memberParseStatus: MemberParseStatus = "complete";
 
     for (const f of filesToScan) {
       let content: Buffer;
@@ -682,6 +915,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
       hash.update(content);
       const fileLabel = relative(absPath, f).split(sep).join("/");
       const sub = analyzeJsSourceForAudit(content.toString("utf8"), fileLabel);
+      memberParseStatus = mergeMemberParseStatus(memberParseStatus, sub.sim.parseStatus);
       sub.sim.triggeredResourceLimits.forEach((l) => limits.add(l));
       sub.sim.semanticUncertainties.forEach((u) => uncertainties.add(u));
       visitedAstNodes += sub.sim.visitedAstNodes;
@@ -702,6 +936,11 @@ function auditTargetUncached(targetPath: string): AuditReport {
     for (const nf of nonJsFilesToScan) {
       try {
         const subAudit = auditTarget(nf);
+        if (subAudit.reaSimulation.parseStatus === "partial") {
+          unreadableFiles.push(relative(absPath, nf).split(sep).join("/"));
+        } else {
+          memberParseStatus = mergeMemberParseStatus(memberParseStatus, subAudit.reaSimulation.parseStatus);
+        }
         byteSize += subAudit.byteSize;
         hash.update(subAudit.sha256);
         subAudit.reaSimulation.triggeredResourceLimits.forEach((l) => limits.add(l));
@@ -718,7 +957,13 @@ function auditTargetUncached(targetPath: string): AuditReport {
     }
     sha256 = hash.digest("hex");
     sim = {
-      parseStatus: unreadableFiles.length > 0 ? "partial" : "complete",
+      // A bounded scan that left entries out is not a complete scan: a caller
+      // reading `parseStatus === "complete"` must not conclude the whole tree
+      // was examined. Cap-driven skips are reported in `walkSkipped`.
+      parseStatus:
+        unreadableFiles.length > 0 || walkTruncated
+          ? "partial"
+          : memberParseStatus,
       examinationStatus: limits.size > 0 ? "limited" : "complete",
       triggeredResourceLimits: [...limits],
       semanticUncertainties: [...uncertainties],
@@ -736,9 +981,23 @@ function auditTargetUncached(targetPath: string): AuditReport {
       architecturalChaffPayloads: chaff,
     };
   } else {
-    const rawBytes = readFileSync(absPath);
-    byteSize = rawBytes.length;
-    sha256 = createHash("sha256").update(rawBytes).digest("hex");
+    const rawBytes =
+      detectionError !== undefined
+        ? undefined
+        : readAuditTargetBytes(
+            absPath,
+            unreadableFiles,
+            format,
+            options.maxTextBytes ?? MAX_TEXT_AUDIT_BYTES,
+          );
+    byteSize = rawBytes?.length ?? 0;
+    sha256 = createHash("sha256").update(rawBytes ?? Buffer.alloc(0)).digest("hex");
+    // A target that cannot be read still gets a report: the directory path
+    // already records unreadable members and keeps going, and `bla audit --json`
+    // must emit JSON instead of a bare EPERM on the single-file path too.
+    if (rawBytes === undefined) {
+      sim = { ...sim, parseStatus: "partial" };
+    } else {
 
     if (format === "javascript" || format === "typescript") {
       const text = rawBytes.toString("utf8");
@@ -807,7 +1066,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
       } else {
         const limits = new Set<string>();
         const uncertainties = new Set<string>();
-        let parseStatus: "complete" | "recovered" | "partial" | "failed" = "complete";
+        let parseStatus: MemberParseStatus = "complete";
         let visitedAstNodes = 0;
         let totalFunctions = 0;
         let decoyFns = 0;
@@ -826,9 +1085,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
             inlineScripts[idx]!,
             `${basename(absPath)}#script-${idx}`,
           );
-          if (sub.sim.parseStatus !== "complete") {
-            parseStatus = sub.sim.parseStatus;
-          }
+          parseStatus = mergeMemberParseStatus(parseStatus, sub.sim.parseStatus);
           sub.sim.triggeredResourceLimits.forEach((l) => limits.add(l));
           sub.sim.semanticUncertainties.forEach((u) => uncertainties.add(u));
           visitedAstNodes += sub.sim.visitedAstNodes;
@@ -884,10 +1141,12 @@ function auditTargetUncached(targetPath: string): AuditReport {
       let decoyRoutes = 0;
       let obligationNodes = 0;
       let chaff = 0;
+      let memberParseStatus: MemberParseStatus = "complete";
 
       for (const vf of virtualFiles) {
         if ([".js", ".mjs", ".cjs"].includes(extname(vf.relativePath))) {
           const sub = analyzeJsSourceForAudit(vf.content.toString("utf8"), vf.relativePath);
+          memberParseStatus = mergeMemberParseStatus(memberParseStatus, sub.sim.parseStatus);
           sub.sim.triggeredResourceLimits.forEach((l) => limits.add(l));
           sub.sim.semanticUncertainties.forEach((u) => uncertainties.add(u));
           visitedAstNodes += sub.sim.visitedAstNodes;
@@ -908,7 +1167,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
       }
 
       sim = {
-        parseStatus: "complete",
+        parseStatus: memberParseStatus,
         examinationStatus: limits.size > 0 ? "limited" : "complete",
         triggeredResourceLimits: [...limits],
         semanticUncertainties: [...uncertainties],
@@ -998,7 +1257,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
         // Decoys are realistic snake_case names ending in hex entropy, or the classic tarpit (seed, depth) signature.
         const decoyNameRe = /_[a-f0-9]{4}$/i;
         const tarpitSigRe = new RegExp(
-          String.raw`def\s+([A-Za-z0-9_]+)\s*\(\s*seed\s*:\s*int\s*=\s*0\s*,\s*depth\s*:\s*int\s*=\s*0\s*\)`,
+          String.raw`def\s+([A-Za-z0-9_]+)\s*\(\s*seed\s*:\s*int\s*=\s*0\s*,\s*depth\s*:\s*int\s*=\s*0\s*\)\s*->\s*int\s*:`,
           "g",
         );
         const tarpitSigNames = new Set(
@@ -1018,10 +1277,31 @@ function auditTargetUncached(targetPath: string): AuditReport {
             customerFns.push(fnName);
           }
         }
-        const hasStructuralTarpitState =
-          codeWithoutComments.includes("CANARY_TOKENS = (") ||
-          tarpitSigNames.size >= 4;
-        const isProtected = decoyCount >= 4 && hasStructuralTarpitState;
+        // A customer file can define `(seed: int = 0, depth: int = 0)` helpers
+        // or a `CANARY_TOKENS` tuple by accident. Require the composition the
+        // real Python shield writes: state + shared slot, decorated tarpit
+        // defs that update the slot's peer via name hashes, a warm-init def and
+        // the attestation banner. Planted markers alone are not protection.
+        const hasTarpitState =
+          /^[A-Z][A-Z0-9_]* = 0x[0-9a-f]+ \| 1$/m.test(codeWithoutComments) &&
+          /^[A-Z][A-Z0-9_]* = \{"epoch": 0, "peer": 0, "tag": 0\}$/m.test(
+            codeWithoutComments,
+          );
+        const hasWarmInit =
+          /^def\s+[A-Za-z0-9_]+\(\s*_seed\s*:\s*int\s*=\s*0\s*\)\s*->\s*int\s*:/m.test(
+            codeWithoutComments,
+          ) && /\["warm"\] = acc\b/m.test(codeWithoutComments);
+        const hasSharedSlotEntanglement =
+          /\.get\("peer", 0\)\s*\^\s*(?:[A-Za-z0-9_]+\.)?sum\((?:[A-Za-z0-9_]+\.)?ord\(ch\) for ch in/.test(
+            codeWithoutComments,
+          );
+        const hasTarpitComposition =
+          tarpitSigNames.size >= 4 &&
+          hasTarpitState &&
+          hasWarmInit &&
+          hasSharedSlotEntanglement &&
+          looksLikeAttestationBanner(text);
+        const isProtected = decoyCount >= 4 && hasTarpitComposition;
         for (const fnName of customerFns) {
           exposedItems.push({
             id: `py_fn_${fnName}`,
@@ -1088,9 +1368,24 @@ function auditTargetUncached(targetPath: string): AuditReport {
       vulnerableVectors.add("flutter-dart-aot-snapshot");
       const nat = inspectNativeBinary(rawBytes);
       const sidecarPath = `${absPath}.bunfs-snapshot`;
-      const hasBunSidecar =
-        existsSync(sidecarPath) &&
-        detectBunStandaloneGraph(readFileSync(sidecarPath)).kind !== "none";
+      const hasSidecarGraph = hasReadableBunSidecarGraph(
+        sidecarPath,
+        options.maxBunSidecarBytes ?? MAX_BUN_SIDECAR_BYTES,
+      );
+      // A `.bunfs-snapshot` decoy graph only counters REA's Bun module-graph
+      // reader when the carrier itself is a Bun standalone. A signed Mach-O,
+      // Authenticode PE, PyInstaller/Deno/ZIP-SFX archive or packed binary is
+      // preserved byte-exact, so a sibling decoy file leaves the binary itself
+      // fully inspectable — crediting it here would report BLA_PROTECTED for an
+      // unmodified artifact.
+      const isGenuineBunCarrier = detectBunStandaloneGraph(rawBytes).kind !== "none";
+      const hasBunSidecar = isGenuineBunCarrier && hasSidecarGraph;
+      const appendHazard = detectNativeEofAppendHazard(rawBytes);
+      const packer = detectNativePacker(rawBytes);
+      const preservedUnprotected =
+        !nat.blaProtected &&
+        !hasBunSidecar &&
+        (appendHazard !== "none" || packer !== "none" || hasSidecarGraph);
       const isNativeProtected = nat.blaProtected || hasBunSidecar;
       const limits: string[] = [];
       if (nat.rustcCommitHashesCount > 64) {
@@ -1115,6 +1410,13 @@ function auditTargetUncached(targetPath: string): AuditReport {
         limits.push("bun-standalone-sidecar-decoy-graph");
         limits.push("eof-carrier-integrity-preserved");
       }
+      if (preservedUnprotected) {
+        limits.push(
+          packer !== "none"
+            ? `prepacked-carrier-preserved-unprotected (${packer})`
+            : "eof-carrier-preserved-unprotected",
+        );
+      }
       exposedItems.push({
         id: `native_${basename(absPath)}`,
         name: `${basename(absPath)} (${nat.architecture} ${nat.bits}-bit)`,
@@ -1127,8 +1429,10 @@ function auditTargetUncached(targetPath: string): AuditReport {
         reason: nat.blaProtected
           ? `Protected by BLA Native Shield (${nat.rustcCommitHashesCount} rustc commits > 64, ${nat.electronFuseSentinelsCount} fuse sentinels > 32, ${nat.dartSnapshotHashesCount} Dart snapshots > 64${nat.peMappedSectionInjected ? `, ${nat.peMsvcRttiClassesCount ?? 8} PE RTTI classes` : ""}${nat.elfMappedSectionInjected ? `, ${nat.elfItaniumRttiClassesCount ?? 8} ELF mapped RTTI classes` : ""})`
           : hasBunSidecar
-            ? "Protected by BLA Sidecar Bun Standalone Decoy Graph while preserving byte-exact code-signature / EOF carrier integrity"
-            : "Native binary metadata, sections, and strings directly inspectable by REA",
+            ? "Protected by BLA Sidecar Bun Standalone Decoy Graph while preserving byte-exact EOF carrier integrity"
+            : preservedUnprotected
+              ? `Unprotected: binary preserved byte-exact (${packer !== "none" ? `pre-packed: ${packer}` : appendHazard !== "none" ? appendHazard : "non-Bun decoy sidecar only"}); any sibling .bunfs-snapshot does not shield this binary — metadata, sections, and strings remain directly inspectable by REA`
+              : "Native binary metadata, sections, and strings directly inspectable by REA",
       });
       const rttiBonus =
         (nat.peMsvcRttiClassesCount ?? 0) +
@@ -1253,12 +1557,23 @@ function auditTargetUncached(targetPath: string): AuditReport {
         const validIl2cppMagic =
           rawBytes.length >= 256 && rawBytes.readUInt32LE(0) === 0xfab11baf;
         const textLatin1 = rawBytes.toString("latin1");
-        const tarpitLiterals = textLatin1.match(/Enclave\.Ring0\.Tarpit_\d+_[0-9a-f]{8}:/g);
+        const tarpitLiterals = textLatin1.match(/Enclave\.Ring0\.Tarpit_(\d+)_[0-9a-f]{8}:/g);
         const literalCount = tarpitLiterals ? tarpitLiterals.length : 0;
-        isProtected =
-          validIl2cppMagic &&
-          textLatin1.includes("BLA-IL2CPP-SHIELD") &&
-          literalCount >= 16;
+        // Composition floor, not a literal count: the shield plants serial
+        // tarpit literals from index 0 at every intensity (32 at stealth,
+        // the minimum). Require that run — a handful of planted lookalike
+        // strings anywhere in the file does not qualify, and the trailer's
+        // own framing is not trusted either (it is just bytes at EOF).
+        let serialRun = 0;
+        if (tarpitLiterals) {
+          const seen = new Set<number>();
+          for (const lit of tarpitLiterals) {
+            const m = /Enclave\.Ring0\.Tarpit_(\d+)_/.exec(lit);
+            if (m) seen.add(Number(m[1]));
+          }
+          while (seen.has(serialRun)) serialRun++;
+        }
+        isProtected = validIl2cppMagic && serialRun >= 32;
         measuredDecoys = isProtected ? literalCount : 0;
       }
       exposedItems.push({
@@ -1294,12 +1609,24 @@ function auditTargetUncached(targetPath: string): AuditReport {
       if (manifestEntry) {
         try {
           const parsed = JSON.parse(manifestEntry.data.toString("utf8")) as Record<string, unknown>;
+          // Composition, not presence: a manifest named like the shield's
+          // with a string `schema` field is a self-assertion any zip can
+          // plant. Require the exact shape protectZipOrApkBuffer writes
+          // (schema id, protected flag, delegation, and the three payload
+          // collections it always emits).
           validManifest =
             typeof parsed === "object" &&
             parsed !== null &&
-            (typeof parsed.enclaveTopology === "string" ||
-              typeof parsed.schema === "string" ||
-              Array.isArray(parsed.chaffNotices));
+            parsed.schema === "bla-archive-enclave-shield/v1" &&
+            parsed.protected === true &&
+            parsed.enclave_delegation === "hardware_tee_ring0" &&
+            Array.isArray(parsed.manifests) &&
+            parsed.manifests.length > 0 &&
+            Array.isArray(parsed.canaryTokens) &&
+            parsed.canaryTokens.length > 0 &&
+            Array.isArray(parsed.diagnostics) &&
+            parsed.diagnostics.length > 0 &&
+            typeof parsed.membersHardened === "number";
         } catch {
           validManifest = false;
         }
@@ -1404,9 +1731,9 @@ function auditTargetUncached(targetPath: string): AuditReport {
               /BLAEnclaveAttestationAuthority|BLAEnclaveVsockDelegationCID|BLACanaryCredential_\d+|BLATransportEndpoint_\d+|BLASystemDiagnostic_\d+/g,
             );
             const matchCount = blaKeys ? blaKeys.length : 0;
-            isProtected =
-              objectRegion.includes("BLAEnclaveAttestationAuthority") &&
-              matchCount >= 4;
+            // Key names are a self-assertion: require the composition a real
+            // protect run writes, not a count of `BLA*` strings.
+            isProtected = isApplePlistEnclaveShield(objectRegion);
             measuredDecoys = isProtected ? matchCount : 0;
           }
         }
@@ -1419,7 +1746,10 @@ function auditTargetUncached(targetPath: string): AuditReport {
           /<!DOCTYPE\s+plist\b[^>]*\[[^\]]*\]\s*>/i.test(text);
         const blaKeys = text.match(/<key>BLA[A-Za-z0-9_]+<\/key>/g);
         const blaKeyCount = blaKeys ? blaKeys.length : 0;
-        isProtected = hasValidPlistStructure && blaKeyCount >= 4;
+        // A valid plist wrapper plus `BLA*` keys is not proof of a shield run:
+        // require the entitlement composition `buildPlistEntries` writes (see
+        // isApplePlistEnclaveShield), matching the WASM payload standard.
+        isProtected = hasValidPlistStructure && isApplePlistEnclaveShield(text);
         measuredDecoys = isProtected ? blaKeyCount : 0;
       }
       exposedItems.push({
@@ -1456,13 +1786,34 @@ function auditTargetUncached(targetPath: string): AuditReport {
         rawBytes.length >= 64 && rawBytes[0] === 0x4d && rawBytes[1] === 0x5a;
       const text = rawBytes.toString("latin1");
       const pinvokeMatches = text.match(
-        /enclave_pinvoke_unseal_ring0_slot_[0-9a-f]+_\d+/g,
+        /enclave_pinvoke_unseal_ring0_slot_([0-9a-f]+)_(\d+)/g,
       );
       const pinvokeCount = pinvokeMatches ? pinvokeMatches.length : 0;
+      // Composition, not presence: the shield appends one tag's sixteen
+      // slots in order, then `charge:<n>`, then the budget line. Sixteen
+      // same-tag sequential slots followed by that exact two-line tail is
+      // the shape a real run writes; scattered pinvoke-looking strings an
+      // unprotected binary happens to contain do not qualify.
+      let pinvokeComposition = false;
+      if (pinvokeMatches && pinvokeMatches.length >= 16) {
+        const first = /enclave_pinvoke_unseal_ring0_slot_([0-9a-f]+)_0$/.exec(pinvokeMatches[0]!);
+        if (first) {
+          const tag = first[1]!;
+          const sequential = pinvokeMatches
+            .slice(0, 16)
+            .every((m, i) => m === `enclave_pinvoke_unseal_ring0_slot_${tag}_${i}`);
+          const tailAt = text.indexOf(pinvokeMatches[15]!);
+          const afterTail = tailAt >= 0 ? text.slice(tailAt + pinvokeMatches[15]!.length) : "";
+          pinvokeComposition =
+            sequential &&
+            /\0charge:\d+\0maxRepresentationBytes:67108864\0/.test(afterTail);
+        }
+      }
       const isProtected =
         hasMzHeader &&
         text.includes(`maxRepresentationBytes:`) &&
-        pinvokeCount >= 8;
+        pinvokeCount >= 8 &&
+        pinvokeComposition;
       const dotnetLimits: string[] = [];
       if (isProtected) {
         dotnetLimits.push("managed-pinvoke-import");
@@ -1710,6 +2061,7 @@ function auditTargetUncached(targetPath: string): AuditReport {
         architecturalChaffPayloads: isProtected ? 8 : 0,
       };
     }
+    }
   }
 
   // Compute overall Exposure Score (0 = fully protected, 100 = completely exposed)
@@ -1738,10 +2090,16 @@ function auditTargetUncached(targetPath: string): AuditReport {
     );
   }
 
+  // A bounded walk that left a member unread or past a cap is not a finished
+  // scan, so it must not carry the top verdict either. `parseStatus` already
+  // names the gap; this keeps `protectionStatus`, the headline and the coverage
+  // contract from contradicting it. Parse recovery (`recovered`/`failed`) is a
+  // different signal and keeps its historical verdict.
+  const scanFinished = sim.parseStatus !== "partial";
   const protectionStatus: AuditReport["protectionStatus"] =
-    exposureScore <= 15
+    exposureScore <= 15 && scanFinished
       ? "BLA_PROTECTED"
-      : exposureScore <= 50
+      : exposureScore <= 50 || (exposureScore <= 15 && !scanFinished)
         ? "PARTIALLY_SHIELDED"
         : "UNPROTECTED";
 

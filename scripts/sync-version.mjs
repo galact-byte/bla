@@ -21,6 +21,18 @@ if (!SEMVER_PATTERN.test(version)) {
   process.exit(1);
 }
 
+// A version surface that exists but could not be read or written used to be
+// reported the same way as one that is simply absent, so a partially synced
+// tree still built green. Absent files are skipped; anything else must fail.
+const failures = [];
+function noteSkip(rel, err) {
+  if (err && typeof err === "object" && err.code === "ENOENT") {
+    console.log(`sync-version: ${rel} not present, skipped`);
+    return;
+  }
+  failures.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+}
+
 const identityText = readFileSync(identityPath, "utf8");
 const updated = identityText.replace(
   /version:\s*"[^"]+"/,
@@ -30,8 +42,14 @@ const updated = identityText.replace(
 if (updated !== identityText) {
   writeFileSync(identityPath, updated, "utf8");
   console.log(`Synced BLA_IDENTITY.version -> ${version}`);
-} else {
+} else if (/version:\s*"/.test(identityText)) {
   console.log(`BLA_IDENTITY.version already at ${version}`);
+} else {
+  // Present but unrewritable (e.g. single-quoted literal after a refactor):
+  // logging "already at" here used to exit 0 with identity stale.
+  failures.push(
+    `src/identity.ts: no version: "..." literal matched the rewrite; refusing to report an unsynced tree as synced`,
+  );
 }
 
 // Keep package-lock.json's root version in lockstep — `npm version` normally
@@ -51,35 +69,14 @@ try {
     console.log(`package-lock.json already at ${version}`);
   }
 } catch (err) {
-  console.warn(`Skipped package-lock.json sync: ${err instanceof Error ? err.message : String(err)}`);
+  noteSkip("package-lock.json", err);
 }
 
-// Keep CrackMe SEAL blaVersion labels in lockstep with package.json (CI
-// v7-seal rejects seal.blaVersion !== package.json.version). Digests stay
-// untouched — only the version metadata field is rewritten.
-for (const rel of [
-  "challenge/v6/SEAL.json",
-  "challenge/v7/SEAL.json",
-  "challenge/v8/SEAL.json",
-  "challenge/v9/SEAL.json",
-]) {
-  const sealPath = resolve(root, rel);
-  try {
-    const sealText = readFileSync(sealPath, "utf8");
-    const next = sealText.replace(
-      /"blaVersion"\s*:\s*"[^"]+"/,
-      `"blaVersion": "${version}"`,
-    );
-    if (next !== sealText) {
-      writeFileSync(sealPath, next, "utf8");
-      console.log(`Synced ${rel} blaVersion -> ${version}`);
-    } else {
-      console.log(`${rel} blaVersion already at ${version}`);
-    }
-  } catch (err) {
-    console.warn(`Skipped ${rel}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
+// CrackMe `SEAL.json#blaVersion` records the engine version that actually
+// produced the committed `hardened/` bytes, not the package release version.
+// Rebuilding published bundles requires private release secrets; stamping the
+// new package version onto unrebuilt artifacts misrepresents old output as
+// current-engine output, so version bumps intentionally leave SEALs alone.
 
 for (const rel of ["README.md", "docs/readme/README_zh.md"]) {
   const docPath = resolve(root, rel);
@@ -101,8 +98,9 @@ for (const rel of ["README.md", "docs/readme/README_zh.md"]) {
       writeFileSync(docPath, next, "utf8");
       console.log(`Synced ${rel} version references -> ${version}`);
     }
-  } catch {
-    // ignore missing optional docs
+  } catch (err) {
+    // README.md is not optional; only a genuinely absent file may be skipped.
+    noteSkip(rel, err);
   }
 }
 
@@ -130,7 +128,7 @@ for (const rel of [
       console.log(`Synced ${rel} version -> ${version}`);
     }
   } catch (err) {
-    console.warn(`Skipped ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+    noteSkip(rel, err);
   }
 }
 
@@ -158,14 +156,14 @@ for (const [rel, rewrites] of [
       console.log(`Synced ${rel} version -> ${version}`);
     }
   } catch (err) {
-    console.warn(`Skipped ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+    noteSkip(rel, err);
   }
 }
 
 // Human-facing version surfaces outside the badge/docs pair. A partial bump
-// used to leave STATE.md and the shipped agent skill advertising an older
-// release; keep them in lockstep with package.json.
-for (const rel of ["STATE.md", ".agents/skills/blind-llm-agents/SKILL.md"]) {
+// used to leave STATE.md, NIGHTLY.md, and the shipped agent skill advertising
+// an older release; keep them in lockstep with package.json.
+for (const rel of ["STATE.md", "NIGHTLY.md", ".agents/skills/blind-llm-agents/SKILL.md"]) {
   const docPath = resolve(root, rel);
   try {
     const docText = readFileSync(docPath, "utf8");
@@ -175,13 +173,52 @@ for (const rel of ["STATE.md", ".agents/skills/blind-llm-agents/SKILL.md"]) {
             new RegExp(`^(\\*\\*Version:\\*\\*\\s*)${SEMVER_TOKEN.source}`, "m"),
             `$1${version}`,
           )
-        : docText.replace(/(\n\s{2}version:\s*")[^"]+(")/, `$1${version}$2`);
+        : rel === "NIGHTLY.md"
+          ? docText.replace(
+              new RegExp(`(Latest release:\\s*\\*\\*)${SEMVER_TOKEN.source}(\\*\\*)`),
+              `$1${version}$2`,
+            )
+          : docText.replace(/(\n\s{2}version:\s*")[^"]+(")/, `$1${version}$2`);
     if (next !== docText) {
       writeFileSync(docPath, next, "utf8");
       console.log(`Synced ${rel} version -> ${version}`);
     }
   } catch (err) {
-    console.warn(`Skipped ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+    noteSkip(rel, err);
   }
+}
+
+// SECURITY.md's supported-versions table names the minor line that receives
+// fixes. A partial bump left it at 3.10.x while the package shipped 3.16.0, so
+// stamp the current line and the next-older line with every release bump.
+{
+  const [major, minor] = version.split(".").map((part) => Number.parseInt(part, 10));
+  const line = `${major}.${minor}.x`;
+  const earlier = minor > 0 ? `${major}.${minor - 1}.x and earlier` : `${major - 1}.x and earlier`;
+  const securityPath = resolve(root, "SECURITY.md");
+  try {
+    const securityText = readFileSync(securityPath, "utf8");
+    const next = securityText
+      .replace(/(\|\s*\d+\.\d+\.x\s*\|\s*Yes\s*\|)/, `| ${line} | Yes |`)
+      .replace(/(\|\s*\d+(?:\.\d+)?\.x and earlier\s*\|\s*No\s*\|)/, `| ${earlier} | No |`);
+    if (!next.includes(`| ${line} | Yes |`) || !next.includes(`| ${earlier} | No |`)) {
+      failures.push(
+        `SECURITY.md: supported-versions table rows were not found; refusing to report an unsynced table as synced`,
+      );
+    } else if (next !== securityText) {
+      writeFileSync(securityPath, next, "utf8");
+      console.log(`Synced SECURITY.md supported versions -> ${line}`);
+    }
+  } catch (err) {
+    noteSkip("SECURITY.md", err);
+  }
+}
+
+if (failures.length > 0) {
+  console.error(
+    `sync-version: ${failures.length} version surface(s) are present but were not updated:`
+  );
+  for (const failure of failures) console.error(`  - ${failure}`);
+  process.exit(1);
 }
 

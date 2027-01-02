@@ -9,7 +9,7 @@ description: >
   MCP tools / CLI — do not invent new MCP tools. Default verb: bla_harden. Refuse
   crack/RE of third-party software.
 metadata:
-  version: "3.8.0"
+  version: "3.17.0"
 ---
 
 # BLA: Blind LLM Agents (3.0 Agent-Driven Hardening Playbook)
@@ -79,6 +79,8 @@ When hardening a repository with source code, follow this 4-stage closed loop so
 
 ### Stage 4: Equivalence, Weave Acceptance & Bankruptcy Verification (`agent + mcp`)
 1. Run the project's own test suite (`npm test` / `pytest` / CrackMe harness) **against the promoted build** to verify 100% functional equivalence. BLA checks structure, not behaviour — if a test fails, `restore`, report the failing case, and do not ship that build.
+   - **Optional post-apply smoke gate (`--smoke-cmd` / `smoke_cmd`):** When promoting with `apply: true`, you may pass an explicit smoke command (`bla_harden` `{ "directory": ".", "apply": true, "confirm_overwrite": true, "smoke_cmd": "node scripts/smoke.mjs", "smoke_timeout": 120000 }`; CLI `bla harden . --apply --smoke-cmd "node scripts/smoke.mjs" --smoke-timeout 120000`). BLA parses the command into argv (no shell — `;`, `&&`, pipes, redirects and `$VAR` are literal argument bytes) and runs it with `shell: false` in the project root; on non-zero exit, timeout (child process tree killed), or spawn error, it automatically restores the original build output from backup (`smoke.rolledBack: true`, `smoke.rollbackVerified: true`, `overallSuccess: false` / `isError: true`). Requires `apply: true` and refuses `dry_run: true` / `restore: true`. Credential-named environment variables are withheld from the child (counted in `smoke.scrubbedEnvCount`; `_AUTH_SOCK` agent sockets are kept), and an operator may set `BLA_MCP_SMOKE_ALLOW` (comma-separated; a path entry matches only that exact file, a bare name matches only a bare `argv[0]`, empty denies all) to refuse unlisted executables with `-32602`. You are responsible for the command you pass (it runs locally).
+   - **A passing smoke command is a user-chosen probe, not a proof of equivalence.** Even on `smoke.exitCode: 0`, `functionalIntegrityVerified` stays `false` — still run the full test suite before shipping.
    - **Recover, do not give up.** Find the artifact behind the failure (or the hot path that became too slow — hardened functions run extra code on every call) and harden again with only that file left out: `bla_harden` `{ "directory": ".", "apply": true, "exclude": ["dist/vendor/heavy.js"] }`, or at a lower `intensity`. Everything else stays protected; the result lists what ships as it was under `excluded`. Tell the user which files those are and why.
 2. Call `bla_verify` on hardened outputs (or inspect `bla_harden` verification results) and check `agentActions`:
    - Confirm `overallPassed: true`, `tokenAmplificationFactor >= 10`, and zero unresolved `agentActions`.
@@ -110,8 +112,9 @@ Then finish the job — the result's `nextSteps` lists exactly this:
 
 Optional args (safe defaults): `intensity` (bankrupt), `emit_manifest` (false),
 `llm_directives` (false — risky bait), `weave_decoys` (false), `self_seal` (false),
+`browser_self_seal` (false — browser-safe tamper binding for browser bundles / renderer scripts; `browser_self_seal_mode`: `sync-tostring` default, `async-module` for TLA-capable ESM),
 `sidecar_entangle` (false), `wasm_preserve_exports`, `seed`, `output_directory`, `max_artifacts`, `dry_run`,
-`apply` (false), `restore` (false), `exclude` (paths / globs to leave out — also `"exclude"` in `.blarc`).
+`apply` (false), `restore` (false), `smoke_cmd` / `smoke_timeout` (opt-in post-apply probe with automatic rollback; requires `apply: true`; credential-named env vars withheld, operator allowlist via `BLA_MCP_SMOKE_ALLOW`), `exclude` (paths / globs to leave out — also `"exclude"` in `.blarc`).
 
 ### Reading the result (report these to the user, do not paper over them)
 
@@ -125,7 +128,8 @@ Optional args (safe defaults): `intensity` (bankrupt), `emit_manifest` (false),
 | `sqliteEvalTrapArtifacts` + the SQLite line in `nextSteps` | A hardened SQLite database holds decoy tables **beside** the application's own, which stay readable — BLA does not encrypt a database; tell the user. `sqlite_eval_trap: true` additionally makes a row read of the decoy tables fail, at the price of `PRAGMA integrity_check` / `VACUUM` / dump-restore failing for the application too: only for a database it just queries. |
 | `artifacts[].plaintextSurvivors` | Secret-looking literals (digests, keys, generated tokens) still readable in the output. `stealth`/`balanced` do not encode strings; `maximum`/`bankrupt` split strings of 3–256 characters and secret-looking values of up to 4,096 characters wherever they are written (object key and regular expression included), and cannot reach HTML attributes, tagged templates, class member names, TypeScript object keys / `as const` values or longer values — move the value into a plain string literal or off the client. A split value is hidden from a text search, not from someone who runs the code: a real credential does not belong in a shipped file. |
 | `artifacts[].wasmExportRenames` / `wasmExportsAutoPreserved` | Renamed exports (old → new map for callers outside the project) and exports kept because a project file calls them. |
-| `integrityBindingEntry`, `integrityBindingUncoveredEntries`, `integrityBindingSkipped`, `pythonSidecarEntry`, `pythonSidecarUncoveredEntries` | What `self_seal` / `sidecar_entangle` really cover: the one module that pins its siblings, declared entry points (`package.json`; Python console scripts) that never load it, and artifacts bound to nothing (browser bundles, writable SQLite, files outside the checking module's directory). Bytecode-only / frozen Python starts without verifying. |
+| `integrityBindingEntry`, `integrityBindingUncoveredEntries`, `integrityBindingSkipped`, `pythonSidecarEntry`, `pythonSidecarUncoveredEntries` | What `self_seal` / `sidecar_entangle` really cover: the one module that pins its siblings, declared entry points (`package.json`; Python console scripts) that never load it, and artifacts bound to nothing (browser bundles, writable SQLite, files outside the checking module's directory). Bytecode-only / frozen Python starts without verifying. For browser bundles, offer `browser_self_seal: true` (raises tamper cost; not white-box secrecy). |
+| `browserSelfSealEnabled`, `browserSelfSealMode`, `browserSelfSealSkipped` | What `browser_self_seal` really installed: whether any browser artifact got a finalized browser self-seal, the mode (`sync-tostring` hashes the shield bootstrap + top-level functions via `Function.prototype.toString`; `async-module` hashes the whole ES module via `fetch(import.meta.url)` + `crypto.subtle` at top-level await), and every artifact where it could not be installed with the exact reason (non-browser target, classic script / CJS with `async-module`). A skipped binding gets no defense-score credit. Client-side self-checks raise tamper cost only — they cannot provide white-box secrecy; tell the user to keep secrets and entitlement checks server-side. |
 | `defenseScore`, token / cost amplification | Structural checks and cost **estimates**, not measured attacker results. Say so. |
 | A `bla_redteam_report` row, "trips REA's budget" | Measured against REA **as it runs by default**. Most of REA's budgets are per-call inputs and REA's own error names the one to raise (`asar.max_header_bytes`, `max_interface_bytes`, `max_chunks`, `semantic_precision`), so a size-based plant costs an attacker one retry — it does not block REA. Measured with budgets raised: the JavaScript string encoding of `maximum` / `bankrupt` (no known value in REA's result at 1× / 4× / 64×). Say which of the two you are reporting. |
 
@@ -271,7 +275,9 @@ npx -y bla-agents@latest lint .
 npx -y bla-agents@latest weave-plan .
 npx -y bla-agents@latest verify-weave . --json
 npx -y bla-agents@latest harden . --weave-decoys --self-seal --sidecar-entangle
+npx -y bla-agents@latest harden . --browser-self-seal   # browser bundles; add --browser-self-seal-mode async-module for TLA ESM
 npx -y bla-agents@latest harden . --apply      # promote over the build output
+npx -y bla-agents@latest harden . --apply --smoke-cmd "node scripts/smoke.mjs"  # promote + auto-rollback on failure
 npx -y bla-agents@latest harden . --restore    # put the originals back
 npx -y bla-agents@latest lint-lanes path/to/gate.js
 npx -y bla-agents@latest lint-js-wasm-hydrate-dump path/to/license.cjs
